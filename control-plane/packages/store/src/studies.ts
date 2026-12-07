@@ -322,6 +322,26 @@ export interface StudyResults {
   stats: StudyConfigStat[]
 }
 
+/** Sibling run on the same study and session, for switching models/configs on the run page. */
+export interface StudyRunSibling {
+  configId: string
+  role: 'baseline' | 'candidate'
+  label: string
+  position: number
+  runId: string | null
+  status: string | null
+  score: number | null
+  verdict: string | null
+}
+
+/** Top candidate headline for a rated study in `listStudies`. */
+export interface StudyListOutcome {
+  label: string
+  call: 'better' | 'worse' | 'unclear'
+  gap: number
+  savings: number | null
+}
+
 /** One run, for its page: what it ran, how it ended, and what it kept (`replay/cell.py`). */
 export interface StudyRunResult {
   id: string
@@ -355,6 +375,8 @@ export interface StudyRunResult {
   decisions: StudyDecision[]
   /** The judge's verdicts on it against the study's other configs' runs of the session. */
   comparisons: StudyRunComparison[]
+  /** All configs of the viewing study on this session, in position order. */
+  siblings: StudyRunSibling[]
   /** What it is doing, while it runs (AL-268); null otherwise. */
   progress: StudyRunProgress | null
   /** Its latest model calls, oldest first, while it runs (AL-297); null otherwise, when its transcript has them. */
@@ -407,6 +429,8 @@ export interface StudyListItem {
   /** The runs' calls (the candidate's, the support agents', the grader's), the judge's and the labelling, so far. */
   spentUsd: number
   createdAt: string
+  /** Best candidate's summary once rated; null until rated. */
+  outcome: StudyListOutcome | null
 }
 
 export interface Study extends Omit<StudyListItem, 'configs'> {
@@ -509,14 +533,14 @@ const NO_ROUTING =
   'Your published configuration does not route: a study that routes by signals, or runs the current routing, is made from its routing.'
 const NO_CLASSIFIER =
   'Your published configuration has no classifier: a study that routes by signals picks the sessions its rule touches by labelling their turns with it.'
-const NO_SETUP = 'Choose how sandboxes run, and the mining model, above the studies before making one.'
+const NO_SETUP =
+  'Choose where replay sandboxes run, and a preparation & grading model, above the studies before starting one.'
 const NO_RUBRICS =
   'The grading defaults aren’t there yet: they are written when the mining service starts. Make the study with the defaults, or try again once it has started.'
 const NO_MINING_MODEL =
-  'Choose the mining model in the sandbox setup above the studies before making one: its runs call models on its key.'
+  'Choose a preparation & grading model in the sandbox setup above the studies before starting one.'
 const NO_REPOS =
-  'Bring your repos in before making a study, from the Import tab or with your GitHub App (Settings → GitHub): each ' +
-  'session starts from its repo’s history.'
+  'Import a session repository (Sessions → Import transcripts) or connect the GitHub App (Settings → GitHub) before starting a study.'
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -1323,7 +1347,7 @@ const STUDY_FROM = `
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
 
-function listItem(row: StudyRow): StudyListItem {
+function listItem(row: StudyRow, outcome: StudyListOutcome | null = null): StudyListItem {
   return {
     id: row.id,
     label: row.label,
@@ -1342,7 +1366,83 @@ function listItem(row: StudyRow): StudyListItem {
     runsReused: row.runsReused,
     spentUsd: Number(row.runCostUsd ?? 0) + Number(row.judgeCostUsd ?? 0) + Number(row.selectCostUsd),
     createdAt: iso(row.createdAt)!,
+    outcome,
   }
+}
+
+const CALL_RANK: Record<StudyListOutcome['call'], number> = { better: 2, unclear: 1, worse: 0 }
+
+async function listOutcomes(db: DB, orgId: string, studyIds: string[]): Promise<Map<string, StudyListOutcome>> {
+  const out = new Map<string, StudyListOutcome>()
+  if (!studyIds.length) return out
+  const pools = studyIds.map((id) => `study:${id}`)
+  const ratingRows = await db.all<{
+    pool: string
+    ratings: Record<string, { elo: number; low: number | null; high: number | null }>
+  }>(
+    `SELECT DISTINCT ON (pool) pool, ratings
+       FROM replay_ratings
+      WHERE org_id = $1 AND pool = ANY($2::text[]) AND metric = 'combined' AND scope = 'overall'
+      ORDER BY pool, computed_at DESC`,
+    [orgId, pools],
+  )
+  if (!ratingRows.length) return out
+  const ratedIds = ratingRows.map((r) => r.pool.slice('study:'.length))
+  const [configRows, costRows] = await Promise.all([
+    db.all<{ studyId: string; id: string; role: 'baseline' | 'candidate'; label: string }>(
+      `SELECT study_id AS "studyId", id, role, label
+         FROM study_configs
+        WHERE org_id = $1 AND study_id = ANY($2::text[])
+        ORDER BY study_id, position`,
+      [orgId, ratedIds],
+    ),
+    db.all<{ studyId: string; config: string; cost: string | number | null }>(
+      `SELECT x.study_id AS "studyId", x.config_id AS config, avg(r.agent_cost_usd) AS cost
+         FROM study_runs x
+         JOIN study_runs r ON r.org_id = x.org_id AND r.id = coalesce(x.reuses, x.id)
+        WHERE x.org_id = $1 AND x.study_id = ANY($2::text[]) AND r.status = 'ok' AND r.score IS NOT NULL
+        GROUP BY x.study_id, x.config_id`,
+      [orgId, ratedIds],
+    ),
+  ])
+  const configsByStudy = new Map<string, typeof configRows>()
+  for (const c of configRows)
+    (configsByStudy.get(c.studyId) ?? configsByStudy.set(c.studyId, []).get(c.studyId)!).push(c)
+  const costsByStudy = new Map<string, Map<string, number | null>>()
+  for (const c of costRows) {
+    ;(costsByStudy.get(c.studyId) ?? costsByStudy.set(c.studyId, new Map()).get(c.studyId)!).set(c.config, num(c.cost))
+  }
+  for (const rr of ratingRows) {
+    const studyId = rr.pool.slice('study:'.length)
+    const configs = configsByStudy.get(studyId) ?? []
+    const base = configs.find((c) => c.role === 'baseline')
+    const at = base ? rr.ratings[base.id] : undefined
+    if (!at) continue
+    const costs = costsByStudy.get(studyId)
+    const baseCost = base ? (costs?.get(base.id) ?? null) : null
+    const candidates = configs
+      .filter((c) => c.role === 'candidate')
+      .flatMap((c) => {
+        const r = rr.ratings[c.id]
+        if (!r) return []
+        const low = r.low != null ? r.low - at.elo : null
+        const high = r.high != null ? r.high - at.elo : null
+        const call: StudyListOutcome['call'] =
+          low != null && low > 0 ? 'better' : high != null && high < 0 ? 'worse' : 'unclear'
+        const mine = costs?.get(c.id) ?? null
+        const savings = mine != null && baseCost ? Math.round((1 - mine / baseCost) * 1000) / 1000 : null
+        return [{ label: c.label, call, gap: Math.round(r.elo - at.elo), savings, elo: r.elo }]
+      })
+    candidates.sort(
+      (a, b) =>
+        CALL_RANK[b.call] - CALL_RANK[a.call] || b.elo - a.elo || (b.savings ?? -Infinity) - (a.savings ?? -Infinity),
+    )
+    if (candidates[0]) {
+      const { elo: _, ...best } = candidates[0]
+      out.set(studyId, best)
+    }
+  }
+  return out
 }
 
 export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[]> {
@@ -1350,7 +1450,12 @@ export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[
     `SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 ORDER BY s.created_at DESC, s.id`,
     [orgId],
   )
-  return rows.map(listItem)
+  const outcomes = await listOutcomes(
+    db,
+    orgId,
+    rows.map((r) => r.id),
+  )
+  return rows.map((r) => listItem(r, outcomes.get(r.id) ?? null))
 }
 
 /**
@@ -1373,111 +1478,119 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
     id,
   ])
   if (!row) return undefined
-  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats] = await Promise.all([
-    db.all<{
-      id: string
-      role: 'baseline' | 'candidate'
-      label: string
-      draftId: string | null
-      model: string | null
-      servedAs: string | null
-      choice: Choice | null
-      effort: StudyEffort | null
-      lists: StudyBase | null
-    }>(
-      // A draft's lists as a rule writes them, a match and its models, whatever else compiling adds.
-      `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, c.effort,
-              d.routing ->> 'model_id' AS "servedAs",
-              CASE WHEN d.id IS NOT NULL THEN jsonb_build_object(
-                'default', coalesce(d.routing -> 'default', '[]'),
-                'rules', coalesce((SELECT jsonb_agg(jsonb_build_object('match', e.r -> 'match', 'models', e.r -> 'models')
-                                                    ORDER BY e.n)
-                                     FROM jsonb_array_elements(coalesce(d.routing -> 'rules', '[]'))
-                                          WITH ORDINALITY AS e(r, n)), '[]')
-              ) END AS lists
-         FROM study_configs c
-         LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
-        WHERE c.org_id = $1 AND c.study_id = $2
-        ORDER BY c.position`,
-      [orgId, id],
-    ),
-    db.all<{
-      sessionId: string
-      title: string | null
-      firstPrompt: string | null
-      harness: string | null
-      repo: string | null
-      startedAt: Date | null
-      chosen: boolean
-      turns: number | null
-      touched: number | null
-      prep: StudySession['prep']
-      prepError: string | null
-      prepProgress: Record<string, unknown> | null
-      prepProgressAt: Date | null
-      reference: StudySession['reference']
-    }>(
-      // Its flags without their detail, which the session's own page reads. Its prep's progress only while the
-      // prep runs: what an ended one last wrote is left in its row.
-      `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
-              s.source AS harness, s.repo,
-              s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
-              coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
-              CASE WHEN p.status = 'running' THEN p.progress END AS "prepProgress",
-              p.progress_at AS "prepProgressAt",
-              CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
-                'checkouts', jsonb_array_length(coalesce(p.reference -> 'patches', '[]')),
-                'files', (SELECT coalesce(sum(jsonb_array_length(coalesce(c -> 'files', '[]'))), 0)::int
-                            FROM jsonb_array_elements(coalesce(p.reference -> 'patches', '[]')) c),
-                'empty', p.reference -> 'empty',
-                'flags', coalesce((SELECT jsonb_agg(jsonb_build_object('kind', f -> 'kind', 'why', f -> 'why'))
-                                     FROM jsonb_array_elements(p.reference -> 'flags') f), '[]')
-              ) END AS reference
-         FROM study_sessions x
-         LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
-         ${LATEST_PREP}
-        WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
-        ORDER BY x.labelled_at, x.session_id`,
-      [orgId, id],
-    ),
-    db.all<RunSummaryRow & { sessionId: string; configId: string }>(
-      `SELECT x.session_id AS "sessionId", x.config_id AS "configId", ${RUN_SUMMARY}, ${REUSED_FROM} ${READS}`,
-      [orgId, id],
-    ),
-    db.all<{ dropped: string | null; kept: boolean | null; n: number }>(
-      `SELECT dropped, kept, count(*)::int AS n FROM study_sessions
-        WHERE org_id = $1 AND study_id = $2 AND labelled_at IS NOT NULL
-        GROUP BY dropped, kept`,
-      [orgId, id],
-    ),
-    db.get<{ mean: string | number | null }>(
-      `SELECT avg(s.cost_usd) AS mean FROM study_sessions x
-         JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
-        WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
-      [orgId, id],
-    ),
-    db.all<{ cost: string | number | null }>(
-      `SELECT s.cost_usd AS cost FROM study_sessions x
-         LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
-        WHERE x.org_id = $1 AND x.study_id = $2 AND x.chosen`,
-      [orgId, id],
-    ),
-    ratingsOf(db, orgId, `study:${id}`),
-    db.all<{
-      config: string
-      sessions: number
-      meanScore: string | number | null
-      costPerSession: string | number | null
-      secondsPerSession: string | number | null
-    }>(
-      // Over the graded runs it reads: a run that ended in an error, or that no grader answered for, has no grade.
-      `SELECT x.config_id AS config, count(*)::int AS sessions, avg(r.score) AS "meanScore",
-              avg(r.agent_cost_usd) AS "costPerSession", avg(r.seconds) AS "secondsPerSession"
-         ${READS} AND r.status = 'ok' AND r.score IS NOT NULL
-        GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
-      [orgId, id],
-    ),
-  ])
+  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats, rangePickable, support, steps] =
+    await Promise.all([
+      db.all<{
+        id: string
+        role: 'baseline' | 'candidate'
+        label: string
+        draftId: string | null
+        model: string | null
+        servedAs: string | null
+        choice: Choice | null
+        effort: StudyEffort | null
+        lists: StudyBase | null
+      }>(
+        // A draft's lists as a rule writes them, a match and its models, whatever else compiling adds.
+        `SELECT c.id, c.role, c.label, c.draft_id AS "draftId", c.model, c.choice, c.effort,
+                d.routing ->> 'model_id' AS "servedAs",
+                CASE WHEN d.id IS NOT NULL THEN jsonb_build_object(
+                  'default', coalesce(d.routing -> 'default', '[]'),
+                  'rules', coalesce((SELECT jsonb_agg(jsonb_build_object('match', e.r -> 'match', 'models', e.r -> 'models')
+                                                      ORDER BY e.n)
+                                       FROM jsonb_array_elements(coalesce(d.routing -> 'rules', '[]'))
+                                            WITH ORDINALITY AS e(r, n)), '[]')
+                ) END AS lists
+           FROM study_configs c
+           LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
+          WHERE c.org_id = $1 AND c.study_id = $2
+          ORDER BY c.position`,
+        [orgId, id],
+      ),
+      db.all<{
+        sessionId: string
+        title: string | null
+        firstPrompt: string | null
+        harness: string | null
+        repo: string | null
+        startedAt: Date | null
+        chosen: boolean
+        turns: number | null
+        touched: number | null
+        prep: StudySession['prep']
+        prepError: string | null
+        prepProgress: Record<string, unknown> | null
+        prepProgressAt: Date | null
+        reference: StudySession['reference']
+      }>(
+        // Its flags without their detail, which the session's own page reads. Its prep's progress only while the
+        // prep runs: what an ended one last wrote is left in its row.
+        `SELECT x.session_id AS "sessionId", ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
+                s.source AS harness, s.repo,
+                s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
+                coalesce(p.status, 'queued') AS prep, p.error AS "prepError",
+                CASE WHEN p.status = 'running' THEN p.progress END AS "prepProgress",
+                p.progress_at AS "prepProgressAt",
+                CASE WHEN p.reference IS NOT NULL THEN jsonb_build_object(
+                  'checkouts', jsonb_array_length(coalesce(p.reference -> 'patches', '[]')),
+                  'files', (SELECT coalesce(sum(jsonb_array_length(coalesce(c -> 'files', '[]'))), 0)::int
+                              FROM jsonb_array_elements(coalesce(p.reference -> 'patches', '[]')) c),
+                  'empty', p.reference -> 'empty',
+                  'flags', coalesce((SELECT jsonb_agg(jsonb_build_object('kind', f -> 'kind', 'why', f -> 'why'))
+                                       FROM jsonb_array_elements(p.reference -> 'flags') f), '[]')
+                ) END AS reference
+           FROM study_sessions x
+           LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+           ${LATEST_PREP}
+          WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept
+          ORDER BY x.labelled_at, x.session_id`,
+        [orgId, id],
+      ),
+      db.all<RunSummaryRow & { sessionId: string; configId: string }>(
+        `SELECT x.session_id AS "sessionId", x.config_id AS "configId", ${RUN_SUMMARY}, ${REUSED_FROM} ${READS}`,
+        [orgId, id],
+      ),
+      db.all<{ dropped: string | null; kept: boolean | null; n: number }>(
+        `SELECT dropped, kept, count(*)::int AS n FROM study_sessions
+          WHERE org_id = $1 AND study_id = $2 AND labelled_at IS NOT NULL
+          GROUP BY dropped, kept`,
+        [orgId, id],
+      ),
+      db.get<{ mean: string | number | null }>(
+        `SELECT avg(s.cost_usd) AS mean FROM study_sessions x
+           JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+          WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
+        [orgId, id],
+      ),
+      db.all<{ cost: string | number | null }>(
+        `SELECT s.cost_usd AS cost FROM study_sessions x
+           LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
+          WHERE x.org_id = $1 AND x.study_id = $2 AND x.chosen`,
+        [orgId, id],
+      ),
+      ratingsOf(db, orgId, `study:${id}`),
+      db.all<{
+        config: string
+        sessions: number
+        meanScore: string | number | null
+        costPerSession: string | number | null
+        secondsPerSession: string | number | null
+      }>(
+        // Over the graded runs it reads: a run that ended in an error, or that no grader answered for, has no grade.
+        `SELECT x.config_id AS config, count(*)::int AS sessions, avg(r.score) AS "meanScore",
+                avg(r.agent_cost_usd) AS "costPerSession", avg(r.seconds) AS "secondsPerSession"
+           ${READS} AND r.status = 'ok' AND r.score IS NOT NULL
+          GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
+        [orgId, id],
+      ),
+      row.sessionsWanted && !row.sessionsKept ? pickable(db, orgId, row.since, row.until) : Promise.resolve(null),
+      supportMeans(db, orgId),
+      studySteps(db, orgId, id, {
+        createdAt: iso(row.createdAt)!,
+        configs: row.configs,
+        status: row.status,
+      }),
+    ])
   const byRun = new Map<string, Record<string, StudyRunSummary>>()
   for (const r of runs) {
     ;(byRun.get(r.sessionId) ?? byRun.set(r.sessionId, {}).get(r.sessionId)!)[r.configId] = runSummary(r)
@@ -1491,9 +1604,10 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
       : meanSessionCost({
           chosenUsd: chosenCosts.map((c) => num(c.cost)),
           atRandom: row.sessionsWanted,
-          rangeMeanUsd: row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until)).meanCostUsd : null,
+          rangeMeanUsd:
+            rangePickable?.meanCostUsd ??
+            (row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until)).meanCostUsd : null),
         })
-  const support = await supportMeans(db, orgId)
   return {
     ...listItem(row),
     baseDraftId: row.baseDraftId,
@@ -1540,11 +1654,7 @@ export async function readStudy(db: DB, orgId: string, id: string): Promise<Stud
         secondsPerSession: rounded(num(x.secondsPerSession), 1),
       })),
     },
-    steps: await studySteps(db, orgId, id, {
-      createdAt: iso(row.createdAt)!,
-      configs: configs.length,
-      status: row.status,
-    }),
+    steps,
   }
 }
 
@@ -1661,7 +1771,12 @@ function prepProgressOf(p: Record<string, unknown> | null, at: Date | null): Stu
 }
 
 /** One run of the organization's, for its page; undefined when it has none by that id. */
-export async function readStudyRun(db: DB, orgId: string, id: string): Promise<StudyRunResult | undefined> {
+export async function readStudyRun(
+  db: DB,
+  orgId: string,
+  id: string,
+  contextStudyId?: string | null,
+): Promise<StudyRunResult | undefined> {
   const row = await db.get<
     RunSummaryRow & {
       studyId: string
@@ -1702,32 +1817,79 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     [orgId, id],
   )
   if (!row) return undefined
+  const ctx =
+    contextStudyId && contextStudyId !== row.studyId
+      ? await db.get<{
+          studyId: string
+          studyLabel: string
+          settings: StudySettings
+          configId: string
+          role: 'baseline' | 'candidate'
+          configLabel: string
+          servedAs: string | null
+        }>(
+          `SELECT s.id AS "studyId", s.label AS "studyLabel", s.settings,
+                  c.id AS "configId", c.role, c.label AS "configLabel",
+                  coalesce(c.model, d.routing ->> 'model_id') AS "servedAs"
+             FROM study_runs x
+             JOIN studies s ON s.org_id = x.org_id AND s.id = x.study_id
+             JOIN study_configs c ON c.org_id = x.org_id AND c.study_id = x.study_id AND c.id = x.config_id
+             LEFT JOIN routing_drafts d ON d.org_id = c.org_id AND d.id = c.draft_id
+            WHERE x.org_id = $1 AND x.study_id = $2 AND x.session_id = $3 AND coalesce(x.reuses, x.id) = $4
+            ORDER BY c.position LIMIT 1`,
+          [orgId, contextStudyId, row.sessionId, id],
+        )
+      : null
+  const activeStudyId = ctx?.studyId ?? row.studyId
   // Its own study's comparisons, and those of any study that reuses it, each with that study's configs as sides.
-  const judged = await db.all<{
-    id: string
-    study_id: string
-    study_label: string
-    run_a: string
-    run_b: string
-    side_a: string
-    side_b: string
-    label_a: string
-    label_b: string
-    preference: string | null
-    criteria: StudyRunComparison['criteria']
-    analysis: string | null
-    judge_model: string
-  }>(
-    `SELECT j.id, j.study_id, js.label AS study_label, j.run_a, j.run_b, j.side_a, j.side_b, a.label AS label_a,
-            b.label AS label_b, j.preference, j.criteria, j.analysis, j.judge_model
-       FROM study_comparisons j
-       JOIN studies js ON js.org_id = j.org_id AND js.id = j.study_id
-       JOIN study_configs a ON a.org_id = j.org_id AND a.study_id = j.study_id AND a.id = j.side_a
-       JOIN study_configs b ON b.org_id = j.org_id AND b.study_id = j.study_id AND b.id = j.side_b
-      WHERE j.org_id = $1 AND (j.run_a = $2 OR j.run_b = $2) AND j.status = 'ok'
-      ORDER BY j.finished_at, j.id`,
-    [orgId, id],
-  )
+  const [judged, siblingRows] = await Promise.all([
+    db.all<{
+      id: string
+      study_id: string
+      study_label: string
+      run_a: string
+      run_b: string
+      side_a: string
+      side_b: string
+      label_a: string
+      label_b: string
+      preference: string | null
+      criteria: StudyRunComparison['criteria']
+      analysis: string | null
+      judge_model: string
+    }>(
+      `SELECT j.id, j.study_id, js.label AS study_label, j.run_a, j.run_b, j.side_a, j.side_b, a.label AS label_a,
+              b.label AS label_b, j.preference, j.criteria, j.analysis, j.judge_model
+         FROM study_comparisons j
+         JOIN studies js ON js.org_id = j.org_id AND js.id = j.study_id
+         JOIN study_configs a ON a.org_id = j.org_id AND a.study_id = j.study_id AND a.id = j.side_a
+         JOIN study_configs b ON b.org_id = j.org_id AND b.study_id = j.study_id AND b.id = j.side_b
+        WHERE j.org_id = $1 AND (j.run_a = $2 OR j.run_b = $2) AND j.status = 'ok'
+        ORDER BY j.finished_at, j.id`,
+      [orgId, id],
+    ),
+    db.all<{
+      configId: string
+      role: 'baseline' | 'candidate'
+      label: string
+      position: number
+      runId: string | null
+      status: string | null
+      score: number | null
+      verdict: string | null
+    }>(
+      `SELECT c.id AS "configId", c.role, c.label, c.position,
+              r.id AS "runId", r.status, r.score, r.verdict
+         FROM study_configs c
+         LEFT JOIN study_runs x
+           ON x.org_id = c.org_id AND x.study_id = c.study_id AND x.config_id = c.id AND x.session_id = $3
+         LEFT JOIN study_runs r
+           ON r.org_id = x.org_id AND r.id = coalesce(x.reuses, x.id)
+        WHERE c.org_id = $1 AND c.study_id = $2
+        ORDER BY c.position`,
+      [orgId, activeStudyId, row.sessionId],
+    ),
+  ])
   const comparisons = judged.map((c): StudyRunComparison => {
     const mine = c.run_a === id ? 0 : 1
     return {
@@ -1747,14 +1909,19 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
   const summary = runSummary(row)
   return {
     id: row.id,
-    studyId: row.studyId,
-    studyLabel: row.studyLabel,
+    studyId: activeStudyId,
+    studyLabel: ctx?.studyLabel ?? row.studyLabel,
     sessionId: row.sessionId,
     title: row.title,
     firstPrompt: row.firstPrompt,
     repo: row.repo,
     harness: row.harness,
-    config: { id: row.configId, role: row.role, label: row.configLabel, servedAs: row.servedAs ?? '' },
+    config: {
+      id: ctx?.configId ?? row.configId,
+      role: ctx?.role ?? row.role,
+      label: ctx?.configLabel ?? row.configLabel,
+      servedAs: (ctx ? ctx.servedAs : row.servedAs) ?? '',
+    },
     status: row.status,
     stoppedReason: row.stoppedReason,
     error: row.error,
@@ -1765,11 +1932,21 @@ export async function readStudyRun(db: DB, orgId: string, id: string): Promise<S
     checks: row.checks ?? [],
     startedAt: iso(row.startedAt),
     finishedAt: iso(row.finishedAt),
-    settings: row.settings,
+    settings: ctx?.settings ?? row.settings,
     detail: row.detail ?? {},
     blobs: Object.keys(row.blobs ?? {}),
     decisions: Array.isArray(row.decisions) ? row.decisions : [],
     comparisons,
+    siblings: siblingRows.map((s) => ({
+      configId: s.configId,
+      role: s.role,
+      label: s.label,
+      position: s.position,
+      runId: s.runId,
+      status: s.status,
+      score: s.score === null ? null : Number(s.score),
+      verdict: s.verdict,
+    })),
     progress: summary.progress,
     recentCalls: summary.progress ? recentCallsOf(row.recentCalls) : null,
   }

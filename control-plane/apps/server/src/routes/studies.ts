@@ -286,13 +286,18 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     }
   })
 
-  app.get<{ Params: { id: string } }>('/api/study-runs/:id', async (request, reply) => {
-    const v = viewer(request)
-    if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
-    const run = await readStudyRun(deps.db, v.orgId, request.params.id)
-    if (!run) return reply.code(404).send({ error: 'no such run' })
-    return reply.send({ run })
-  })
+  app.get<{ Params: { id: string }; Querystring: { study?: string } }>(
+    '/api/study-runs/:id',
+    async (request, reply) => {
+      const v = viewer(request)
+      if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
+      const studyId =
+        typeof request.query.study === 'string' && request.query.study.trim() ? request.query.study.trim() : null
+      const run = await readStudyRun(deps.db, v.orgId, request.params.id, studyId)
+      if (!run) return reply.code(404).send({ error: 'no such run' })
+      return reply.send({ run })
+    },
+  )
 
   /** A blob the run's row names, read from the gateway; null once the reply is sent when it can't be. */
   async function runBlob(request: FastifyRequest<{ Params: { id: string } }>, reply: FastifyReply, name: string) {

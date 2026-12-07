@@ -16,6 +16,8 @@ const arr = (x: unknown): Any[] => (Array.isArray(x) ? (x.filter((v) => v && typ
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
 const words = (s: string) => s.replace(/_/g, ' ')
 
+const capFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s)
+
 export function ScoreBadge({ score, verdict }: { score: number; verdict: string | null }) {
   const tone = { good: 'bg-primary', mid: 'bg-warn', bad: 'bg-danger' }[scoreTone(score)]
   return (
@@ -26,7 +28,7 @@ export function ScoreBadge({ score, verdict }: { score: number; verdict: string 
       )}
     >
       {Math.round(score * 100)}
-      {verdict ? <span className="font-sans text-[11.5px] font-medium opacity-90">{verdict}</span> : null}
+      {verdict ? <span className="font-sans text-[11.5px] font-medium opacity-90">{capFirst(verdict)}</span> : null}
     </span>
   )
 }
@@ -377,12 +379,14 @@ function Counted({ name, items }: { name: string; items: Any[] }) {
 
 /** The judge's preference, from this side's view. */
 const PREF: Record<string, [string, 'good' | 'mid' | 'bad' | 'none']> = {
-  clearly: ['clearly better', 'good'],
-  slightly: ['slightly better', 'good'],
-  tie: ['tie', 'none'],
-  slightly_other: ['slightly worse', 'mid'],
-  clearly_other: ['clearly worse', 'bad'],
+  clearly: ['Clearly better', 'good'],
+  slightly: ['Slightly better', 'good'],
+  tie: ['Tie', 'none'],
+  slightly_other: ['Slightly worse', 'mid'],
+  clearly_other: ['Clearly worse', 'bad'],
 }
+
+const bareJudge = (m: string) => m.slice(m.indexOf('/') + 1)
 
 /** A judged comparison from one side's view: a cell's (`CellComparison`) or a study run's. */
 export interface SideComparison {
@@ -407,10 +411,10 @@ export function Comparisons<C extends SideComparison>({
       <table className="w-full border-collapse text-[13px]">
         <thead>
           <tr>
-            <th className={th}>Against</th>
-            <th className={th}>This one</th>
+            <th className={th}>Compared with</th>
+            <th className={th}>Outcome</th>
             <th className={th}>Judge</th>
-            <th className={th}>Why</th>
+            <th className={th}>Summary</th>
           </tr>
         </thead>
         <tbody>
@@ -420,11 +424,11 @@ export function Comparisons<C extends SideComparison>({
               <tr key={c.id} className="align-top [&:last-child>td]:border-b-0">
                 <td className={td}>{against(c)}</td>
                 <td className={td}>
-                  <span title={`this result was ${c.side} in the judge’s reading`}>
-                    <Pill tone={tone}>{text}</Pill>
-                  </span>
+                  <Pill tone={tone}>{text}</Pill>
                 </td>
-                <td className={cn(td, 'font-mono text-[12px]')}>{c.judgeModel}</td>
+                <td className={cn(td, 'font-mono text-[12px]')} title={c.judgeModel}>
+                  {bareJudge(c.judgeModel)}
+                </td>
                 <td className={td}>
                   <details>
                     <summary className="cursor-pointer">
@@ -439,7 +443,7 @@ export function Comparisons<C extends SideComparison>({
                           {v.preference ? (
                             <span className="text-muted-fg">
                               {' '}
-                              ({v.preference === 'tie' ? 'tie' : v.preference === c.side ? 'this one' : 'the other'})
+                              ({v.preference === 'tie' ? 'Tie' : v.preference === c.side ? 'this run' : 'other run'})
                             </span>
                           ) : null}
                           : {v.evidence}

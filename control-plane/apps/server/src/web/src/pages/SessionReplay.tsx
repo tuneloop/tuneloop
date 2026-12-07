@@ -1,17 +1,10 @@
 /**
- * The Benchmarks tab: studies (docs/studies.md). Session Replay until 2026-12-01, so `/session-replay` links land
- * here (App.tsx); the file kept the old name. A study is a routing rule with
- * candidate models per label, and optionally for the default, run over whole
- * sessions the rule touches: every combination of candidates is a routing
- * draft, and each picked session runs under each, and under the baseline.
+ * The Benchmarks tab (`/benchmarks`, formerly `/session-replay`):
  *
- * Owners and admins only, as the server decides. Every page is a URL, and
- * opening one pushes a history entry, so Back returns:
- *
- *   /benchmarks                              the studies
- *   /benchmarks?study=<id>                   one study
- *   /benchmarks?study=<id>&session=<id>      one of its sessions, with its run under each config
- *   /benchmarks?study=<id>&run=<srun id>     one run
+ *   /benchmarks                              studies list & replay setup
+ *   /benchmarks?study=<id>                   study results & sessions (`?tab=grading` for rubrics)
+ *   /benchmarks?study=<id>&session=<id>      session runs & original reference changes
+ *   /benchmarks?study=<id>&run=<srun id>     single run grade, comparisons, replay & diff
  */
 import { useEffect, useState } from 'react'
 import { RunPage } from './studies/RunPage'
@@ -19,15 +12,23 @@ import { SessionPage } from './studies/SessionPage'
 import { StudyList } from './studies/StudyList'
 import { StudyPage } from './studies/StudyPage'
 
+export type StudyTab = 'results' | 'grading'
+
 interface Place {
   study: string | null
   session?: string | null
   run?: string | null
+  tab?: StudyTab
 }
 
 function placeOfUrl(): Place {
   const q = new URLSearchParams(window.location.search)
-  return { study: q.get('study'), session: q.get('session'), run: q.get('run') }
+  return {
+    study: q.get('study'),
+    session: q.get('session'),
+    run: q.get('run'),
+    tab: q.get('tab') === 'grading' ? 'grading' : 'results',
+  }
 }
 
 function urlOf(p: Place): string {
@@ -35,14 +36,13 @@ function urlOf(p: Place): string {
   if (p.study) q.set('study', p.study)
   if (p.session) q.set('session', p.session)
   if (p.run) q.set('run', p.run)
+  if (p.study && !p.session && !p.run && p.tab === 'grading') q.set('tab', 'grading')
   const s = q.toString()
   return s ? `/benchmarks?${s}` : '/benchmarks'
 }
 
 export function SessionReplay() {
   const [place, setPlace] = useState<Place>(placeOfUrl)
-  // `?new=imported`: the list opens New study on the viewer's imported sessions. Read once and
-  // dropped from the address, so going back or reloading doesn't open it again.
   const [startImported] = useState(() => new URLSearchParams(window.location.search).get('new') === 'imported')
   const [welcomeStudy, setWelcomeStudy] = useState(
     () => new URLSearchParams(window.location.search).get('welcome') === '1',
@@ -63,11 +63,19 @@ export function SessionReplay() {
     window.scrollTo(0, 0)
   }
 
+  function replaceTab(tab: StudyTab) {
+    if (!place.study) return
+    const next: Place = { ...place, tab }
+    setPlace(next)
+    window.history.replaceState({}, '', urlOf(next))
+  }
+
   const home = () => go({ study: null })
   if (place.run) {
     return (
       <RunPage
         id={place.run}
+        studyId={place.study}
         onHome={home}
         onStudy={(study) => go({ study })}
         onSession={(study, session) => go({ study, session })}
@@ -91,6 +99,8 @@ export function SessionReplay() {
     return (
       <StudyPage
         id={study}
+        tab={place.tab ?? 'results'}
+        onTabChange={replaceTab}
         welcome={welcomeStudy}
         onDismissWelcome={() => setWelcomeStudy(false)}
         onBack={home}

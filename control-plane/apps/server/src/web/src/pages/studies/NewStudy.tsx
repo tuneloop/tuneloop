@@ -1,28 +1,9 @@
 /**
- * "+ New study" (docs/studies.md). It opens on a study of models alone
- * (docs/local-session-import.md, piece 9): the models to try, each running
- * every session start to end as the one model for every turn, against a
- * baseline model, prefilled with the one the chosen sessions ran on. It needs
- * no signals, classifier or published routing.
- *
- * "Route by signals", closed below, is the advanced study: a rule's entries,
- * each a match on the published signals and the models to try for it, the
- * models to try becoming Everything else (the default); each config is then
- * exactly one model per entry plus one for Everything else. It adds the
- * current routing as a baseline, with the base routing it runs, starting as
- * the published lists, to swap out models the Mining key can't be served.
- *
- * Either way: its sessions, chosen by hand from any time and run whether or
- * not the rule touches them (AL-258), and how many more to pick at random from
- * when; the effort the baseline and the candidates start their harness at
- * (AL-270), `high` for both unless changed; and the settings the runs take.
- * Starting it picks the sessions and runs them: there is no second step. A
- * session an earlier study already ran a config of the same way reuses that
- * run unless re-running is asked for, and which will isn't known until
- * sessions are picked, so the runs shown are the most it makes.
- *
- * The configs, the checks and the estimate are the server's own code
- * (`lib/study-rule.ts`), so what the preview shows is what is made.
+ * `+ New study` dialog (`docs/studies.md`):
+ * - Top-level `Compare models | Route by signals` mode toggle (preventing out-of-viewport field mutations)
+ * - Sensible pre-filled default study name
+ * - Hand-picked sessions first, with `Random sessions` defaulting to `0` from the start
+ * - Progressive disclosure for `Advanced settings` (effort, support models, parallelism, cache) and `Grading`
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type SessionListItem, type StudyOptions } from '@/lib/api'
@@ -50,7 +31,7 @@ import { ModelInput } from '@/components/ModelInput'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
-import { Alert, Field, Label } from '@/components/ui/misc'
+import { Alert, Badge, Field, Label } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { SearchSelect } from '@/components/ui/search-select'
 import { Seg } from '@/components/ui/seg'
@@ -59,6 +40,7 @@ import { money, plural } from '../benchmarks/parts'
 import { SessionRangeField, useSessionRange } from '../benchmarks/session-range'
 import { SessionChooser } from './SessionChooser'
 import { RubricsEditor } from './Rubrics'
+import { shortLabel, shortModel } from './parts'
 import { EMPTY_ENTRY, EntriesEditor, EstimateTiles, sentence } from './study-form'
 
 type Role = 'simulator' | 'environment' | 'grader'
@@ -68,24 +50,26 @@ const ROLES: ReadonlyArray<[Role, string]> = [
   ['grader', 'Grader'],
 ]
 
-/** The single-model pickers' words. */
 const PICK_A_MODEL = { placeholder: 'Pick a model', search: 'Search models', noun: 'models' } as const
+
+type StudyMode = 'models' | 'signals'
+const STUDY_MODES: ReadonlyArray<{ value: StudyMode; label: string }> = [
+  { value: 'models', label: 'Compare models' },
+  { value: 'signals', label: 'Route by signals' },
+]
 
 type Baseline = 'routing' | 'model'
 const BASELINES: ReadonlyArray<{ value: Baseline; label: string }> = [
-  { value: 'routing', label: 'Base routing' },
-  { value: 'model', label: 'One model' },
+  { value: 'routing', label: 'Current routing' },
+  { value: 'model', label: 'Single model' },
 ]
 
-/** Every rung, and the harness's own default (no effort passed: ''). */
 const EFFORT_CHOICES: ReadonlyArray<{ value: '' | StudyEffort; label: string }> = [
   ...STUDY_EFFORTS.map((e) => ({ value: e, label: e })),
   { value: '', label: 'Harness default' },
 ]
-/** Both start here, so the baseline and the candidates are asked alike unless changed (AL-270). */
 const DEFAULT_EFFORT: StudyEffort = 'high'
 
-/** The base's lists as edited: each a comma-separated field, in fallback order, as the Routing page's are. */
 interface BaseText {
   default: string
   rules: Array<{ match: Record<string, string[]>; models: string }>
@@ -96,6 +80,18 @@ const textOf = (base: StudyBase): BaseText => ({
   rules: base.rules.map((r) => ({ match: r.match, models: r.models.join(', ') })),
 })
 
+function suggestedStudyName(sessions: SessionListItem[], bySignals: boolean): string {
+  const dayLabel = new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
+  if (sessions.length === 1) {
+    const raw = (sessions[0]!.title ?? sessions[0]!.firstPrompt ?? '').replace(/\s+/g, ' ').trim()
+    if (raw) {
+      const clipped = raw.length > 44 ? `${raw.slice(0, 44)}…` : raw
+      return `${clipped} · ${dayLabel}`
+    }
+  }
+  return `${bySignals ? 'Routing study' : 'Model comparison'} · ${dayLabel}`
+}
+
 export function NewStudy({
   onClose,
   onCreated,
@@ -103,15 +99,13 @@ export function NewStudy({
 }: {
   onClose: () => void
   onCreated: (id: string) => void
-  /** Sessions it opens with chosen: those just imported (`/benchmarks?new=imported`). */
   initialChosen?: SessionListItem[]
 }) {
-  const [name, setName] = useState('')
-  const [baseText, setBaseText] = useState<BaseText | null>(null)
-  // "Route by signals", open: the rule's entries and a current-routing baseline. Closed, a study of models alone.
   const [bySignals, setBySignals] = useState(false)
+  const [name, setName] = useState(() => suggestedStudyName(initialChosen, false))
+  const [nameTouched, setNameTouched] = useState(false)
+  const [baseText, setBaseText] = useState<BaseText | null>(null)
   const [entries, setEntries] = useState<StudyEntry[]>([EMPTY_ENTRY])
-  // The models to try; Everything else's once the study routes by signals.
   const [fallback, setFallback] = useState<string[]>([])
   const [baselineKind, setBaselineKind] = useState<Baseline>('routing')
   const [baselineModel, setBaselineModel] = useState('')
@@ -123,22 +117,25 @@ export function NewStudy({
     () => ({ baseline: effortOf.baseline || null, candidates: effortOf.candidates || null }),
     [effortOf],
   )
-  // Picked by hand: then the chosen sessions no longer prefill it.
   const [baselinePicked, setBaselinePicked] = useState(false)
   const [chosen, setChosen] = useState<SessionListItem[]>(initialChosen)
-  // None at random when it opens on chosen sessions: those just imported are the study.
-  const [sessions, setSessions] = useState(initialChosen.length ? '0' : '10')
+  // Always default random session sampling to 0 to prevent unexpected extra runs.
+  const [sessions, setSessions] = useState('0')
   const sessionRange = useSessionRange('30')
   const [parallel, setParallel] = useState('')
   const [support, setSupport] = useState<Record<Role, string>>({ grader: '', simulator: '', environment: '' })
   const [force, setForce] = useState(false)
-  // Its grading and judging criteria, the defaults until edited; null while there are none to start from.
+  const [advancedOpen, setAdvancedOpen] = useState(false)
   const [rubrics, setRubrics] = useState<RubricEdits | null>(null)
   const [gradingOpen, setGradingOpen] = useState(false)
   const [options, setOptions] = useState<{ key: string; data: StudyOptions } | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
+
+  useEffect(() => {
+    if (!nameTouched) setName(suggestedStudyName(chosen, bySignals))
+  }, [chosen, bySignals, nameTouched])
 
   const { key: rangeKey, bad: badRange } = sessionRange
   useEffect(() => {
@@ -150,7 +147,6 @@ export function NewStudy({
       .then((o) => {
         if (!on) return
         setOptions({ key: rangeKey, data: o })
-        // The defaults once, from the first answer; a later range leaves what was picked.
         setParallel((p) => p || String(o.defaults.parallel))
         setSupport((s) => (s.grader || !o.defaults.support ? s : o.defaults.support))
         setBaselineModel((m) => m || o.models[0] || '')
@@ -165,20 +161,18 @@ export function NewStudy({
 
   const data = options?.data ?? null
   const current = options?.key === rangeKey && !loadError
-  // The baseline the chosen sessions ran on, until one is picked by hand.
+
   useEffect(() => {
     if (baselinePicked || !data) return
     const usual = usualModel(chosen, data.models)
     if (usual) setBaselineModel(usual)
   }, [chosen, data, baselinePicked])
-  // Closed, the baseline is one model; open, the current routing too.
+
   const baseline: Baseline = bySignals ? baselineKind : 'model'
-  // An entry with nothing picked is left out, so a study can change the default alone. Closed, there are none.
   const rule: StudyRule = useMemo(
     () => (bySignals ? ruleOf(entries, fallback) : ruleOf([], fallback)),
     [bySignals, entries, fallback],
   )
-  // An entry for all signals is Everything else (AL-253), which then needs no models of its own.
   const forAll = rule.rules.some((e) => Object.keys(e.match).length === 0)
   const checked = useMemo(() => (data ? checkStudyRule(rule, data.signals, data.models) : null), [data, rule])
   const base: StudyBase | null = useMemo(
@@ -189,12 +183,11 @@ export function NewStudy({
       },
     [baseText],
   )
-  // A rule with no entries needs nothing published to route by: its configs are its models.
   const planned = useMemo(() => {
     if (!checked || 'error' in checked) return null
     return expandStudy(base, checked.rule, efforts).configs
   }, [base, checked, efforts])
-  // As the server checks it: every config's lists, and the base's when the baseline runs it.
+
   const unserved = useMemo(
     () =>
       data && planned
@@ -207,16 +200,16 @@ export function NewStudy({
   )
   const against = baseline === 'routing' ? { routing: true as const } : { model: baselineModel }
   const runsOn = planned ? planned.filter((c) => !sameAsBaseline(c, against, efforts.baseline)) : []
-  // Those picked at random, besides the chosen.
   const wanted = Math.round(Number(sessions))
-  const total = chosen.length + (wanted > 0 ? wanted : 0)
-  const configs = runsOn.length + 1 // the baseline too
+  const randomCount = wanted > 0 ? wanted : 0
+  const total = chosen.length + randomCount
+  const configs = runsOn.length + 1
   const estimate =
     data && total > 0
       ? studyEstimate({
           meanSessionUsd: meanSessionCost({
             chosenUsd: chosen.map((s) => s.costUsd),
-            atRandom: wanted,
+            atRandom: randomCount,
             rangeMeanUsd: data.sessions.meanCostUsd,
           }),
           sessions: total,
@@ -228,13 +221,12 @@ export function NewStudy({
   const parallelN = Math.round(Number(parallel))
   const defaultRubrics = data?.defaults.rubrics ?? null
   const rubricsWhy = rubrics ? checkRubrics(rubrics) : null
-  // Sent only when edited: left out, the server keeps the defaults.
   const edited = rubrics && defaultRubrics && !same(rubrics, editsOf(defaultRubrics)) ? rubrics : null
 
   const why = !name.trim()
-    ? 'Name the study.'
-    : badRange
-      ? 'The range ends before it starts.'
+    ? 'Enter a study name.'
+    : randomCount > 0 && badRange
+      ? 'End date must be after start date.'
       : loadError
         ? null
         : !current || !data
@@ -244,27 +236,27 @@ export function NewStudy({
             : bySignals && data.unreadySignals
               ? data.unreadySignals
               : !bySignals && !fallback.length
-                ? 'Pick the models to try.'
+                ? 'Pick at least one candidate model to try.'
                 : checked && 'error' in checked
                   ? sentence(checked.error)
                   : unserved
                     ? sentence(unserved)
                     : baseline === 'model' && !baselineModel
-                      ? 'Pick the baseline’s model.'
+                      ? 'Pick a baseline model.'
                       : !runsOn.length
                         ? baseline === 'routing'
-                          ? 'Every combination is the base routing, which is the baseline: try other models.'
-                          : 'Every model it tries is the baseline’s: try another.'
+                          ? 'Every combination matches the baseline routing — pick different candidate models.'
+                          : 'Every candidate matches the baseline model — pick another model or change effort.'
                         : runsOn.length > data.limits.configs
-                          ? `${runsOn.length} configs: a study runs at most ${data.limits.configs} besides its baseline.`
+                          ? `${runsOn.length} candidates exceeds the limit of ${data.limits.configs} per study.`
                           : !(wanted >= 0)
-                            ? 'Ask for 0 or more sessions at random.'
+                            ? 'Random session count must be 0 or greater.'
                             : total < 1
-                              ? 'Choose a session, or ask for some at random.'
+                              ? 'Choose at least one session, or set random sessions above 0.'
                               : total * configs > data.limits.runs
-                                ? `${total * configs} runs: a study runs at most ${data.limits.runs}.`
+                                ? `${total * configs} runs exceeds the limit of ${data.limits.runs} per study.`
                                 : !(parallelN >= 1)
-                                  ? 'Run at least one at a time.'
+                                  ? 'Parallel runs must be at least 1.'
                                   : rubricsWhy
 
   async function submit() {
@@ -278,9 +270,9 @@ export function NewStudy({
         ...(baseline === 'routing'
           ? { base: base!, baseline: { routing: true } }
           : { baseline: { model: baselineModel } }),
-        sessions: wanted,
+        sessions: randomCount,
         chosen: chosen.map((s) => s.id),
-        ...sessionRange.range,
+        ...(randomCount > 0 ? sessionRange.range : {}),
         settings: { parallel: parallelN, ...support },
         ...(edited ? { rubrics: edited } : {}),
         effort: efforts,
@@ -300,6 +292,17 @@ export function NewStudy({
     error instanceof ApiError && Array.isArray(error.payload.errors)
       ? (error.payload.errors as Array<{ message?: string }>)
       : []
+
+  const effortSummary =
+    effortOf.baseline === effortOf.candidates
+      ? effortOf.baseline || 'harness default'
+      : `baseline ${effortOf.baseline || 'default'} / candidates ${effortOf.candidates || 'default'}`
+  const supportSummary =
+    support.grader && support.grader === support.simulator && support.grader === support.environment
+      ? shortModel(support.grader)
+      : support.grader
+        ? 'custom models'
+        : 'default'
 
   return (
     <Dialog
@@ -330,13 +333,50 @@ export function NewStudy({
             ) : null}
           </Alert>
         ) : null}
-        {loadError ? <Alert>Could not load what a study can be made with: {loadError.message}</Alert> : null}
+        {loadError ? <Alert>Could not load study options: {loadError.message}</Alert> : null}
 
-        <Field label="Name">
-          <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Plans on Sonnet?" autoFocus />
-        </Field>
+        <div className="grid gap-4 sm:grid-cols-[1fr_auto] sm:items-end">
+          <Field label="Study name">
+            <Input
+              value={name}
+              onChange={(e) => {
+                setNameTouched(true)
+                setName(e.target.value)
+              }}
+              placeholder="e.g. Sonnet 4.6 vs Opus 4.6"
+              autoFocus
+            />
+          </Field>
+          <Field label="What to benchmark">
+            <Seg
+              options={STUDY_MODES}
+              value={bySignals ? 'signals' : 'models'}
+              onChange={(m) => {
+                if (m === 'signals' && data?.unreadySignals) return
+                setBySignals(m === 'signals')
+              }}
+            />
+          </Field>
+        </div>
 
-        <Field label={bySignals ? 'Everything else' : 'Models to try'}>
+        {data?.unreadySignals && !bySignals ? (
+          <p className="-mt-3 text-[12px] text-muted-fg">Signal routing unavailable: {data.unreadySignals}</p>
+        ) : null}
+
+        {bySignals ? (
+          <div className="flex flex-col gap-3 rounded-control border border-border p-3.5">
+            <div className="flex flex-col gap-0.5">
+              <div className="text-[13px] font-semibold text-fg">Signal routing rules</div>
+              <p className="text-[12px] text-muted-fg">
+                Route matching turns to candidate models. Picking multiple models on an entry expands into one routing
+                config per combination.
+              </p>
+            </div>
+            <EntriesEditor entries={entries} onChange={setEntries} signals={data?.signals ?? []} models={models} />
+          </div>
+        ) : null}
+
+        <Field label={bySignals ? 'Everything else (default model)' : 'Models to try'}>
           <MultiSelect
             all="Pick models"
             noun="models"
@@ -347,10 +387,10 @@ export function NewStudy({
           />
           <p className="mt-1 text-[12px] text-muted-fg">
             {!bySignals
-              ? 'Each runs every session from its first turn to its last, as the one model for every turn, and is graded against what the session itself did.'
+              ? 'Each selected model replays every session from start to finish and is graded against the original session.'
               : forAll
-                ? 'An entry for all signals is Everything else, so leave this empty: every turn no other entry matches goes to that entry’s models.'
-                : 'The default list: every turn no entry below matches goes here, harness prompts such as titles included. Nothing stands behind it: a request its model can’t serve fails, as it would if published.'}
+                ? 'A rule above already matches all signals, so leave this empty.'
+                : 'Default model for turns no rule above matches (including background prompts like session titles).'}
           </p>
         </Field>
 
@@ -360,7 +400,7 @@ export function NewStudy({
             {baseline === 'model' ? (
               <SearchSelect
                 aria-label="Baseline model"
-                className="w-[280px]"
+                className="w-[300px]"
                 {...PICK_A_MODEL}
                 options={models}
                 value={baselineModel}
@@ -373,181 +413,182 @@ export function NewStudy({
           </div>
           {baseline === 'model' ? (
             <p className="mt-1 text-[12px] text-muted-fg">
-              One model for every turn, so each verdict reads as against it: the model the chosen sessions ran on, until
-              another is picked.
+              Every candidate is compared and rated against this baseline model (prefilled from your selected sessions).
             </p>
+          ) : baseText ? (
+            <div className="mt-2 flex flex-col gap-2">
+              <p className="text-[12px] text-muted-fg">
+                Replays your published routing configuration. Replay runs use organization API keys and can&rsquo;t call
+                pass-through subscription models — replace any highlighted below.
+              </p>
+              <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
+                {baseText.rules.map((r, i) => (
+                  <BaseList
+                    key={i}
+                    label={entryName(r.match)}
+                    value={r.models}
+                    onChange={(ms) =>
+                      setBaseText(
+                        (b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models: ms } : x)) },
+                      )
+                    }
+                    choices={choices}
+                    servable={servable}
+                  />
+                ))}
+                <BaseList
+                  label="Everything else"
+                  value={baseText.default}
+                  onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
+                  choices={choices}
+                  servable={servable}
+                />
+              </div>
+            </div>
           ) : null}
         </Field>
 
-        <div className="flex flex-col gap-2">
-          <Label>Effort</Label>
-          <p className="-mt-1 text-[12px] text-muted-fg">
-            What the harness starts every turn at, whatever model the turn routes to; the gateway rounds it to the rungs
-            each model has. A candidate at another effort than the baseline touches every turn.
-          </p>
-          <div className="flex flex-wrap items-end gap-5">
-            {(
-              [
-                ['baseline', 'Baseline'],
-                ['candidates', 'Candidates'],
-              ] as const
-            ).map(([who, label]) => (
-              <div key={who} className="flex flex-col gap-1.5">
-                <Label htmlFor={`study-effort-${who}`}>{label}</Label>
-                <Select
-                  id={`study-effort-${who}`}
-                  className="w-[180px]"
-                  value={effortOf[who]}
-                  onChange={(e) => setEffortOf((s) => ({ ...s, [who]: e.target.value as '' | StudyEffort }))}
-                >
-                  {EFFORT_CHOICES.map((o) => (
-                    <option key={o.value} value={o.value}>
-                      {o.label}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="flex flex-col gap-2">
-          <Label>Sessions</Label>
-          <SessionChooser value={chosen} onChange={setChosen} />
-        </div>
-        <div className="flex flex-wrap items-end gap-5">
-          <Field label={chosen.length ? 'And at random' : 'At random'}>
-            <Input
-              type="number"
-              min={0}
-              className="w-[100px] font-mono"
-              value={sessions}
-              onChange={(e) => setSessions(e.target.value)}
-            />
-          </Field>
-          <SessionRangeField state={sessionRange} />
-        </div>
-        <div className="-mt-2 text-[13px] text-muted-fg">
-          {current && data ? (
-            <>
-              <b className="font-mono text-fg">{data.sessions.pickable}</b>{' '}
-              {data.sessions.pickable === 1 ? 'session' : 'sessions'} started in this range
-              {data.sessions.meanCostUsd !== null ? (
-                <> · {money(data.sessions.meanCostUsd)} each on average</>
-              ) : null}.{' '}
-              {bySignals
-                ? 'Those at random are picked from the ones the rule touches'
-                : 'Those at random are picked from these'}
-              {chosen.length ? '; the range is theirs alone' : ''}.
-            </>
-          ) : (
-            'Loading the sessions in this range…'
-          )}
-        </div>
-
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-          {ROLES.map(([role, label]) => (
-            <div key={role} className="flex flex-col gap-1.5">
-              <Label htmlFor={`study-${role}`}>{label}</Label>
-              <SearchSelect
-                id={`study-${role}`}
-                {...PICK_A_MODEL}
-                options={models}
-                value={support[role]}
-                onChange={(m) => setSupport((s) => ({ ...s, [role]: m }))}
-              />
-            </div>
-          ))}
+        <div className="flex flex-col gap-3 rounded-control border border-border p-3.5">
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="study-parallel">Parallel runs</Label>
-            <Input
-              id="study-parallel"
-              inputMode="numeric"
-              value={parallel}
-              onChange={(e) => setParallel(e.target.value)}
-            />
+            <Label>Sessions to replay</Label>
+            <SessionChooser value={chosen} onChange={setChosen} />
+          </div>
+          <div className="flex flex-wrap items-end gap-4 border-t border-border pt-3">
+            <Field label={chosen.length ? 'Additional random sessions' : 'Random sessions'}>
+              <Input
+                type="number"
+                min={0}
+                className="w-[96px] font-mono"
+                value={sessions}
+                onChange={(e) => setSessions(e.target.value)}
+              />
+            </Field>
+            {randomCount > 0 ? <SessionRangeField state={sessionRange} /> : null}
+          </div>
+          <div className="text-[12.5px] text-muted-fg">
+            {randomCount === 0 ? (
+              '0 random sessions — only the sessions you pick above will run. Increase above 0 to also sample sessions from a time window.'
+            ) : current && data ? (
+              <>
+                <b className="font-mono text-fg">{data.sessions.pickable}</b> eligible{' '}
+                {data.sessions.pickable === 1 ? 'session' : 'sessions'} in this window
+                {data.sessions.meanCostUsd !== null ? <> · {money(data.sessions.meanCostUsd)} avg spend</> : null}.{' '}
+                {bySignals
+                  ? 'Random picks only keep sessions where a candidate re-routes at least one turn.'
+                  : 'Random sessions are sampled from this window.'}
+              </>
+            ) : (
+              'Checking eligible sessions in window…'
+            )}
           </div>
         </div>
-        <label className="flex items-center gap-2 text-[12.5px] text-muted-fg">
-          <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
-          Re-run existing runs: run every config of every session again, reusing none an earlier study made
-        </label>
 
-        <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
-          <button
-            type="button"
-            className="flex items-center gap-2 text-left text-[13px] font-medium disabled:cursor-not-allowed"
-            aria-expanded={bySignals}
-            disabled={!bySignals && Boolean(data?.unreadySignals)}
-            onClick={() => setBySignals((open) => !open)}
-          >
-            <span aria-hidden>{bySignals ? '▾' : '▸'}</span>
-            Route by signals
-          </button>
-          <p className="-mt-2 text-[12px] text-muted-fg">
-            {!bySignals && data?.unreadySignals
-              ? data.unreadySignals
-              : 'Entries that send the turns a signal matches to other models, and the current routing as a baseline. Each config is exactly these entries, one model each, plus Everything else; none of the published routing’s rules are in it.'}
-          </p>
-          {bySignals ? (
-            <>
-              <EntriesEditor entries={entries} onChange={setEntries} signals={data?.signals ?? []} models={models} />
-              {baseline === 'routing' && baseText ? (
-                <div className="flex flex-col gap-2">
-                  <Label>Base routing</Label>
-                  <p className="-mt-1 text-[12px] text-muted-fg">
-                    What the baseline runs: the published routing. Its runs call on the Mining key, so swap out any
-                    model that key can&rsquo;t be served, such as a subscription&rsquo;s. The configs don&rsquo;t use
-                    it.
-                  </p>
-                  <div className="flex flex-col gap-2.5 rounded-control border border-border px-3 py-3">
-                    {baseText.rules.map((r, i) => (
-                      <BaseList
-                        key={i}
-                        label={entryName(r.match)}
-                        value={r.models}
-                        onChange={(models) =>
-                          setBaseText(
-                            (b) => b && { ...b, rules: b.rules.map((x, j) => (j === i ? { ...x, models } : x)) },
-                          )
-                        }
-                        choices={choices}
-                        servable={servable}
-                      />
-                    ))}
-                    <BaseList
-                      label="Everything else"
-                      value={baseText.default}
-                      onChange={(text) => setBaseText((b) => b && { ...b, default: text })}
-                      choices={choices}
-                      servable={servable}
+        {/* Progressive disclosure: Advanced settings */}
+        <div className="flex flex-col gap-3 rounded-control border border-border px-3.5 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <button
+              type="button"
+              className="flex items-center gap-2 text-left text-[13px] font-medium text-fg"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((v) => !v)}
+            >
+              <span aria-hidden>{advancedOpen ? '▾' : '▸'}</span>
+              Advanced settings
+            </button>
+            <span className="text-[12px] text-muted-fg">
+              Effort: <span className="font-mono text-fg">{effortSummary}</span> · Eval:{' '}
+              <span className="font-mono text-fg">{supportSummary}</span> · {parallel || '—'} parallel
+              {force ? ' · Cache off' : ''}
+            </span>
+          </div>
+          {advancedOpen ? (
+            <div className="flex flex-col gap-4 border-t border-border pt-3">
+              <div className="flex flex-col gap-2">
+                <Label>Reasoning effort</Label>
+                <p className="-mt-1 text-[12px] text-muted-fg">
+                  Starting effort passed to the coding agent on every turn (rounded by the gateway to each model’s
+                  supported rungs).
+                </p>
+                <div className="flex flex-wrap items-end gap-4">
+                  {(
+                    [
+                      ['baseline', 'Baseline'],
+                      ['candidates', 'Candidates'],
+                    ] as const
+                  ).map(([who, label]) => (
+                    <div key={who} className="flex flex-col gap-1.5">
+                      <Label htmlFor={`study-effort-${who}`}>{label}</Label>
+                      <Select
+                        id={`study-effort-${who}`}
+                        className="w-[180px]"
+                        value={effortOf[who]}
+                        onChange={(e) => setEffortOf((s) => ({ ...s, [who]: e.target.value as '' | StudyEffort }))}
+                      >
+                        {EFFORT_CHOICES.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </Select>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                {ROLES.map(([role, label]) => (
+                  <div key={role} className="flex flex-col gap-1.5">
+                    <Label htmlFor={`study-${role}`}>{label}</Label>
+                    <SearchSelect
+                      id={`study-${role}`}
+                      {...PICK_A_MODEL}
+                      options={models}
+                      value={support[role]}
+                      onChange={(m) => setSupport((s) => ({ ...s, [role]: m }))}
                     />
                   </div>
+                ))}
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="study-parallel">Parallel runs</Label>
+                  <Input
+                    id="study-parallel"
+                    inputMode="numeric"
+                    value={parallel}
+                    onChange={(e) => setParallel(e.target.value)}
+                  />
                 </div>
-              ) : null}
-            </>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted-fg">
+                <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
+                Re-run from scratch (do not reuse matching runs from earlier studies)
+              </label>
+            </div>
           ) : null}
         </div>
 
+        {/* Progressive disclosure: Grading & judging criteria */}
         {defaultRubrics && rubrics ? (
-          <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
-            <button
-              type="button"
-              className="flex items-center gap-2 text-left text-[13px] font-medium"
-              aria-expanded={gradingOpen}
-              onClick={() => setGradingOpen((open) => !open)}
-            >
-              <span aria-hidden>{gradingOpen ? '▾' : '▸'}</span>
-              Grading
-            </button>
-            <p className="-mt-2 text-[12px] text-muted-fg">
-              How each run is scored, and how two runs of a session are compared. Starts as the default. Changes apply
-              to this study only and can&rsquo;t be made once it starts. Runs from earlier studies are reused only if
-              they were graded the same way.
-            </p>
+          <div className="flex flex-col gap-3 rounded-control border border-border px-3.5 py-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                className="flex items-center gap-2 text-left text-[13px] font-medium text-fg"
+                aria-expanded={gradingOpen}
+                onClick={() => setGradingOpen((open) => !open)}
+              >
+                <span aria-hidden>{gradingOpen ? '▾' : '▸'}</span>
+                Grading & judging criteria
+              </button>
+              <Badge tone={edited ? 'warn' : 'muted'}>{edited ? 'Customized' : 'Default'}</Badge>
+            </div>
             {gradingOpen ? (
-              <>
-                <div>
+              <div className="flex flex-col gap-3 border-t border-border pt-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-[12px] text-muted-fg">
+                    Applies to this study only and locks once started. Earlier runs are reused only when grading
+                    criteria match.
+                  </p>
                   <Button
                     size="sm"
                     variant="outline"
@@ -559,22 +600,22 @@ export function NewStudy({
                 </div>
                 <RubricsEditor value={rubrics} defaults={defaultRubrics} onChange={setRubrics} />
                 {rubricsWhy ? <p className="text-[12.5px] text-danger">{rubricsWhy}</p> : null}
-              </>
+              </div>
             ) : null}
           </div>
         ) : null}
 
         {planned ? (
           <div className="flex flex-col gap-1.5">
-            <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Configs</div>
+            <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
+              {bySignals ? 'Routing configs in this study' : 'Models in this study'}
+            </div>
             <ul className="flex flex-col gap-1 text-[13px]">
               <li>
-                <span className="font-medium">Baseline</span>
-                <span className="text-muted-fg">
-                  {' '}
-                  ·{' '}
+                <Badge>Baseline</Badge>{' '}
+                <span className="ml-1 font-mono text-[12.5px] text-muted-fg">
                   {effortLabel(
-                    baseline === 'routing' ? 'the base routing' : baselineModel || 'pick a model',
+                    baseline === 'routing' ? 'Current routing' : shortModel(baselineModel) || 'pick a model',
                     efforts.baseline,
                   )}
                 </span>
@@ -582,9 +623,9 @@ export function NewStudy({
               {planned.map((c) => {
                 const dropped = sameAsBaseline(c, against, efforts.baseline)
                 return (
-                  <li key={c.label} className={cn(dropped && 'text-subtle line-through')}>
-                    {c.label}
-                    {dropped ? <span className="ml-1.5 no-underline"> (same as baseline)</span> : null}
+                  <li key={c.label} className={cn('font-mono text-[12.5px]', dropped && 'text-subtle line-through')}>
+                    {shortLabel(c.label)}
+                    {dropped ? <span className="ml-1.5 font-sans no-underline">(same as baseline)</span> : null}
                   </li>
                 )
               })}
@@ -592,13 +633,12 @@ export function NewStudy({
           </div>
         ) : null}
 
-        <EstimateTiles estimate={estimate} configs={configs} force={force} />
+        <EstimateTiles estimate={estimate} configs={configs} force={force} bySignals={bySignals} />
       </div>
     </Dialog>
   )
 }
 
-/** One of the base's lists: what it is for, its models in fallback order, and those the Mining key can't be served. */
 function BaseList({
   label,
   value,
@@ -622,7 +662,7 @@ function BaseList({
         <ModelInput list value={value} onChange={onChange} choices={choices} />
         {unserved.length ? (
           <p className="text-[12px] text-danger">
-            The Mining key can&rsquo;t be served <span className="font-mono">{unserved.join(', ')}</span>
+            Organization API keys can&rsquo;t serve <span className="font-mono">{unserved.join(', ')}</span>
           </p>
         ) : null}
       </div>

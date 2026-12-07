@@ -11,7 +11,8 @@ import { duration, plural } from '../benchmarks/fmt'
 export const named = (repos: string[]) =>
   repos.length < 2 ? (repos[0] ?? '') : `${repos.slice(0, -1).join(', ')} and ${repos[repos.length - 1]}`
 
-export function stepLabel(step: StudyStep): string {
+export function stepLabel(step: StudyStep, bySignals = false): string {
+  const unit = bySignals ? 'routing config' : 'model'
   switch (step.kind) {
     case 'harness':
       return step.how === 'build' ? 'Build the harness image' : 'Download the harness image'
@@ -25,8 +26,8 @@ export function stepLabel(step: StudyStep): string {
       return step.sessions ? `Prepare ${plural(step.sessions, 'session')}` : 'Prepare the sessions'
     case 'runs':
       return step.sessions
-        ? `Run ${plural(step.configs, 'config')} on ${plural(step.sessions, 'session')}`
-        : `Run ${plural(step.configs, 'config')}`
+        ? `Run ${plural(step.configs, unit)} on ${plural(step.sessions, 'session')}`
+        : `Run ${plural(step.configs, unit)}`
     case 'judging':
       return 'Pairwise judging'
   }
@@ -107,7 +108,9 @@ export function stepStatus(step: StudyStep, now: number): string {
 }
 
 /** What the step does and why: the line on hover. */
-export function stepHover(step: StudyStep): string {
+export function stepHover(step: StudyStep, bySignals = false): string {
+  const unit = bySignals ? 'routing config' : 'model'
+  const units = bySignals ? 'routing configs' : 'models'
   switch (step.kind) {
     case 'harness':
       return step.how === 'build'
@@ -131,11 +134,11 @@ export function stepHover(step: StudyStep): string {
         'Later studies of the same session reuse it.'
       )
     case 'runs':
-      return 'Each config run on each session.'
+      return `Each ${unit} run on each session.`
     case 'judging':
       return (
-        "A judge model reads two configs' runs of the same session side by side and says which did better, for each " +
-        "pair of configs on each session. A pair judged in an earlier study that reused both runs isn't judged again."
+        `A judge model reads two ${units}' runs of the same session side by side and says which did better, for each ` +
+        `pair of ${units} on each session. A pair judged in an earlier study that reused both runs isn't judged again.`
       )
   }
 }

@@ -1,19 +1,10 @@
 /**
- * Benchmarks → Sandbox: where the organization's studied sessions are
- * replayed (docs/session-analytics.md, E5 "Setup"), above the studies.
+ * Benchmarks → Replay sandboxes (`SandboxPanel`): where studied sessions are
+ * replayed and which preparation/grading & judge models evaluate them.
  *
- * Until a setup is chosen this is a panel asking for one, and study creation
- * waits on it. After, it is a compact line saying what was chosen and how the
- * mining service's last check of it went, with an Edit that opens the same
- * form. Modal's token secret is never sent back: the form's secret field
- * starts empty, and empty keeps the one stored.
- *
- * Sandboxes start from our image, which is public, unless the organization
- * names one of its own; only its own can be private, and only on Modal is it
- * pulled with a Secret the organization keeps there.
- *
- * The setup also names the mining model: the model a study's prep asks, from those the published configuration serves on a credential of its
- * own. Saving mints a "Mining" key for whoever saves, shown on the Keys page.
+ * Aligns terminology with Onboarding (`ReviewRunStep.tsx`): "Local Docker",
+ * "Preparation & grading model", and "Judge panel" instead of internal
+ * "Mining model" / "mining asks" wording.
  */
 import { useState, type ReactNode } from 'react'
 import { ApiError, sandbox as sandboxApi, type SandboxProvider, type SandboxSetup, type SandboxShown } from '@/lib/api'
@@ -27,18 +18,22 @@ import { SearchSelect } from '@/components/ui/search-select'
 import { Seg } from '@/components/ui/seg'
 import { countHint, countOnPick } from '@/components/sandbox-count'
 
-const NAMES: Record<SandboxProvider, string> = { kubernetes: 'Kubernetes', docker: 'Docker', modal: 'Modal' }
+export const SANDBOX_PROVIDER_NAMES: Record<SandboxProvider, string> = {
+  kubernetes: 'Kubernetes',
+  docker: 'Local Docker',
+  modal: 'Modal',
+}
 
-/** What each choice means, in a line. */
 const ABOUT: Record<SandboxProvider, string> = {
-  kubernetes:
-    'A pod per sandbox in this deployment’s cluster, isolated by gVisor, with no network while sessions replay.',
-  docker: 'Containers on this deployment’s Docker host. For development and single-host installs.',
-  modal: 'Sandboxes in your own Modal workspace, run on your token. Their snapshots are kept there.',
+  kubernetes: 'Isolated pods in this deployment’s cluster, run without network access during replay.',
+  docker: 'Containers on this host’s Docker daemon, without network access during replay.',
+  modal: 'Remote sandboxes in your Modal workspace using your API token.',
 }
 
 const when = (iso: string) =>
   new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+const bareModel = (m: string) => m.slice(m.indexOf('/') + 1)
 
 export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChange: (next: SandboxShown) => void }) {
   const [editing, setEditing] = useState(false)
@@ -46,12 +41,12 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
 
   if (!setup) {
     return (
-      <Card>
+      <Card id="sandbox-setup-card">
         <CardHeader>
-          <CardTitle>Sandboxes</CardTitle>
+          <CardTitle>Replay sandboxes</CardTitle>
           <CardDescription>
-            Sessions are replayed in sandboxes, each started from a snapshot of its repos. Choose where they run before
-            creating a study; you can change it later.
+            Sessions replay in isolated sandboxes built from each repository’s history. Choose where sandboxes run and a
+            preparation & grading model before starting your first study.
           </CardDescription>
         </CardHeader>
         <CardBody>
@@ -69,10 +64,10 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
   }
 
   return (
-    <div className="flex flex-col gap-3 rounded-control border border-border bg-surface p-4">
+    <div className="flex flex-col gap-3 rounded-panel border border-border bg-surface p-4 shadow-card">
       {editing ? (
         <>
-          <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</div>
+          <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Replay sandboxes</div>
           <SandboxForm
             offered={offered}
             defaultBaseImage={defaultBaseImage}
@@ -99,7 +94,6 @@ export function SandboxPanel({ shown, onChange }: { shown: SandboxShown; onChang
   )
 }
 
-/** The setup in a line, its last check, and Edit and Remove. */
 function SandboxSummary({
   offered,
   defaultBaseImage,
@@ -131,31 +125,31 @@ function SandboxSummary({
   const details: ReactNode[] = [
     ...(setup.provider === 'modal' && setup.modalTokenId ? [`token ${setup.modalTokenId}`] : []),
     setup.baseImage ? (
-      <span className="break-all font-mono text-[12px] text-fg" title="Base image">
+      <span className="break-all font-mono text-[12px] text-fg" title="Custom base image">
         {setup.baseImage}
       </span>
     ) : (
-      <span title={defaultBaseImage}>our image</span>
+      <span title={defaultBaseImage}>default image</span>
     ),
     ...(setup.provider === 'modal' && setup.modalRegistrySecret
       ? [
-          <span title="Modal Secret the base image is pulled with">
+          <span title="Modal Secret used to pull custom base image">
             pulled with <span className="font-mono text-[12px] text-fg">{setup.modalRegistrySecret}</span>
           </span>,
         ]
       : []),
-    `up to ${setup.maxSandboxes} at once`,
+    `up to ${setup.maxSandboxes} in parallel`,
     setup.miningModel ? (
-      <span title="Mining model">
-        mining asks <span className="font-mono text-[12px] text-fg">{setup.miningModel}</span>
+      <span title={`Preparation & grading model: ${setup.miningModel}`}>
+        prep & grading: <span className="font-mono text-[12px] text-fg">{bareModel(setup.miningModel)}</span>
       </span>
     ) : (
-      'no mining model chosen'
+      'no prep model selected'
     ),
     ...(setup.judges.length
       ? [
-          <span title="Judge panel">
-            judged by <span className="font-mono text-[12px] text-fg">{setup.judges.join(', ')}</span>
+          <span title={`Judge panel: ${setup.judges.join(', ')}`}>
+            judges: <span className="font-mono text-[12px] text-fg">{setup.judges.map(bareModel).join(', ')}</span>
           </span>,
         ]
       : []),
@@ -164,8 +158,8 @@ function SandboxSummary({
   return (
     <>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <span className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">Sandbox</span>
-        <span className="text-[14px] font-medium">{NAMES[setup.provider]}</span>
+        <span className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Replay sandboxes</span>
+        <span className="text-[14px] font-medium">{SANDBOX_PROVIDER_NAMES[setup.provider]}</span>
         <span className="min-w-0 text-[13px] text-muted-fg">
           {details.map((part, i) => (
             <span key={i}>
@@ -175,15 +169,15 @@ function SandboxSummary({
           ))}
         </span>
         {!offered.includes(setup.provider) ? (
-          <Badge tone="warn">no longer offered here</Badge>
+          <Badge tone="warn">Unavailable here</Badge>
         ) : setup.checkError ? (
-          <Badge tone="danger">check failed</Badge>
+          <Badge tone="danger">Check failed</Badge>
         ) : setup.checkedAt ? (
           <Badge tone="primary" title={`Checked ${when(setup.checkedAt)}`}>
-            working
+            Working
           </Badge>
         ) : (
-          <Badge>not checked yet</Badge>
+          <Badge>Pending check</Badge>
         )}
         {setup.checkedAt && !setup.checkError ? (
           <span className="text-[12px] text-muted-fg">checked {when(setup.checkedAt)}</span>
@@ -197,7 +191,7 @@ function SandboxSummary({
       </div>
       {setup.checkError ? (
         <Alert>
-          The last check{setup.checkedAt ? `, ${when(setup.checkedAt)},` : ''} failed: {setup.checkError}
+          Last health check{setup.checkedAt ? ` (${when(setup.checkedAt)})` : ''} failed: {setup.checkError}
         </Alert>
       ) : null}
       {error ? <Alert>{error.message}</Alert> : null}
@@ -205,10 +199,6 @@ function SandboxSummary({
   )
 }
 
-/**
- * Choose or change the setup. For a setup already kept, the fields start from
- * it, except Modal's secret, which is never sent back: empty keeps it.
- */
 function SandboxForm({
   offered,
   defaultBaseImage,
@@ -229,7 +219,6 @@ function SandboxForm({
   const [provider, setProvider] = useState<SandboxProvider>(setup?.provider ?? offered[0] ?? 'modal')
   const [tokenId, setTokenId] = useState(setup?.modalTokenId ?? '')
   const [secret, setSecret] = useState('')
-  /** An image of the organization's own, rather than ours. */
   const [own, setOwn] = useState(Boolean(setup?.baseImage))
   const [baseImage, setBaseImage] = useState(setup?.baseImage ?? '')
   const [registrySecret, setRegistrySecret] = useState(setup?.modalRegistrySecret ?? '')
@@ -240,7 +229,6 @@ function SandboxForm({
   const [busy, setBusy] = useState(false)
 
   const modal = provider === 'modal'
-  /** The models served, after `kept`: those already chosen that no longer are, so they show and can be unpicked. */
   const served = (kept: string[]) => [
     ...kept.filter((m) => !miningModels.includes(m)).map((m) => ({ value: m, label: `${m} (no longer served)` })),
     ...miningModels.map((m) => ({ value: m, label: m })),
@@ -249,7 +237,6 @@ function SandboxForm({
     setMax(countOnPick(max, provider, next, defaultMaxSandboxes))
     setProvider(next)
   }
-  /** A secret is stored for this token id: empty keeps it. A new id needs its own. */
   const keeps = Boolean(setup?.hasModalSecret && setup.modalTokenId === tokenId.trim())
 
   async function save() {
@@ -280,23 +267,23 @@ function SandboxForm({
   const fieldError = (path: string) => (error instanceof ApiError ? error.field(path) : undefined)
   return (
     <div className="flex flex-col gap-4">
-      <Field label="Run sandboxes on" error={fieldError('provider')} hint={ABOUT[provider]}>
+      <Field label="Sandbox provider" error={fieldError('provider')} hint={ABOUT[provider]}>
         <div>
-          <Seg options={offered.map((p) => ({ value: p, label: NAMES[p] }))} value={provider} onChange={pick} />
+          <Seg
+            options={offered.map((p) => ({ value: p, label: SANDBOX_PROVIDER_NAMES[p] }))}
+            value={provider}
+            onChange={pick}
+          />
         </div>
       </Field>
-      {offered.length === 1 ? (
+      {offered.length === 1 && provider === 'modal' ? (
         <p className="-mt-2 text-[12.5px] text-muted-fg">
-          This deployment runs no sandboxes of its own, so Modal, on your own token, is the way here.
+          Sandboxes on this deployment run remotely in your Modal workspace using your API token.
         </p>
       ) : null}
       {modal ? (
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field
-            label="Modal token ID"
-            error={fieldError('modalTokenId')}
-            hint="From your Modal workspace’s API tokens."
-          >
+          <Field label="Modal token ID" error={fieldError('modalTokenId')} hint="From your Modal workspace API tokens.">
             <Input value={tokenId} onChange={(e) => setTokenId(e.target.value)} placeholder="ak-…" autoComplete="off" />
           </Field>
           <Field
@@ -304,15 +291,15 @@ function SandboxForm({
             error={fieldError('modalTokenSecret')}
             hint={
               keeps
-                ? 'Stored, and never shown again. Leave it empty to keep it.'
-                : 'Sealed for your organization once saved, and never shown again.'
+                ? 'Stored and encrypted. Leave empty to keep it.'
+                : 'Encrypted for your organization once saved, and never shown again.'
             }
           >
             <Input
               type="password"
               value={secret}
               onChange={(e) => setSecret(e.target.value)}
-              placeholder={keeps ? 'Leave empty to keep the stored secret' : 'as-…'}
+              placeholder={keeps ? 'Leave empty to keep stored secret' : 'as-…'}
               autoComplete="new-password"
             />
           </Field>
@@ -324,16 +311,16 @@ function SandboxForm({
           error={fieldError('baseImage')}
           hint={
             own
-              ? 'Your own image to start sandboxes from, with git, Python, Node, zsh and faketime, as ours has.'
-              : 'Ours, public: git, Python, Node, zsh and faketime, and nothing to pull it with.'
+              ? 'Custom container image with git, Python, Node, zsh, and faketime installed.'
+              : 'Default public image with git, Python, Node, and shell tools pre-installed.'
           }
         >
           <div className="flex flex-col gap-2">
             <div>
               <Seg
                 options={[
-                  { value: false, label: 'Ours' },
-                  { value: true, label: 'My own' },
+                  { value: false, label: 'Default' },
+                  { value: true, label: 'Custom' },
                 ]}
                 value={own}
                 onChange={setOwn}
@@ -345,7 +332,7 @@ function SandboxForm({
                 onChange={(e) => setBaseImage(e.target.value)}
                 placeholder="ghcr.io/acme/base:1.2"
                 className="font-mono text-[13px]"
-                aria-label="Your base image"
+                aria-label="Custom base image"
               />
             ) : (
               <Input
@@ -353,7 +340,7 @@ function SandboxForm({
                 readOnly
                 disabled
                 className="font-mono text-[13px]"
-                aria-label="Our base image"
+                aria-label="Default base image"
               />
             )}
           </div>
@@ -374,7 +361,7 @@ function SandboxForm({
         <Field
           label="Registry secret (optional)"
           error={fieldError('modalRegistrySecret')}
-          hint="If your image is in a private registry: the name of a Secret in your Modal workspace that Modal pulls it with. Its keys pick the registry: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and AWS_REGION (or AWS_ROLE_ARN and AWS_REGION) for ECR, SERVICE_ACCOUNT_JSON for Google Artifact Registry, REGISTRY_USERNAME and REGISTRY_PASSWORD for any other."
+          hint="For private images: name of a Modal Secret with registry credentials (ECR: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION; GAR: SERVICE_ACCOUNT_JSON; generic: REGISTRY_USERNAME / REGISTRY_PASSWORD)."
         >
           <Input
             value={registrySecret}
@@ -386,16 +373,16 @@ function SandboxForm({
         </Field>
       ) : null}
       <Field
-        label="Mining model"
+        label="Preparation & grading model"
         error={fieldError('miningModel')}
         hint={
           miningModels.length
-            ? 'Asked through the gateway to prepare each session for replay: which calls reached outside, the simulated user’s script and the decision list, whatever the study’s own run settings. Its spend shows on Usage under a Mining key.'
-            : 'None to pick: publish a configuration with a provider that has a credential of its own.'
+            ? 'Prepares each session repository, scripts simulated follow-up messages, and grades runs using organization provider keys.'
+            : 'No API-key models available: publish a provider configuration with an organization API key in Gateway → Providers.'
         }
       >
         <SearchSelect
-          aria-label="Mining model"
+          aria-label="Preparation and grading model"
           placeholder="Pick a model"
           search="Search models"
           noun="models"
@@ -406,12 +393,12 @@ function SandboxForm({
         />
       </Field>
       <Field
-        label="Judges"
+        label="Judge panel"
         error={fieldError('judges')}
-        hint="Studies compare two models' work with one judge, drawn per pair from these. A judge favours its own model's work, so a panel of different families is fairer. None picked: the mining model judges."
+        hint="Draws one judge per pairwise comparison. Including multiple model families reduces self-preference bias. Leave empty to judge with the preparation model."
       >
         <MultiSelect
-          all="Mining model judges"
+          all="Prep model judges"
           noun="models"
           search="Search models"
           options={served(judges)}

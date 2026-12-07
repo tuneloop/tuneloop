@@ -1,33 +1,37 @@
 /**
- * One study: what it is (its configs, baseline and range), how far it has got
- * (sessions picked of wanted, runs done, comparisons judged, spend against
- * the estimate), its results once rated (each candidate against the
- * baseline, quality against cost, the leaderboard), its configs, and the sessions it kept with their references' flags
- * and each config's run and score, marked when it reuses an earlier study's
- * run of the session. A session opens its page, and a run's cell its run's.
- * Read again while it is picking, running or judging. Sessions and configs can
- * be added to it (AL-286) unless it was cancelled or failed; until it is rated
- * again, its ratings are those from before. All of that is its Results tab;
- * its Grading tab is what its grader and judge were told and asked, fixed
- * when it was made (`Rubrics.tsx`).
+ * Study detail page (`/benchmarks?study=<id>`):
+ * - 4-tile KPI strip (omitting routing-only noise on model-only studies)
+ * - State-aware Pipeline steps (near top while live/failed; collapsed below Sessions once done)
+ * - Unified sortable `Results` card (merging Against the baseline, Leaderboard, and Configs)
+ * - Interactive `Quality vs. cost` scatter card
+ * - Scrollable, sortable, filterable `Sessions` matrix with named model/config headers
  */
 import { useEffect, useMemo, useState } from 'react'
-import { studies as studiesApi, type Study } from '@/lib/api'
-import { Alert } from '@/components/ui/misc'
+import { studies as studiesApi, type Study, type StudySession } from '@/lib/api'
+import { entryName } from '@/lib/study-rule'
+import { Alert, Badge } from '@/components/ui/misc'
 import { Button } from '@/components/ui/button'
+import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConfirmButton } from '@/components/ui/confirm-button'
+import { Input } from '@/components/ui/input'
+import { MultiSelect } from '@/components/ui/multi-select'
 import { Seg } from '@/components/ui/seg'
+import { Tile } from '@/components/ui/tile'
 import { navigate } from '@/router'
 import { cn } from '@/lib/utils'
-import { Leaderboard, QualityCost, pct, signed } from '../benchmarks/Judging'
+import { costDeltaText, QualityCost, signed } from '../benchmarks/Judging'
+import { HARNESS_LABEL, FOLD } from '../benchmarks/sides'
 import {
   PageHead,
   Pill,
   POLL_MS,
   Reconnecting,
-  Section,
-  TableCard,
+  ScoreBar,
+  SortTh,
+  TableSkeleton,
+  Tag,
   day,
+  duration,
   money,
   plural,
   rangeText,
@@ -36,36 +40,61 @@ import {
   th,
   transient,
 } from '../benchmarks/parts'
+import type { StudyTab } from '../SessionReplay'
+import { getCachedStudy, setCachedStudy } from './cache'
 import {
-  Fact,
   PrepProgress,
   RunProgress,
   StudyStatusBadge,
   StudyStepsList,
   addable,
+  candidatePlural,
   flagName,
   live,
+  prepStatusLabel,
+  runStatusLabel,
   runTone,
   shortModel,
+  studyUnitNoun,
 } from './parts'
 import { AddConfigs } from './AddConfigs'
 import { AddSessions } from './AddSessions'
-import { againstBaseline, studyView, type AgainstBaseline } from './results'
+import { configColumnHeader, isSignalStudy, resultRows, studyView, type ResultRow } from './results'
 import { RubricsView } from './Rubrics'
 
-type Tab = 'results' | 'grading'
-const TABS: ReadonlyArray<{ value: Tab; label: string }> = [
+const TABS: ReadonlyArray<{ value: StudyTab; label: string }> = [
   { value: 'results', label: 'Results' },
   { value: 'grading', label: 'Grading' },
 ]
 
 const DROPPED: Record<string, string> = {
-  untouched: 'the rule changes none of their turns',
-  no_start: 'their start would not resolve in your repos',
+  untouched: '0 turns re-routed by the rule',
+  no_start: 'starting commit not found in repositories',
+}
+
+type ResultSort = 'elo' | 'score' | 'cost' | 'time' | 'sessions'
+type SessionFilter = 'all' | 'attention' | 'ready'
+const SESSION_FILTERS: ReadonlyArray<{ value: SessionFilter; label: string }> = [
+  { value: 'all', label: 'All' },
+  { value: 'attention', label: 'Needs attention' },
+  { value: 'ready', label: 'Completed' },
+]
+
+function sessionNeedsAttention(s: StudySession): boolean {
+  if (s.prep === 'failed') return true
+  return Object.values(s.runs).some((r) => r.status === 'error' || (r.score !== null && r.score < 0.4))
+}
+
+function sessionCompleted(s: StudySession, configCount: number): boolean {
+  if (s.prep !== 'ok') return false
+  const runs = Object.values(s.runs)
+  return runs.length >= configCount && runs.every((r) => r.status === 'ok' || r.status === 'reused')
 }
 
 export function StudyPage({
   id,
+  tab,
+  onTabChange,
   welcome = false,
   onDismissWelcome,
   onBack,
@@ -73,20 +102,32 @@ export function StudyPage({
   onRun,
 }: {
   id: string
+  tab: StudyTab
+  onTabChange: (next: StudyTab) => void
   welcome?: boolean
   onDismissWelcome?: () => void
   onBack: () => void
   onSession: (session: string) => void
   onRun: (run: string) => void
 }) {
-  const [study, setStudy] = useState<Study | null>(null)
+  const [study, setStudy] = useState<Study | null>(() => getCachedStudy(id))
   const [error, setError] = useState<Error | null>(null)
   const [cancelError, setCancelError] = useState<Error | null>(null)
   const [reload, setReload] = useState(0)
   const [adding, setAdding] = useState<'sessions' | 'configs' | null>(null)
-  const [tab, setTab] = useState<Tab>('results')
+
+  const [resSort, setResSort] = useState<ResultSort>('elo')
+  const [resDir, setResDir] = useState<'asc' | 'desc'>('desc')
+
+  const [sessFilter, setSessFilter] = useState<SessionFilter>('all')
+  const [sessRepos, setSessRepos] = useState<string[]>([])
+  const [sessQ, setSessQ] = useState('')
+  const [sessSort, setSessSort] = useState<string>('started')
+  const [sessDir, setSessDir] = useState<'asc' | 'desc'>('desc')
 
   useEffect(() => {
+    setStudy(getCachedStudy(id))
+    setError(null)
     let on = true
     let timer: number | undefined
     const load = () =>
@@ -94,6 +135,7 @@ export function StudyPage({
         .get(id)
         .then((res) => {
           if (!on) return
+          setCachedStudy(res.study)
           setStudy(res.study)
           setError(null)
           if (live(res.study.status)) timer = window.setTimeout(load, POLL_MS)
@@ -120,22 +162,109 @@ export function StudyPage({
     }
   }
 
-  /** Added to: it is picking again, so read it again, and go on polling. */
   function added() {
     setAdding(null)
     setReload((n) => n + 1)
   }
 
   const v = useMemo(() => (study ? studyView(study) : null), [study])
+  const unifiedRows = useMemo(() => (study ? resultRows(study) : []), [study])
+
+  const sortedResults = useMemo(() => {
+    const mult = resDir === 'asc' ? 1 : -1
+    const val = (r: ResultRow): number => {
+      if (resSort === 'score') return r.meanScore ?? -Infinity
+      if (resSort === 'cost') return r.costPerSession ?? Infinity
+      if (resSort === 'time') return r.secondsPerSession ?? Infinity
+      if (resSort === 'sessions') return r.sessions
+      return r.elo ?? -Infinity
+    }
+    return [...unifiedRows].sort((a, b) => (val(a) - val(b)) * mult || a.index - b.index)
+  }, [unifiedRows, resSort, resDir])
+
+  const repoOptions = useMemo(() => {
+    if (!study) return []
+    const repos = [...new Set(study.sessions.map((s) => s.repo).filter((r): r is string => Boolean(r)))].sort()
+    return repos.map((r) => ({ value: r, label: r }))
+  }, [study])
+
+  const filteredSessions = useMemo(() => {
+    if (!study) return []
+    const needle = sessQ.trim().toLowerCase()
+    const matching = study.sessions.filter((s) => {
+      if (sessFilter === 'attention' && !sessionNeedsAttention(s)) return false
+      if (sessFilter === 'ready' && !sessionCompleted(s, study.configs.length)) return false
+      if (sessRepos.length && (!s.repo || !sessRepos.includes(s.repo))) return false
+      if (!needle) return true
+      return (
+        (s.title ?? '').toLowerCase().includes(needle) ||
+        (s.firstPrompt ?? '').toLowerCase().includes(needle) ||
+        s.sessionId.toLowerCase().includes(needle) ||
+        (s.repo ?? '').toLowerCase().includes(needle)
+      )
+    })
+    const mult = sessDir === 'asc' ? 1 : -1
+    return [...matching].sort((a, b) => {
+      if (sessSort === 'title') return (a.title || a.sessionId).localeCompare(b.title || b.sessionId) * mult
+      if (sessSort === 'repo') return (a.repo ?? '').localeCompare(b.repo ?? '') * mult
+      if (sessSort === 'touched') {
+        const ra = a.turns ? (a.touched ?? 0) / a.turns : 0
+        const rb = b.turns ? (b.touched ?? 0) / b.turns : 0
+        return (ra - rb) * mult
+      }
+      if (sessSort.startsWith('cfg:')) {
+        const cfgId = sessSort.slice(4)
+        const sa = a.runs[cfgId]?.score ?? -1
+        const sb = b.runs[cfgId]?.score ?? -1
+        return (sa - sb) * mult
+      }
+      const ta = a.startedAt ? Date.parse(a.startedAt) : 0
+      const tb = b.startedAt ? Date.parse(b.startedAt) : 0
+      return (ta - tb) * mult
+    })
+  }, [study, sessFilter, sessRepos, sessQ, sessSort, sessDir])
+
   if (!study || !v) {
-    return error ? <Alert>{error.message}</Alert> : <div className="text-sm text-muted-fg">Loading…</div>
+    return error ? (
+      <div className="flex flex-col gap-4">
+        <PageHead trail={[{ label: 'Benchmarks', go: onBack }]} title="Could not load study" />
+        <Alert>{error.message}</Alert>
+      </div>
+    ) : (
+      <div className="flex flex-col gap-5">
+        <PageHead trail={[{ label: 'Benchmarks', go: onBack }]} title="Loading study…" />
+        <TableSkeleton rows={4} cols={4} />
+        <TableSkeleton rows={6} cols={5} />
+      </div>
+    )
   }
+
+  const bySignals = isSignalStudy(study)
   const candidates = study.configs.filter((c) => c.role === 'candidate')
   const rated = Object.keys(v.combined).length > 0
   const dropped = Object.entries(study.dropped)
-  // A study made while the mining service had written no defaults has none until its replay loop starts.
   const rubrics = study.settings.rubrics
-  const showing: Tab = rubrics ? tab : 'results'
+  const showing: StudyTab = rubrics ? tab : 'results'
+  const showStepsTop = live(study.status) || study.status === 'failed'
+  const hasAttentionSessions = study.sessions.some(sessionNeedsAttention)
+  const showPrepCol = live(study.status) || study.sessions.some((s) => s.prep !== 'ok')
+
+  function toggleResSort(next: ResultSort) {
+    if (resSort === next) setResDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else {
+      setResSort(next)
+      setResDir(next === 'cost' || next === 'time' ? 'asc' : 'desc')
+    }
+  }
+
+  function toggleSessSort(next: string) {
+    if (sessSort === next) setSessDir((d) => (d === 'asc' ? 'desc' : 'asc'))
+    else {
+      setSessSort(next)
+      setSessDir(next === 'title' || next === 'repo' ? 'asc' : 'desc')
+    }
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <PageHead
@@ -144,16 +273,16 @@ export function StudyPage({
         chips={
           <>
             <StudyStatusBadge status={study.status} />
+            {bySignals ? <Tag>Signal routing</Tag> : null}
             {error && transient(error) ? <Reconnecting /> : null}
           </>
         }
         facts={[
-          plural(candidates.length, 'config'),
-          study.baselineModel ? `baseline ${shortModel(study.baselineModel)}` : 'baseline: the base routing',
-          // The range is the random picks' alone: a study of chosen sessions only has none to show.
-          study.sessionsWanted > study.sessionsChosen ? rangeText(study.since, study.until) : 'chosen sessions only',
-          ...(study.force ? ['every run made again'] : []),
-          `created ${day(study.createdAt)}`,
+          candidatePlural(bySignals, candidates.length),
+          study.baselineModel ? `Baseline: ${shortModel(study.baselineModel)}` : 'Baseline: current routing',
+          study.sessionsWanted > study.sessionsChosen ? rangeText(study.since, study.until) : 'Chosen sessions only',
+          ...(study.force ? ['Fresh runs (cache off)'] : []),
+          `Created ${day(study.createdAt)}`,
         ]}
         actions={
           <>
@@ -163,7 +292,7 @@ export function StudyPage({
                   + Add sessions
                 </Button>
                 <Button size="sm" variant="outline" onClick={() => setAdding('configs')}>
-                  + Add configs
+                  {bySignals ? '+ Add routing configs' : '+ Add models'}
                 </Button>
               </>
             ) : null}
@@ -175,6 +304,7 @@ export function StudyPage({
       />
       {adding === 'sessions' ? <AddSessions study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
       {adding === 'configs' ? <AddConfigs study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
+
       {welcome ? (
         <Alert tone="info">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -205,34 +335,37 @@ export function StudyPage({
           </div>
         </Alert>
       ) : null}
+
       {cancelError ? <Alert>{cancelError.message}</Alert> : null}
       {study.error ? <Alert>{study.error}</Alert> : null}
       {study.shortReason ? (
-        <div className="rounded-control border border-border bg-muted px-4 py-2.5 text-[13px] text-muted-fg">
-          Short: {study.shortReason}.
-        </div>
+        <Alert tone="info">Fewer sessions matched than requested: {study.shortReason}.</Alert>
       ) : null}
+
       {rubrics ? (
         <div>
-          <Seg options={TABS} value={showing} onChange={setTab} />
+          <Seg options={TABS} value={showing} onChange={onTabChange} />
         </div>
       ) : null}
 
       {showing === 'grading' && rubrics ? <RubricsView rubrics={rubrics} /> : null}
+
       {showing === 'results' ? (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-            <Fact
+          <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
+            <Tile
               label="Sessions"
               value={`${study.sessionsKept} / ${study.sessionsWanted}`}
-              sub={[
-                study.sessionsChosen ? `${study.sessionsChosen} chosen` : null,
-                `${study.sessionsLabelled} labelled`,
-              ]
-                .filter(Boolean)
-                .join(' · ')}
+              sub={
+                [
+                  study.sessionsChosen ? `${study.sessionsChosen} chosen` : null,
+                  bySignals && study.sessionsLabelled ? `${study.sessionsLabelled} checked` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || 'Selected for replay'
+              }
             />
-            <Fact
+            <Tile
               label="Runs"
               value={`${study.runsDone} / ${study.runs}`}
               sub={
@@ -241,153 +374,228 @@ export function StudyPage({
                   study.runsReused ? `${study.runsReused} reused` : null,
                 ]
                   .filter(Boolean)
-                  .join(' · ') || 'done / queued'
+                  .join(' · ') || 'Completed / total'
               }
             />
-            <Fact
-              label="Spent"
-              value={money(study.spentUsd)}
-              sub={study.estimate.totalUsd !== null ? `of ~${money(study.estimate.totalUsd)}` : 'no estimate yet'}
-            />
-            <Fact
+            <Tile
               label="Judged"
               value={`${study.judging.judged} / ${study.judging.comparisons}`}
               sub={
                 study.judging.failed
                   ? `${study.judging.failed} failed · ${money(study.judging.costUsd)}`
                   : study.judging.comparisons
-                    ? `${money(study.judging.costUsd)} judging`
+                    ? `${money(study.judging.costUsd)} judge spend`
                     : study.status === 'judging' || study.status === 'done'
-                      ? 'nothing to compare'
-                      : 'once its runs end'
+                      ? 'No pairs to compare'
+                      : 'Runs once replays finish'
               }
             />
-            {/* A study with no draft (models alone, against one model) routes nothing, so it labels nothing. */}
-            {study.configs.some((c) => c.draftId) ? (
-              <Fact label="Labelling" value={money(study.selectCostUsd)} sub="picking its sessions" />
-            ) : (
-              <Fact label="Labelling" value="—" sub="none: each config is one model" />
-            )}
+            <Tile
+              label="Spent"
+              tone="primary"
+              value={money(study.spentUsd)}
+              sub={
+                [
+                  study.estimate.totalUsd !== null ? `of ~${money(study.estimate.totalUsd)} est.` : null,
+                  bySignals && study.selectCostUsd > 0 ? `${money(study.selectCostUsd)} signal check` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ') || 'Total API spend'
+              }
+            />
           </div>
 
-          {rated || study.results.stats.length ? (
-            <>
-              <Section
-                title="Against the baseline"
-                sub={
-                  rated
-                    ? // Rated before sessions or configs were added: rated again once they have run.
-                      `combined rating, the baseline at 1000, with the 90% interval${live(study.status) ? ' · from before what was just added' : ''}`
-                    : 'not rated yet'
-                }
-              >
-                <Against rows={againstBaseline(study)} />
-              </Section>
-              <Section title="Quality against cost" sub="combined rating against agent cost per session">
-                <QualityCost v={v} />
-              </Section>
-              <Section title="Leaderboard" sub="sortable · click a header">
-                <Leaderboard v={v} />
-              </Section>
-            </>
+          {showStepsTop ? (
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-[16px]">Pipeline steps</CardTitle>
+                <CardDescription>
+                  Live progress in order · one-time setup steps are reused automatically on later studies
+                </CardDescription>
+              </CardHeader>
+              <CardBody className="pt-3">
+                <StudyStepsList steps={study.steps} bySignals={bySignals} />
+              </CardBody>
+            </Card>
           ) : null}
 
-          <Section title="Configs" sub={plural(candidates.length, 'candidate') + ' and the baseline'}>
-            <TableCard>
-              <table className="w-full border-collapse text-[13.5px]">
-                <thead>
-                  <tr>
-                    <th className={th}>Config</th>
-                    <th className={th}>Served as</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {study.configs.map((c, i) => (
-                    <tr key={c.id} className="[&:last-child>td]:border-b-0">
-                      <td className={td}>
-                        {/* The number the sessions table heads this config's runs with. */}
-                        <span className="mr-2 font-medium">{c.role === 'baseline' ? 'Baseline' : `#${i}`}</span>
-                        <span className={cn(c.role === 'baseline' && 'text-muted-fg')}>{c.label}</span>
-                      </td>
-                      <td className={cn(td, 'font-mono text-[12.5px] text-muted-fg')}>{c.servedAs}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableCard>
-          </Section>
+          <ResultsTableCard
+            rows={sortedResults}
+            colors={v.colors}
+            bySignals={bySignals}
+            rated={rated}
+            isLive={live(study.status)}
+            sort={resSort}
+            dir={resDir}
+            onSort={toggleResSort}
+          />
 
-          <Section title="Steps" sub="in order · a one-time step is skipped once it’s done on this machine">
-            <StudyStepsList steps={study.steps} />
-          </Section>
+          {rated || study.results.stats.length ? <QualityCost v={v} /> : null}
 
-          <Section
-            title="Sessions"
-            sub={
-              dropped.length
-                ? dropped.map(([why, n]) => `${plural(n, 'session')} dropped: ${DROPPED[why] ?? why}`).join(' · ')
-                : undefined
-            }
-          >
+          <Card className="overflow-hidden">
+            <CardHeader className="gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+              <div className="flex flex-col gap-0.5">
+                <CardTitle className="text-[16px]">Sessions</CardTitle>
+                <CardDescription>
+                  {study.sessions.length
+                    ? [
+                        filteredSessions.length === study.sessions.length
+                          ? plural(study.sessions.length, 'session')
+                          : `${filteredSessions.length} of ${plural(study.sessions.length, 'session')}`,
+                        'click a score pill to inspect that run, or a session title to compare all runs',
+                        ...(dropped.length
+                          ? [
+                              dropped
+                                .map(([why, n]) => `${plural(n, 'session')} skipped (${DROPPED[why] ?? why})`)
+                                .join(' · '),
+                            ]
+                          : []),
+                      ].join(' · ')
+                    : study.status === 'selecting'
+                      ? 'Picking sessions…'
+                      : 'No sessions kept.'}
+                </CardDescription>
+              </div>
+              {study.sessions.length > 0 ? (
+                <div className="flex flex-wrap items-center gap-2.5">
+                  {hasAttentionSessions || live(study.status) ? (
+                    <Seg options={SESSION_FILTERS} value={sessFilter} onChange={setSessFilter} />
+                  ) : null}
+                  {repoOptions.length > 1 ? (
+                    <div className="w-[190px]">
+                      <MultiSelect
+                        all="All repositories"
+                        noun="repos"
+                        options={repoOptions}
+                        value={sessRepos}
+                        onChange={setSessRepos}
+                      />
+                    </div>
+                  ) : null}
+                  {study.sessions.length > 4 ? (
+                    <Input
+                      aria-label="Search study sessions"
+                      placeholder="Search sessions…"
+                      value={sessQ}
+                      onChange={(e) => setSessQ(e.target.value)}
+                      className="w-[190px]"
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+            </CardHeader>
+
             {!study.sessions.length ? (
-              <p className="text-[13px] italic text-muted-fg">
-                {study.status === 'selecting' ? 'Picking sessions…' : 'No session kept.'}
+              <p className="px-5 py-6 text-[13.5px] text-muted-fg">
+                {study.status === 'selecting'
+                  ? 'Selecting and preparing sessions…'
+                  : 'No sessions were kept for this study.'}
+              </p>
+            ) : !filteredSessions.length ? (
+              <p className="px-5 py-6 text-center text-[13.5px] text-muted-fg">
+                No sessions match the current filters.
               </p>
             ) : (
-              <TableCard>
+              <div className="max-h-[520px] overflow-auto">
                 <table className="w-full border-collapse text-[13.5px]">
                   <thead>
                     <tr>
-                      <th className={th}>Session</th>
-                      <th className={th}>Harness</th>
-                      <th className={th}>Repo</th>
-                      <th className={th}>Started</th>
-                      <th className={cn(th, 'text-right')}>Touched</th>
-                      <th className={th}>Preparing</th>
-                      <th className={th}>Reference</th>
-                      {study.configs.map((c) => (
-                        <th key={c.id} className={th} title={c.label}>
-                          {c.role === 'baseline' ? 'Baseline' : `#${study.configs.indexOf(c)}`}
-                        </th>
-                      ))}
+                      <SortTh
+                        label="Session"
+                        active={sessSort === 'title'}
+                        dir={sessDir}
+                        onClick={() => toggleSessSort('title')}
+                      />
+                      <th className={cn(th, 'sticky top-0 z-10')}>Agent</th>
+                      <SortTh
+                        label="Repo"
+                        active={sessSort === 'repo'}
+                        dir={sessDir}
+                        onClick={() => toggleSessSort('repo')}
+                      />
+                      <SortTh
+                        label="Started"
+                        active={sessSort === 'started'}
+                        dir={sessDir}
+                        onClick={() => toggleSessSort('started')}
+                      />
+                      {bySignals ? (
+                        <SortTh
+                          label="Re-routed turns"
+                          align="right"
+                          title="Turns in the original session routed to a different model than the baseline"
+                          active={sessSort === 'touched'}
+                          dir={sessDir}
+                          onClick={() => toggleSessSort('touched')}
+                        />
+                      ) : null}
+                      {showPrepCol ? <th className={cn(th, 'sticky top-0 z-10')}>Prep</th> : null}
+                      <th className={cn(th, 'sticky top-0 z-10')}>Original changes</th>
+                      {study.configs.map((c, i) => {
+                        const hdr = configColumnHeader(c, i, study.configs, bySignals)
+                        const key = `cfg:${c.id}`
+                        return (
+                          <SortTh
+                            key={c.id}
+                            active={sessSort === key}
+                            dir={sessDir}
+                            title={c.label}
+                            onClick={() => toggleSessSort(key)}
+                            label={
+                              <span className="flex flex-col items-start leading-tight">
+                                <span className="font-mono text-[11.5px] normal-case tracking-normal text-fg">
+                                  {hdr.title}
+                                </span>
+                                {hdr.sub ? (
+                                  <span className="max-w-[130px] truncate font-mono text-[10.5px] font-normal normal-case tracking-normal text-muted-fg">
+                                    {hdr.sub}
+                                  </span>
+                                ) : null}
+                              </span>
+                            }
+                          />
+                        )
+                      })}
                     </tr>
                   </thead>
                   <tbody>
-                    {study.sessions.map((s) => (
-                      <tr key={s.sessionId} className="[&:last-child>td]:border-b-0">
-                        <td className={cn(td, 'max-w-[320px]')}>
+                    {filteredSessions.map((s) => (
+                      <tr key={s.sessionId} className="hover:bg-muted/40 [&:last-child>td]:border-b-0">
+                        <td className={cn(td, 'max-w-[300px]')}>
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => onSession(s.sessionId)}
-                              className="block min-w-0 truncate text-left text-primary hover:underline"
+                              className="block min-w-0 truncate text-left font-medium text-primary hover:underline"
                               title={s.firstPrompt ?? s.title ?? s.sessionId}
                             >
                               {s.title || s.sessionId}
                             </button>
-                            {s.chosen ? (
-                              <span
-                                className="shrink-0 text-[11px] text-subtle"
-                                title="Chosen by hand: run whether or not the rule touches it"
-                              >
-                                chosen
-                              </span>
-                            ) : null}
+                            {s.chosen ? <Tag className="shrink-0 text-[10.5px]">Chosen</Tag> : null}
                           </div>
                         </td>
-                        <td className={td}>{s.harness}</td>
-                        <td className={cn(td, 'text-muted-fg')}>{s.repo ?? '—'}</td>
+                        <td className={cn(td, 'whitespace-nowrap text-[13px]')}>
+                          {HARNESS_LABEL[s.harness] ?? s.harness}
+                        </td>
+                        <td className={cn(td, 'font-mono text-[12.5px] text-muted-fg')}>{s.repo ?? '—'}</td>
                         <td className={cn(td, 'whitespace-nowrap text-muted-fg')}>{day(s.startedAt)}</td>
-                        <td className={cn(td, 'text-right font-mono')}>
-                          {s.touched ?? 0} / {s.turns ?? 0}
-                          {s.turns ? (
-                            <span className="text-muted-fg"> · {Math.round((100 * (s.touched ?? 0)) / s.turns)}%</span>
-                          ) : null}
-                        </td>
-                        <td className={td} title={s.prepError ?? undefined}>
-                          <Pill tone={runTone(s.prep === 'failed' ? 'error' : s.prep)}>{s.prep}</Pill>
-                          {s.prepProgress ? <PrepProgress progress={s.prepProgress} /> : null}
-                        </td>
+                        {bySignals ? (
+                          <td className={cn(td, 'whitespace-nowrap text-right font-mono')}>
+                            {s.touched ?? 0} / {s.turns ?? 0}
+                            {s.turns ? (
+                              <span className="text-muted-fg">
+                                {' '}
+                                · {Math.round((100 * (s.touched ?? 0)) / s.turns)}%
+                              </span>
+                            ) : null}
+                          </td>
+                        ) : null}
+                        {showPrepCol ? (
+                          <td className={td} title={s.prepError ?? undefined}>
+                            <Pill tone={runTone(s.prep)}>{prepStatusLabel(s.prep)}</Pill>
+                            {s.prepProgress ? <PrepProgress progress={s.prepProgress} /> : null}
+                          </td>
+                        ) : null}
                         <td className={td}>
                           <ReferenceMark reference={s.reference} />
                         </td>
@@ -404,7 +612,7 @@ export function StudyPage({
                                       [
                                         run.verdict,
                                         run.reason,
-                                        run.reusedFrom ? `reused from ${run.reusedFrom.studyLabel}` : null,
+                                        run.reusedFrom ? `Reused from ${run.reusedFrom.studyLabel}` : null,
                                       ]
                                         .filter(Boolean)
                                         .join(' · ') || undefined
@@ -414,10 +622,10 @@ export function StudyPage({
                                     {run.score !== null ? (
                                       <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
                                     ) : (
-                                      <Pill tone={runTone(run.status)}>{run.status}</Pill>
+                                      <Pill tone={runTone(run.status)}>{runStatusLabel(run.status)}</Pill>
                                     )}
                                     {run.reusedFrom ? (
-                                      <span className="text-[11px] text-subtle" aria-label="reused">
+                                      <span className="text-[11px] text-subtle" aria-label="Reused">
                                         ↺
                                       </span>
                                     ) : null}
@@ -434,84 +642,227 @@ export function StudyPage({
                     ))}
                   </tbody>
                 </table>
-              </TableCard>
+              </div>
             )}
-          </Section>
+          </Card>
+
+          {!showStepsTop ? (
+            <details className="rounded-panel border border-border bg-surface px-5 py-3.5 shadow-card">
+              <summary className="cursor-pointer font-heading text-[15px] font-semibold text-fg">
+                Pipeline steps{' '}
+                <span className="ml-2 font-sans text-[12.5px] font-normal text-muted-fg">
+                  {study.status === 'done' ? 'Completed · click to view step timings' : 'Click to view step timings'}
+                </span>
+              </summary>
+              <div className="mt-3">
+                <StudyStepsList steps={study.steps} bySignals={bySignals} />
+              </div>
+            </details>
+          ) : null}
         </>
       ) : null}
     </div>
   )
 }
 
-/** A kept session's reference, as the table marks it: its flags, else how much it changed. */
 function ReferenceMark({ reference: ref }: { reference: Study['sessions'][number]['reference'] }) {
   if (!ref) return <span className="text-subtle">—</span>
+  const summary = ref.empty
+    ? 'No file changes'
+    : plural(ref.files, 'file') + (ref.checkouts > 1 ? ` (${ref.checkouts} branches)` : '')
   if (!ref.flags.length) {
     return (
       <span className="whitespace-nowrap text-[12.5px] text-muted-fg" title={ref.empty ?? undefined}>
-        {ref.empty
-          ? 'no changes'
-          : plural(ref.files, 'file') + (ref.checkouts > 1 ? ` in ${ref.checkouts} checkouts` : '')}
+        {summary}
       </span>
     )
   }
+  const flagSummary = ref.flags.map((f) => `${flagName(f.kind)}: ${f.why}`).join('\n')
   return (
-    <span className="flex flex-wrap gap-1">
-      {ref.flags.map((f) => (
-        <span key={f.kind} title={f.why}>
-          <Pill tone="mid">{flagName(f.kind)}</Pill>
-        </span>
-      ))}
-    </span>
+    <div className="flex flex-wrap items-center gap-1.5">
+      <span className="whitespace-nowrap text-[12.5px] text-muted-fg">{summary}</span>
+      <span title={flagSummary}>
+        <Pill tone="mid">{plural(ref.flags.length, 'note')}</Pill>
+      </span>
+    </div>
   )
 }
 
-const CALL: Record<AgainstBaseline['call'], [string, 'good' | 'mid' | 'bad' | 'none']> = {
-  better: ['better', 'good'],
-  worse: ['worse', 'bad'],
-  unclear: ['no clear difference', 'mid'],
-  unrated: ['not rated', 'none'],
+const CALL_PILL: Record<Exclude<ResultRow['call'], 'baseline'>, [string, 'good' | 'mid' | 'bad' | 'none']> = {
+  better: ['Better', 'good'],
+  worse: ['Worse', 'bad'],
+  unclear: ['No clear difference', 'mid'],
+  unrated: ['Not rated', 'none'],
 }
 
-/** Each candidate against the baseline: its rating's distance with the interval, and its agent's cost beside it. */
-function Against({ rows }: { rows: AgainstBaseline[] }) {
+function ResultsTableCard({
+  rows,
+  colors,
+  bySignals,
+  rated,
+  isLive,
+  sort,
+  dir,
+  onSort,
+}: {
+  rows: ResultRow[]
+  colors: Map<string, string>
+  bySignals: boolean
+  rated: boolean
+  isLive: boolean
+  sort: ResultSort
+  dir: 'asc' | 'desc'
+  onSort: (next: ResultSort) => void
+}) {
   return (
-    <TableCard>
-      <table className="w-full border-collapse text-[13.5px]">
-        <thead>
-          <tr>
-            <th className={th}>Config</th>
-            <th className={th}>Against the baseline</th>
-            <th className={cn(th, 'text-right')}>Rating</th>
-            <th className={cn(th, 'text-right')}>90% interval</th>
-            <th className={cn(th, 'text-right')}>Agent cost / session</th>
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r) => {
-            const [text, tone] = CALL[r.call]
-            return (
-              <tr key={r.config} className="[&:last-child>td]:border-b-0">
-                <td className={td}>{r.name}</td>
-                <td className={td}>
-                  <Pill tone={tone}>{text}</Pill>
-                </td>
-                <td className={cn(td, 'text-right font-mono')}>{r.gap !== null ? signed(r.gap) : '—'}</td>
-                <td className={cn(td, 'text-right font-mono text-muted-fg')}>
-                  {r.low !== null && r.high !== null ? `[${signed(r.low)}, ${signed(r.high)}]` : '—'}
-                </td>
-                <td className={cn(td, 'text-right font-mono')}>
-                  {r.savings === null
-                    ? '—'
-                    : r.savings >= 0
-                      ? `${pct(r.savings)} cheaper`
-                      : `${pct(-r.savings)} dearer`}
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
-    </TableCard>
+    <Card className="overflow-hidden">
+      <CardHeader>
+        <CardTitle className="text-[16px]">Results</CardTitle>
+        <CardDescription>
+          {rated
+            ? `Combined rating (baseline = 1000) with 90% confidence intervals, rubric scores, and session spend${isLive ? ' · ratings update once active runs finish' : ''}`
+            : 'Ratings and pairwise verdicts appear once runs finish and are judged'}
+        </CardDescription>
+      </CardHeader>
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-[13.5px]">
+          <thead>
+            <tr>
+              <th className={th}>{studyUnitNoun(bySignals)}</th>
+              <th className={th}>vs. Baseline</th>
+              <SortTh label="Rating" align="right" active={sort === 'elo'} dir={dir} onClick={() => onSort('elo')} />
+              <SortTh label="Avg score" active={sort === 'score'} dir={dir} onClick={() => onSort('score')} />
+              <SortTh
+                label="Spend / session"
+                align="right"
+                active={sort === 'cost'}
+                dir={dir}
+                onClick={() => onSort('cost')}
+              />
+              <SortTh
+                label="Avg time"
+                align="right"
+                active={sort === 'time'}
+                dir={dir}
+                onClick={() => onSort('time')}
+              />
+              <SortTh
+                label="Sessions"
+                align="right"
+                active={sort === 'sessions'}
+                dir={dir}
+                onClick={() => onSort('sessions')}
+              />
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const delta = costDeltaText(r.savings)
+              const ratingHover =
+                r.elo !== null
+                  ? [
+                      `Combined rating: ${r.elo}`,
+                      r.pairwiseElo !== null ? `Pairwise judge: ${r.pairwiseElo}` : null,
+                      r.perCellElo !== null ? `Rubric score: ${r.perCellElo}` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : undefined
+              return (
+                <tr key={r.id} className="[&:last-child>td]:border-b-0">
+                  <td className={cn(td, 'max-w-[380px]')}>
+                    <div className="flex flex-col gap-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className="inline-block h-2.5 w-2.5 shrink-0 rounded-full"
+                          style={{ background: colors.get(r.id) ?? FOLD }}
+                        />
+                        {bySignals && r.role === 'candidate' ? (
+                          <span className="font-mono text-[12px] font-semibold text-muted-fg">#{r.index}</span>
+                        ) : null}
+                        <span className="font-mono text-[13px] font-medium text-fg">{r.label}</span>
+                        {r.role === 'baseline' ? <Badge>Baseline</Badge> : null}
+                      </div>
+                      {bySignals && r.lists && r.lists.rules.length > 0 ? (
+                        <div className="pl-4 text-[11.5px] text-muted-fg">
+                          {r.lists.rules.map((rule, idx) => (
+                            <div key={idx} className="truncate font-mono">
+                              {entryName(rule.match)} → {rule.models.map(shortModel).join(', ')}
+                            </div>
+                          ))}
+                          {r.lists.default.length ? (
+                            <div className="truncate font-mono">
+                              default → {r.lists.default.map(shortModel).join(', ')}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  </td>
+                  <td className={td}>
+                    {r.call === 'baseline' ? (
+                      <span className="text-[12.5px] text-muted-fg">Reference (1000)</span>
+                    ) : (
+                      <Pill tone={CALL_PILL[r.call][1]}>{CALL_PILL[r.call][0]}</Pill>
+                    )}
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-right font-mono')} title={ratingHover}>
+                    {r.elo !== null ? (
+                      <div className="flex flex-col items-end leading-snug">
+                        <span>
+                          <span className="font-semibold text-fg">{r.elo}</span>
+                          {r.role === 'candidate' && r.gap !== null ? (
+                            <span className="ml-1.5 text-[12px] text-muted-fg">({signed(r.gap)})</span>
+                          ) : null}
+                        </span>
+                        {r.low !== null && r.high !== null && r.high > r.low ? (
+                          <span className="text-[11.5px] text-muted-fg">
+                            [{r.low}, {r.high}]
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-subtle">—</span>
+                    )}
+                  </td>
+                  <td className={td}>
+                    <ScoreBar score={r.meanScore} />
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-right font-mono')}>
+                    {r.costPerSession !== null ? (
+                      <div className="flex flex-col items-end leading-snug">
+                        <span>{money(r.costPerSession)}</span>
+                        {delta ? (
+                          <span
+                            className={cn(
+                              'font-sans text-[11.5px]',
+                              delta.tone === 'good'
+                                ? 'text-primary'
+                                : delta.tone === 'bad'
+                                  ? 'text-danger'
+                                  : 'text-muted-fg',
+                            )}
+                          >
+                            {delta.text}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : (
+                      <span className="text-subtle">—</span>
+                    )}
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-right font-mono text-[12.5px]')}>
+                    {duration(r.secondsPerSession)}
+                  </td>
+                  <td className={cn(td, 'whitespace-nowrap text-right font-mono')}>
+                    {r.sessions ? r.sessions : <span className="text-subtle">—</span>}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </Card>
   )
 }

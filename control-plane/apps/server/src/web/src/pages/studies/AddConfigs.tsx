@@ -1,16 +1,7 @@
 /**
- * "+ Add configs" on a study's page (AL-286). As New study's rule: models to
- * try, each a config of its own, or, under "Route by signals", entries that
- * send the turns a signal matches to other models, every combination a config
- * (several models on an entry are a shortcut for trying each). It adds what
- * that makes, less the configs the study runs already and any that is its
- * baseline; the preview marks those. Each new config runs every session the
- * study has, at its candidates' effort and with its support models, then is
- * judged against every other config, and the study rated again.
- *
- * The server refuses configs for a study whose runs were made at older prep or
- * grade versions than the mining service runs now (`configsRefused`): their runs
- * couldn't be compared with the new ones fairly.
+ * `+ Add models` / `+ Add routing configs` dialog on `StudyPage` (AL-286):
+ * Top-level mode toggle (`Compare models | Route by signals`), context-aware
+ * wording, and duplicate/baseline preview.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type Study, type StudyAddOptions } from '@/lib/api'
@@ -30,14 +21,24 @@ import {
 } from '@/lib/study-rule'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
-import { Alert, Field } from '@/components/ui/misc'
+import { Alert, Badge, Field } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
+import { Seg } from '@/components/ui/seg'
 import { cn } from '@/lib/utils'
 import { plural } from '../benchmarks/parts'
+import { shortLabel } from './parts'
+import { isSignalStudy } from './results'
 import { EMPTY_ENTRY, EntriesEditor, EstimateTiles, sentence } from './study-form'
 
+type StudyMode = 'models' | 'signals'
+const STUDY_MODES: ReadonlyArray<{ value: StudyMode; label: string }> = [
+  { value: 'models', label: 'Compare models' },
+  { value: 'signals', label: 'Route by signals' },
+]
+
 export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose: () => void; onAdded: () => void }) {
-  const [bySignals, setBySignals] = useState(false)
+  const studyIsSignals = isSignalStudy(study)
+  const [bySignals, setBySignals] = useState(studyIsSignals)
   const [entries, setEntries] = useState<StudyEntry[]>([EMPTY_ENTRY])
   const [fallback, setFallback] = useState<string[]>([])
   const [options, setOptions] = useState<StudyAddOptions | null>(null)
@@ -58,7 +59,6 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
 
   const base = study.configs.find((c) => c.role === 'baseline')
   const candidates = study.configs.filter((c) => c.role === 'candidate')
-  // What the study's configs already run at: the baseline's effort, and every candidate's.
   const efforts: StudyEfforts = useMemo(
     () => ({
       baseline: study.configs.find((c) => c.role === 'baseline')?.effort ?? null,
@@ -71,13 +71,11 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
     () => (bySignals ? ruleOf(entries, fallback) : ruleOf([], fallback)),
     [bySignals, entries, fallback],
   )
-  // An entry for all signals is Everything else (AL-253), which then needs no models of its own.
   const forAll = rule.rules.some((e) => Object.keys(e.match).length === 0)
   const checked = useMemo(
     () => (options ? checkStudyRule(rule, options.signals, options.models) : null),
     [options, rule],
   )
-  // Compared with the base routing's lists, when that is the baseline: a combination with the same is the baseline.
   const planned = useMemo(() => {
     if (!checked || 'error' in checked) return null
     return expandStudy(
@@ -103,7 +101,6 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
         )
       : null
 
-  // Every session it holds, or wants, runs each new config.
   const sessions = Math.max(study.sessionsKept, study.sessionsWanted)
   const meanSessionUsd =
     study.estimate.runs > 0 && study.estimate.agentsUsd !== null
@@ -133,19 +130,19 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
           : bySignals && options.unreadySignals
             ? options.unreadySignals
             : !bySignals && !fallback.length
-              ? 'Pick the models to try.'
+              ? 'Pick at least one candidate model to try.'
               : checked && 'error' in checked
                 ? sentence(checked.error)
                 : unserved
                   ? sentence(unserved)
                   : !adding.length
                     ? marked.every((m) => m.why === 'same as baseline')
-                      ? 'Every config here is the baseline: nothing to add.'
-                      : 'Every config here is one the study already runs.'
+                      ? 'Every selection matches the baseline — nothing new to add.'
+                      : 'Every selection is already in this study.'
                     : total > options.limits.configs
-                      ? `${total} configs: a study runs at most ${options.limits.configs} besides its baseline.`
+                      ? `${total} candidates exceeds the limit of ${options.limits.configs} per study.`
                       : runs > options.limits.runs
-                        ? `${runs} runs: a study runs at most ${options.limits.runs}.`
+                        ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
                         : null
 
   async function submit() {
@@ -166,10 +163,11 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
     error instanceof ApiError && Array.isArray(error.payload.errors)
       ? (error.payload.errors as Array<{ message?: string }>)
       : []
+  const isSignalsAny = studyIsSignals || bySignals
 
   return (
     <Dialog
-      title="Add configs"
+      title={isSignalsAny ? 'Add routing configs' : 'Add models'}
       onClose={onClose}
       footer={
         <>
@@ -196,14 +194,36 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
             ) : null}
           </Alert>
         ) : null}
-        {loadError ? <Alert>Could not load what this study can be added to with: {loadError.message}</Alert> : null}
-        <p className="text-[13px] text-muted-fg">
-          Each new config runs every session this study has, at the candidates&rsquo; effort (
-          {efforts.candidates ?? 'harness default'}), with the same simulated user, environment and grader. It&rsquo;s
-          judged against every other config, and the study is rated again.
-        </p>
+        {loadError ? <Alert>Could not load study options: {loadError.message}</Alert> : null}
 
-        <Field label={bySignals ? 'Everything else' : 'Models to try'}>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="max-w-[540px] text-[13px] text-muted-fg">
+            New {isSignalsAny ? 'routing configs' : 'models'} run across every session in this study at effort{' '}
+            <span className="font-mono text-fg">{efforts.candidates ?? 'harness default'}</span>, then ratings update
+            automatically.
+          </p>
+          <Seg
+            options={STUDY_MODES}
+            value={bySignals ? 'signals' : 'models'}
+            onChange={(m) => {
+              if (m === 'signals' && options?.unreadySignals) return
+              setBySignals(m === 'signals')
+            }}
+          />
+        </div>
+
+        {options?.unreadySignals && !bySignals ? (
+          <p className="-mt-3 text-[12px] text-muted-fg">Signal routing unavailable: {options.unreadySignals}</p>
+        ) : null}
+
+        {bySignals ? (
+          <div className="flex flex-col gap-3 rounded-control border border-border p-3.5">
+            <div className="text-[13px] font-semibold text-fg">Signal routing rules</div>
+            <EntriesEditor entries={entries} onChange={setEntries} signals={options?.signals ?? []} models={models} />
+          </div>
+        ) : null}
+
+        <Field label={bySignals ? 'Everything else (default model)' : 'Models to try'}>
           <MultiSelect
             all="Pick models"
             noun="models"
@@ -214,58 +234,39 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
           />
           <p className="mt-1 text-[12px] text-muted-fg">
             {!bySignals
-              ? 'Each runs every session from its first turn to its last, as the one model for every turn, and is graded against what the session itself did.'
+              ? 'Each selected model replays every session in this study from start to finish.'
               : forAll
-                ? 'An entry for all signals is Everything else, so leave this empty: every turn no other entry matches goes to that entry’s models.'
-                : 'The default list: every turn no entry below matches goes here, harness prompts such as titles included. Nothing stands behind it: a request its model can’t serve fails, as it would if published.'}
+                ? 'A rule above already matches all signals, so leave this empty.'
+                : 'Default model for turns no rule above matches.'}
           </p>
         </Field>
 
-        <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
-          <button
-            type="button"
-            className="flex items-center gap-2 text-left text-[13px] font-medium disabled:cursor-not-allowed"
-            aria-expanded={bySignals}
-            disabled={!bySignals && Boolean(options?.unreadySignals)}
-            onClick={() => setBySignals((open) => !open)}
-          >
-            <span aria-hidden>{bySignals ? '▾' : '▸'}</span>
-            Route by signals
-          </button>
-          <p className="-mt-2 text-[12px] text-muted-fg">
-            {!bySignals && options?.unreadySignals
-              ? options.unreadySignals
-              : 'Entries that send the turns a signal matches to other models. Each config is exactly these entries, one model each, plus Everything else; none of the published routing’s rules are in it.'}
-          </p>
-          {bySignals ? (
-            <EntriesEditor entries={entries} onChange={setEntries} signals={options?.signals ?? []} models={models} />
-          ) : null}
-        </div>
-
         <div className="flex flex-col gap-1.5">
-          <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Configs</div>
+          <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
+            {isSignalsAny ? 'Routing configs in this study' : 'Models in this study'}
+          </div>
           <ul className="flex flex-col gap-1 text-[13px]">
             {study.configs.map((c) => (
-              <li key={c.id} className="text-muted-fg">
+              <li key={c.id} className="font-mono text-[12.5px] text-muted-fg">
                 {c.role === 'baseline' ? (
                   <>
-                    <span className="font-medium">Baseline</span> · {c.label}
+                    <Badge>Baseline</Badge> <span className="ml-1">{shortLabel(c.label)}</span>
                   </>
                 ) : (
-                  c.label
+                  shortLabel(c.label)
                 )}
               </li>
             ))}
             {marked.map(({ config, why }) => (
-              <li key={config.label} className={cn(why && 'text-subtle line-through')}>
-                {config.label}
-                {why ? <span className="ml-1.5 no-underline"> ({why})</span> : null}
+              <li key={config.label} className={cn('font-mono text-[12.5px]', why && 'text-subtle line-through')}>
+                {shortLabel(config.label)}
+                {why ? <span className="ml-1.5 font-sans no-underline">({why})</span> : null}
               </li>
             ))}
           </ul>
         </div>
 
-        <EstimateTiles estimate={estimate} configs={adding.length} force={study.force} />
+        <EstimateTiles estimate={estimate} configs={adding.length} force={study.force} bySignals={isSignalsAny} />
       </div>
     </Dialog>
   )

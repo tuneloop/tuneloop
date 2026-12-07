@@ -1,20 +1,15 @@
 /**
- * One study run: a kept session re-run under one config: how it ended, its score
- * and what it cost; its grade against the session's reference and decisions
- * (the gates, the rubric's criteria with their evidence, each decision
- * marked); the judge's comparisons with the other configs' runs of the
- * session, each from this run's side, those of a study that reuses the run
- * named by it; the replay as one timeline (each
- * message the simulated user sent, what the candidate did, where the
- * environment answered a call); the candidate's changes, a patch per place;
- * and its settings. While it is queued or running it is read again, and says
- * what it is doing (AL-268); while it runs, its latest model calls stand in
- * for the replay, which it has only once it ends (AL-297). It never names an
- * agent run (AL-274): it counts the messages sent to the agent instead.
+ * Study run page (`/benchmarks?study=<id>&run=<srun id>`):
+ * - Sibling config switcher bar to flip between models/configs on the same session in 1 click
+ * - Clean 5-tile KPI strip (`Score`, `Duration`, `Messages sent`, `Agent spend`, `Eval spend`)
+ * - Proper queued / starting / cancelled placeholders in `Grade` and `Replay`
+ * - Friendly rubric titles (`RUBRIC_TITLES`) and de-jargoned pairwise comparisons
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studyRuns as runsApi, type StudyRunResult } from '@/lib/api'
-import { Alert } from '@/components/ui/misc'
+import { RUBRIC_TITLES, type RubricName } from '@/lib/study-rubrics'
+import { Alert, Badge } from '@/components/ui/misc'
+import { Tile } from '@/components/ui/tile'
 import { cn } from '@/lib/utils'
 import { Comparisons, Grade, ScoreBadge } from '../benchmarks/grade-parts'
 import { HARNESS_LABEL } from '../benchmarks/sides'
@@ -25,41 +20,52 @@ import {
   POLL_MS,
   Reconnecting,
   Section,
-  Tag,
+  SessionLink,
+  TableSkeleton,
+  day,
   duration,
   money,
   plural,
+  scoreTone,
   transient,
 } from '../benchmarks/parts'
 import { Changes, Replay, SettingsFacts, replayTail, type ReplayRun } from '../benchmarks/replay-parts'
+import { getCachedRun, setCachedRun } from './cache'
 import { LiveCalls } from './LiveCalls'
-import { Fact, RunProgress, runTone } from './parts'
+import { RunProgress, runStatusLabel, runTone, shortLabel, shortModel } from './parts'
 
 type Any = Record<string, unknown>
 const obj = (x: unknown): Any => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Any) : {})
 const str = (x: unknown) => (typeof x === 'string' ? x : '')
+const capFirst = (s: string) => (s ? s[0]!.toUpperCase() + s.slice(1) : s)
 
-/** Each criterion's labels, best first, as the run's study graded it (`rubric`); none for a study made before. */
 function labelsOf(r: StudyRunResult, rubric: string): Record<string, string[]> | undefined {
   const graded = r.settings.rubrics?.grading
   const by = graded && (rubric === 'session' || rubric === 'session_answer') ? graded[rubric] : null
   return by ? Object.fromEntries(by.criteria.map((c) => [c.name, c.labels.map((l) => l.label)])) : undefined
 }
 
+function rubricTitle(raw: string): string {
+  if (raw === 'session' || raw === 'session_answer') return RUBRIC_TITLES[raw as RubricName]
+  return raw ? `${raw.replace(/_/g, ' ')} rubric` : ''
+}
+
 export function RunPage({
   id,
+  studyId,
   onHome,
   onStudy,
   onSession,
   onRun,
 }: {
   id: string
+  studyId?: string | null
   onHome: () => void
   onStudy: (study: string) => void
   onSession: (study: string, session: string) => void
   onRun: (study: string, run: string) => void
 }) {
-  const [r, setR] = useState<StudyRunResult | null>(null)
+  const [r, setR] = useState<StudyRunResult | null>(() => getCachedRun(id, studyId))
   const [missing, setMissing] = useState(false)
   const [failure, setFailure] = useState<Error | null>(null)
   const run = useMemo<ReplayRun | null>(
@@ -75,24 +81,24 @@ export function RunPage({
     [r],
   )
 
-  // Read again while it is queued or running, for what it is doing (AL-268), until it ends.
   useEffect(() => {
-    let live = true
+    let active = true
     let timer: number | undefined
-    setR(null)
+    setR(getCachedRun(id, studyId))
     setMissing(false)
     setFailure(null)
     const load = () =>
       runsApi
-        .get(id)
+        .get(id, studyId)
         .then((res) => {
-          if (!live) return
+          if (!active) return
+          setCachedRun(res.run, studyId)
           setR(res.run)
           setFailure(null)
           if (res.run.status === 'queued' || res.run.status === 'running') timer = window.setTimeout(load, POLL_MS)
         })
         .catch((e) => {
-          if (!live) return
+          if (!active) return
           if (e instanceof ApiError && e.status === 404) setMissing(true)
           else {
             setFailure(e as Error)
@@ -101,10 +107,10 @@ export function RunPage({
         })
     void load()
     return () => {
-      live = false
+      active = false
       window.clearTimeout(timer)
     }
-  }, [id])
+  }, [id, studyId])
 
   const session = r?.title || r?.sessionId || ''
   const trail = [
@@ -122,48 +128,96 @@ export function RunPage({
   if (!r || !run) {
     return (
       <div className="flex flex-col gap-4">
-        <PageHead trail={trail} title={missing ? 'No such run' : failure ? 'Could not load this run' : 'Loading…'} />
+        <PageHead trail={trail} title={missing ? 'Run not found' : failure ? 'Could not load run' : 'Loading run…'} />
         {failure ? (
           <Alert>
             {failure.message}
             {transient(failure) ? ' — reload to try again.' : ''}
           </Alert>
-        ) : null}
+        ) : missing ? null : (
+          <TableSkeleton rows={5} cols={5} />
+        )}
       </div>
     )
   }
 
-  // each time the harness ran, it was sent a message: the session's first, a later one, or an answer to its question
   const sent = Array.isArray(r.detail.runs) ? r.detail.runs.length : 0
-  // A run's messages and changes are kept only once it ends (`finish_run`): until then, none is not zero.
-  const live = r.status === 'queued' || r.status === 'running'
+  const isLive = r.status === 'queued' || r.status === 'running'
+  const hasTranscript = r.blobs.includes('transcript')
   const grade = obj(r.detail.grade)
+  const rubricKey = str(grade.rubric)
+
   return (
-    <div className="flex flex-col gap-7">
+    <div className="flex flex-col gap-6">
       <div className="flex flex-col gap-3">
         <PageHead
           trail={trail}
-          title={r.config.label}
+          title={shortLabel(r.config.label)}
           chips={
             <>
-              <Pill tone={runTone(r.status)}>{r.status}</Pill>
-              {r.config.role === 'baseline' ? <Tag>baseline</Tag> : null}
+              <Pill tone={runTone(r.status)}>{runStatusLabel(r.status)}</Pill>
+              {r.config.role === 'baseline' ? <Badge>Baseline</Badge> : null}
               {failure && transient(failure) ? <Reconnecting /> : null}
             </>
           }
-          actions={r.score !== null ? <ScoreBadge score={r.score} verdict={r.verdict} /> : null}
+          actions={
+            <div className="flex items-center gap-3">
+              <SessionLink id={r.sessionId} className="text-[13px] font-medium">
+                Original session →
+              </SessionLink>
+              {r.score !== null ? <ScoreBadge score={r.score} verdict={r.verdict} /> : null}
+            </div>
+          }
           facts={[
             HARNESS_LABEL[r.harness] ?? r.harness,
-            r.repo ?? 'no repo',
-            <span key="served" className="font-mono text-[12px]">
-              {r.config.servedAs}
-            </span>,
+            r.repo ?? 'No repository',
+            r.config.servedAs && !r.config.servedAs.startsWith('tuneloop-') ? (
+              <span key="served" className="font-mono text-[12px]">
+                {shortModel(r.config.servedAs)}
+              </span>
+            ) : null,
           ]}
         />
+
+        {r.siblings && r.siblings.length > 1 ? (
+          <div className="flex flex-wrap items-center gap-1.5 rounded-panel border border-border bg-surface px-3 py-2 text-[12.5px] shadow-card">
+            <span className="mr-1 text-[11px] font-semibold uppercase tracking-[0.05em] text-muted-fg">
+              Same session:
+            </span>
+            {r.siblings.map((sib) => {
+              const active = sib.configId === r.config.id
+              const name = sib.role === 'baseline' ? `Baseline (${shortLabel(sib.label)})` : shortLabel(sib.label)
+              return (
+                <button
+                  key={sib.configId}
+                  type="button"
+                  disabled={active || !sib.runId}
+                  onClick={() => sib.runId && onRun(r.studyId, sib.runId)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-control border px-2.5 py-1 transition-colors',
+                    active
+                      ? 'border-primary bg-tint-success/50 font-medium text-fg'
+                      : sib.runId
+                        ? 'border-border bg-surface text-muted-fg hover:border-primary/50 hover:text-fg'
+                        : 'cursor-not-allowed border-border/60 text-subtle',
+                  )}
+                >
+                  <span className="max-w-[200px] truncate font-mono text-[12px]">{name}</span>
+                  {sib.score !== null ? (
+                    <Pill tone={scoreTone(sib.score)}>{Math.round(sib.score * 100)}</Pill>
+                  ) : sib.status ? (
+                    <Pill tone={runTone(sib.status)}>{runStatusLabel(sib.status)}</Pill>
+                  ) : null}
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
+
         <OnThisPage
           sections={[
             ['bmGrade', 'Grade'],
-            ...(r.comparisons.length ? ([['bmJudge', 'Judge']] as Array<[string, string]>) : []),
+            ...(r.comparisons.length ? ([['bmJudge', 'Pairwise comparisons']] as Array<[string, string]>) : []),
             ['bmReplay', 'Replay'],
             ['bmChanges', 'Changes'],
             ['bmSettings', 'Settings'],
@@ -172,28 +226,32 @@ export function RunPage({
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
-        <Fact
+        <Tile
           label="Score"
           value={r.score !== null ? String(Math.round(r.score * 100)) : '—'}
-          sub={r.verdict ?? (r.status === 'ok' ? 'not graded yet' : r.status)}
+          sub={r.verdict ? capFirst(r.verdict) : r.status === 'ok' ? 'Pending grade' : runStatusLabel(r.status)}
         />
-        <Fact label="Time" value={duration(r.seconds)} sub={r.status} />
-        <Fact
+        <Tile
+          label="Duration"
+          value={duration(r.seconds)}
+          sub={r.finishedAt ? `Completed ${day(r.finishedAt)}` : runStatusLabel(r.status)}
+        />
+        <Tile
           label="Messages sent"
-          value={live ? '—' : String(sent)}
-          sub={live ? 'counted once the run ends' : 'to the agent, answers to its questions included'}
+          value={isLive ? '—' : String(sent)}
+          sub={isLive ? 'Counted once run finishes' : 'Prompts & follow-up replies'}
         />
-        <Fact label="Agent" value={money(r.costs.agent)} sub="the candidate's calls" />
-        <Fact
-          label="Support"
+        <Tile label="Agent spend" value={money(r.costs.agent)} sub="Model calls during replay" />
+        <Tile
+          label="Eval spend"
           value={money(r.costs.support + r.costs.grade)}
-          sub={`grading ${money(r.costs.grade)} · simulated user and environment ${money(r.costs.support)}`}
+          sub={`Grading ${money(r.costs.grade)} · Sim & env ${money(r.costs.support)}`}
         />
       </div>
 
       {r.progress ? (
-        <div className="flex items-baseline gap-2 rounded-panel border border-border px-3 py-2">
-          <span className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">Now</span>
+        <div className="flex items-baseline gap-2 rounded-panel border border-border bg-surface px-3.5 py-2.5 shadow-card">
+          <span className="text-[11.5px] font-semibold uppercase tracking-[0.05em] text-muted-fg">Live status</span>
           <RunProgress progress={r.progress} />
         </div>
       ) : null}
@@ -201,8 +259,8 @@ export function RunPage({
       {r.stoppedReason || r.error ? (
         <div
           className={cn(
-            'rounded-panel border px-3 py-2 text-[13px]',
-            r.status === 'error' ? 'border-danger text-danger' : 'border-border',
+            'rounded-panel border bg-surface px-3.5 py-2.5 text-[13px]',
+            r.status === 'error' ? 'border-danger text-danger' : 'border-border text-muted-fg',
           )}
         >
           {r.status === 'error' ? (r.error ?? r.stoppedReason) : r.stoppedReason}
@@ -214,30 +272,39 @@ export function RunPage({
         title="Grade"
         sub={
           [
-            'against the session’s reference and decisions',
-            str(grade.rubric) && `${str(grade.rubric).replace(/_/g, ' ')} rubric`,
-            str(grade.model),
-            grade.turns ? `${String(grade.turns)} turns` : '',
+            rubricKey ? rubricTitle(rubricKey) : 'Evaluated against reference changes & developer decisions',
+            str(grade.model) ? shortModel(str(grade.model)) : '',
+            grade.turns ? `${String(grade.turns)} grader turns` : '',
           ]
             .filter(Boolean)
             .join(' · ') || undefined
         }
       >
-        <Grade grade={grade} checks={r.checks} decisions={r.decisions} labels={labelsOf(r, str(grade.rubric))} />
+        {r.status === 'queued' && !grade.answer ? (
+          <p className="text-[13px] text-muted-fg">Queued — grading runs automatically once replay finishes.</p>
+        ) : r.status === 'running' && !grade.answer ? (
+          <p className="text-[13px] text-muted-fg">Running — grading begins as soon as the agent finishes.</p>
+        ) : r.status === 'cancelled' && !grade.answer ? (
+          <p className="text-[13px] text-muted-fg">Run was cancelled before grading.</p>
+        ) : (
+          <Grade grade={grade} checks={r.checks} decisions={r.decisions} labels={labelsOf(r, rubricKey)} />
+        )}
       </Section>
 
       {r.comparisons.length ? (
-        <Section id="bmJudge" title="Judge" sub={plural(r.comparisons.length, 'comparison')}>
+        <Section id="bmJudge" title="Pairwise comparisons" sub={plural(r.comparisons.length, 'comparison')}>
           <Comparisons
             list={r.comparisons}
             against={(c) => (
               <button
                 type="button"
-                className="text-left text-primary hover:underline"
+                className="font-mono text-[12.5px] text-left text-primary hover:underline"
                 onClick={() => onRun(c.study.id, c.other.run)}
               >
-                {c.other.label}
-                {c.study.id !== r.studyId ? <span className="text-muted-fg"> · in {c.study.label}</span> : null}
+                {shortLabel(c.other.label)}
+                {c.study.id !== r.studyId ? (
+                  <span className="font-sans text-muted-fg"> · in {c.study.label}</span>
+                ) : null}
               </button>
             )}
           />
@@ -245,11 +312,23 @@ export function RunPage({
       ) : null}
 
       {r.recentCalls ? (
-        <Section id="bmReplay" title="Replay" sub="live: the agent’s model calls so far, newest last">
+        <Section id="bmReplay" title="Replay" sub="Live stream of model calls, newest last">
           <LiveCalls calls={r.recentCalls} total={r.progress?.modelCalls ?? null} />
           <div className="text-[12px] text-muted-fg">
-            The full replay, with what each command returned, shows here once the run ends.
+            The full interactive transcript with tool outputs appears once the run finishes.
           </div>
+        </Section>
+      ) : r.status === 'queued' ? (
+        <Section id="bmReplay" title="Replay">
+          <p className="text-[13px] text-muted-fg">Queued — replay timeline will appear once this run starts.</p>
+        </Section>
+      ) : r.status === 'running' && !hasTranscript ? (
+        <Section id="bmReplay" title="Replay">
+          <p className="text-[13px] text-muted-fg">Starting sandbox — live model calls will stream here shortly.</p>
+        </Section>
+      ) : r.status === 'cancelled' && !hasTranscript ? (
+        <Section id="bmReplay" title="Replay">
+          <p className="text-[13px] text-muted-fg">Run was cancelled before a transcript was recorded.</p>
         </Section>
       ) : (
         <Section
@@ -262,8 +341,8 @@ export function RunPage({
       )}
 
       <Section id="bmChanges" title="Changes">
-        {live ? (
-          <p className="text-[13px] italic text-muted-fg">The agent’s changes are collected once the run ends.</p>
+        {isLive ? (
+          <p className="text-[13px] text-muted-fg">Agent file changes are collected once the run finishes.</p>
         ) : (
           <Changes run={run} />
         )}

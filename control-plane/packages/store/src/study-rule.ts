@@ -252,7 +252,7 @@ export function unservedModels(blocks: RoutingBlock[], offered: string[]): strin
   }
   if (places.size === 0) return null
   const named = [...places].map(([m, where]) => `${m} (${[...where].join(', ')})`).join('; ')
-  return `the Mining key can’t be served ${places.size === 1 ? 'this model' : 'these models'}, so its runs would be refused: ${named}`
+  return `organization API keys can’t serve ${places.size === 1 ? 'this model' : 'these models'}, so replay runs would fail: ${named}`
 }
 
 /**

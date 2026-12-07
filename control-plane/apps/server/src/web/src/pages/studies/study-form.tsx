@@ -1,21 +1,19 @@
 /**
- * What the New study dialog and the Add dialogs (AL-286) share: a rule's
- * entries, each a match on the published signals and the models to try for
- * it, and the estimate's tiles.
+ * Shared pieces between `NewStudy` and `AddConfigs` / `AddSessions`:
+ * signal-routing entry editor and estimated run/spend tiles.
  */
 import type { PoolSignal } from '@/lib/api'
 import type { StudyEntry, StudyEstimate } from '@/lib/study-rule'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Tile, TileGrid } from '@/components/ui/tile'
-import { money, plural } from '../benchmarks/parts'
+import { money } from '../benchmarks/parts'
 import { SignalPicker } from '../benchmarks/signal-picker'
+import { studyUnitPlural } from './parts'
 
 export const EMPTY_ENTRY: StudyEntry = { match: {}, candidates: [] }
 
-/** A check's reason as the dialogs' footers show it: a sentence. */
 export const sentence = (s: string) => `${s[0]!.toUpperCase()}${s.slice(1)}${/[.!?]$/.test(s) ? '' : '.'}`
 
-/** A rule's entries, each a When and a Try, with "+ Add entry" below them. */
 export function EntriesEditor({
   entries,
   onChange,
@@ -31,9 +29,9 @@ export function EntriesEditor({
   return (
     <>
       {entries.map((entry, i) => (
-        <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted px-3 py-3">
+        <div key={i} className="flex flex-col gap-2.5 rounded-control border border-border bg-muted/45 px-3 py-3">
           <div className="flex items-center gap-2 text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">
-            When
+            When signal matches
             <button
               type="button"
               className="ml-auto text-[12px] font-normal normal-case tracking-normal text-muted-fg hover:text-danger"
@@ -47,9 +45,9 @@ export function EntriesEditor({
             value={entry.match}
             onChange={(signal, values) => setEntry(i, { ...entry, match: { ...entry.match, [signal]: values } })}
           />
-          <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Try</div>
+          <div className="text-[12px] font-semibold uppercase tracking-[0.06em] text-muted-fg">Route to</div>
           <MultiSelect
-            all="Pick models"
+            all="Pick candidate models"
             noun="models"
             search="Search models"
             options={models}
@@ -60,47 +58,52 @@ export function EntriesEditor({
       ))}
       <button
         type="button"
-        className="self-start text-[13px] text-primary hover:underline"
+        className="self-start text-[13px] font-medium text-primary hover:underline"
         onClick={() => onChange([...entries, EMPTY_ENTRY])}
       >
-        + Add entry
+        + Add routing rule
       </button>
     </>
   )
 }
 
-/** The runs it makes and what they cost: sessions × configs, at a mean session's cost and replay's means per run. */
 export function EstimateTiles({
   estimate,
   configs,
   force,
+  bySignals = false,
 }: {
   estimate: StudyEstimate | null
   configs: number
   force: boolean
+  bySignals?: boolean
 }) {
   return (
     <TileGrid>
       <Tile
-        label={force ? 'Runs' : 'Runs, at most'}
+        label={force ? 'Runs' : 'Max runs'}
         value={estimate?.runs ?? 0}
-        sub={`sessions × ${plural(configs, 'config')}${force ? '' : ', less those earlier studies made'}`}
+        sub={`sessions × ${studyUnitPlural(bySignals, configs)}${force ? '' : ' (reuses matching runs)'}`}
       />
       <Tile
-        label="Agents"
+        label="Agent spend"
         value={estimate?.agentsUsd != null ? money(estimate.agentsUsd) : '—'}
-        sub="a mean session’s cost, per run"
+        sub="Based on original session cost"
       />
       <Tile
-        label="Support and grading"
+        label="Eval & grading"
         value={estimate?.supportUsd != null ? money(estimate.supportUsd) : '—'}
-        sub={estimate?.supportUsd != null ? 'replay’s means per run' : 'no replays to go by yet'}
+        sub={estimate?.supportUsd != null ? 'Simulated user, env & judge' : 'Estimated after first study'}
       />
       <Tile
-        label="Total"
+        label="Estimated total"
         tone="primary"
         value={estimate?.totalUsd != null ? `~${money(estimate.totalUsd)}` : '—'}
-        sub={estimate?.supportUsd == null && estimate?.agentsUsd != null ? 'the agents alone, for now' : 'estimated'}
+        sub={
+          estimate?.supportUsd == null && estimate?.agentsUsd != null
+            ? 'Agent calls only for now'
+            : 'Billed to provider keys'
+        }
       />
     </TileGrid>
   )
