@@ -136,7 +136,14 @@ export function Members({
     })
   }
 
-  const showFilters = rows !== null && (rows.length > 5 || counts.pending > 0)
+  useEffect(() => {
+    if (rows !== null && counts.pending === 0 && statusFilter === 'pending') {
+      setStatusFilter('all')
+    }
+  }, [rows, counts.pending, statusFilter])
+
+  const showFilters =
+    rows !== null && (rows.length > 5 || counts.pending > 0 || Boolean(query.trim()) || statusFilter !== 'all')
 
   return (
     <Card>
@@ -157,7 +164,9 @@ export function Members({
           </div>
           <CardDescription>
             {rows === null
-              ? 'Loading organization members…'
+              ? error
+                ? 'Could not load organization members.'
+                : 'Loading organization members…'
               : counts.pending > 0
                 ? `${counts.active} active · ${counts.pending} invited`
                 : `${counts.active} ${counts.active === 1 ? 'member' : 'members'} in this organization`}
@@ -285,17 +294,21 @@ export function Members({
             aria-label="Filter members"
             className="max-w-[300px]"
           />
-          {counts.pending > 0 && <Seg options={STATUS_OPTIONS} value={statusFilter} onChange={setStatusFilter} />}
+          {(counts.pending > 0 || statusFilter !== 'all') && (
+            <Seg options={STATUS_OPTIONS} value={statusFilter} onChange={setStatusFilter} />
+          )}
         </div>
       )}
 
       <CardBody className="p-0">
         {rows === null ? (
-          <div className="flex flex-col gap-3 px-5 py-5" aria-busy="true">
-            {[0, 1, 2].map((i) => (
-              <div key={i} className="h-9 animate-pulse rounded-control bg-muted" />
-            ))}
-          </div>
+          error ? null : (
+            <div className="flex flex-col gap-3 px-5 py-5" aria-busy="true">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-9 animate-pulse rounded-control bg-muted" />
+              ))}
+            </div>
+          )
         ) : filteredRows.length === 0 ? (
           <div className="px-5 py-6 text-center text-sm text-muted-fg">No members match your current filter.</div>
         ) : (
@@ -422,7 +435,7 @@ export function Members({
                                 New link
                               </Button>
                             )}
-                            {m.status === 'pending' && canReissueTarget ? (
+                            {m.status === 'pending' ? (
                               <ConfirmButton
                                 idle="Withdraw"
                                 armed="Withdraw invite?"

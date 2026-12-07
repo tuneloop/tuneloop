@@ -157,13 +157,15 @@ export function TeamsPanel() {
       </Card>
 
       {teams === null ? (
-        <Card>
-          <CardBody className="flex flex-col gap-3" aria-busy="true">
-            {[0, 1].map((i) => (
-              <div key={i} className="h-16 animate-pulse rounded-control bg-muted" />
-            ))}
-          </CardBody>
-        </Card>
+        error ? null : (
+          <Card>
+            <CardBody className="flex flex-col gap-3" aria-busy="true">
+              {[0, 1].map((i) => (
+                <div key={i} className="h-16 animate-pulse rounded-control bg-muted" />
+              ))}
+            </CardBody>
+          </Card>
+        )
       ) : (
         teams.map((t) => {
           const roster = rosterByTeam.get(t.id) ?? []

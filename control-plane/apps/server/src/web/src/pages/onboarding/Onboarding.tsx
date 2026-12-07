@@ -86,7 +86,13 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
     })
   }, [initialized, track, userId])
 
+  const alreadyCompleted = me?.org?.onboardingStatus === 'completed'
+
   async function skip() {
+    if (alreadyCompleted) {
+      onExit('/settings/organization')
+      return
+    }
     setSkipping(true)
     setError(null)
     try {
@@ -158,7 +164,7 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
 
           <div className="flex items-center gap-3 text-[12.5px]">
             <Button type="button" size="sm" variant="ghost" disabled={skipping} onClick={() => void skip()}>
-              {skipping ? 'Skipping…' : 'Skip setup'}
+              {alreadyCompleted ? 'Exit setup' : skipping ? 'Skipping…' : 'Skip setup'}
             </Button>
             <button
               type="button"
