@@ -302,8 +302,8 @@ describe('nothing is written unless everything is', () => {
   })
 
   it('refuses a document that parses to nothing it can act on', async () => {
-    const res = await importDoc(owner, { classifier: { model: 'x' } })
-    expect(res.statusCode).toBe(422)
+    const res = await importDoc(owner, {})
+    expect(res.statusCode).toBe(400)
   })
 })
 

@@ -622,7 +622,7 @@ describe('a study of models alone (docs/local-session-import.md, piece 9)', () =
   it('can be made with no routing or classifier, which only routing by signals needs', async () => {
     const body = (await options(plain)).json()
     expect(body.unready).toBeNull()
-    expect(body.unreadySignals).toMatch(/does not route/)
+    expect(body.unreadySignals).toMatch(/classifier/)
     expect(body.base).toBeNull()
     expect(body.models).toEqual([HAIKU, OPUS, SONNET])
   })
@@ -669,17 +669,34 @@ describe('a study of models alone (docs/local-session-import.md, piece 9)', () =
     ])
   })
 
-  it('needs a routing and a classifier to route by signals, or to run the current routing', async () => {
+  it('needs a classifier to route by signals, and published routing only to run the current routing as baseline', async () => {
     const before = await count('studies', plain.orgId)
     const entries = await create(plain, {
       ...MODELS,
       rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
     })
     expect(entries.statusCode).toBe(409)
-    expect(entries.json().error).toMatch(/does not route/)
+    expect(entries.json().error).toMatch(/classifier/)
     const current = await create(plain, { ...MODELS, baseline: { routing: true } })
     expect(current.statusCode).toBe(409)
+    expect(current.json().error).toMatch(/does not route/)
     expect(await count('studies', plain.orgId)).toBe(before)
+
+    // With signals + classifier published (and auto-routing still off), a signal-routed study runs against a model baseline.
+    const signalsFirst = await signup(h.app, { email: 'owner@signals-study.test', orgName: 'Signals Study Co' })
+    await setUp(signalsFirst, {
+      providers: COMPILED.providers,
+      signals: COMPILED.signals,
+      classifier: COMPILED.classifier,
+    })
+    const opts = (await options(signalsFirst)).json()
+    expect(opts.unreadySignals).toBeNull()
+    expect(opts.base).toBeNull()
+    const created = await create(signalsFirst, {
+      ...MODELS,
+      rule: { rules: [{ match: PLAN, candidates: [SONNET] }], default: [OPUS] },
+    })
+    expect(created.statusCode).toBe(201)
   })
 
   it('runs the current routing, as its baseline, as a draft, and each model it tries as itself', async () => {

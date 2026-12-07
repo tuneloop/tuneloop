@@ -15,7 +15,7 @@
  * and their children -- a model's row, a signal's value -- are rewritten with
  * fresh ids because nothing points at those either.
  */
-import type { ConfigRows } from '@tuneloop/cp-config'
+import { effectiveClassifier, type ConfigRows } from '@tuneloop/cp-config'
 import type { DB } from './db'
 import { newConfigId } from './ids'
 
@@ -25,6 +25,7 @@ export async function restoreConfigRows(db: DB, orgId: string, rows: ConfigRows)
   // parents.
   await db.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])
   await db.run(`DELETE FROM org_signals WHERE org_id = $1`, [orgId])
+  await db.run(`DELETE FROM org_classifier WHERE org_id = $1`, [orgId])
   await db.run(`DELETE FROM org_routing WHERE org_id = $1`, [orgId])
   await db.run(`DELETE FROM org_aliases WHERE org_id = $1`, [orgId])
   await db.run(`DELETE FROM org_alias_settings WHERE org_id = $1`, [orgId])
@@ -107,41 +108,18 @@ export async function restoreConfigRows(db: DB, orgId: string, rows: ConfigRows)
     ])
   }
 
-  const routing = rows.routing
-  if (!routing) return
-  await db.run(
-    `INSERT INTO org_routing
-       (org_id, model_id, horizon_calls, output_tokens_per_call,
-        switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
-        classifier_system_prompt, classifier_user_template, classifier_kind,
-        use_subscription_models_first, classifier_recheck_every, classifier_recheck_max)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-    [
-      orgId,
-      routing.modelId,
-      routing.horizonCalls,
-      routing.outputTokensPerCall,
-      routing.switchThresholdUsd,
-      routing.healthCooldownMs,
-      routing.classifierModel,
-      routing.classifierTimeoutMs,
-      routing.classifierSystemPrompt,
-      routing.classifierUserTemplate,
-      routing.classifierKind,
-      routing.useSubscriptionModelsFirst,
-      routing.classifierRecheckEvery,
-      routing.classifierRecheckMax,
-    ],
-  )
-  for (const entry of rows.defaultModels) {
-    await db.run(`INSERT INTO org_default_models (org_id, model, position) VALUES ($1,$2,$3)`, [
-      orgId,
-      entry.model,
-      entry.position,
-    ])
+  const cls = effectiveClassifier(rows)
+  if (cls) {
+    await db.run(
+      `INSERT INTO org_classifier
+         (org_id, kind, model, timeout_ms, system_prompt, user_template, recheck_every, recheck_max)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [orgId, cls.kind, cls.model, cls.timeoutMs, cls.systemPrompt, cls.userTemplate, cls.recheckEvery, cls.recheckMax],
+    )
   }
 
-  // Signals before the rules that name them.
+  // Signals are independent of `org_routing`, and must exist before any rules
+  // that reference them.
   for (const signal of rows.signals) {
     await db.run(
       `INSERT INTO org_signals (id, org_id, name, method, description, position) VALUES ($1,$2,$3,$4,$5,$6)`,
@@ -154,6 +132,32 @@ export async function restoreConfigRows(db: DB, orgId: string, rows: ConfigRows)
       )
     }
   }
+
+  const routing = rows.routing
+  if (!routing) return
+  await db.run(
+    `INSERT INTO org_routing
+       (org_id, model_id, horizon_calls, output_tokens_per_call,
+        switch_threshold_usd, health_cooldown_ms, use_subscription_models_first)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+    [
+      orgId,
+      routing.modelId,
+      routing.horizonCalls,
+      routing.outputTokensPerCall,
+      routing.switchThresholdUsd,
+      routing.healthCooldownMs,
+      routing.useSubscriptionModelsFirst,
+    ],
+  )
+  for (const entry of rows.defaultModels) {
+    await db.run(`INSERT INTO org_default_models (org_id, model, position) VALUES ($1,$2,$3)`, [
+      orgId,
+      entry.model,
+      entry.position,
+    ])
+  }
+
   for (const rule of rows.rules) {
     await db.run(`INSERT INTO org_routing_rules (id, org_id, match_harness_prompt, position) VALUES ($1,$2,$3,$4)`, [
       rule.id,

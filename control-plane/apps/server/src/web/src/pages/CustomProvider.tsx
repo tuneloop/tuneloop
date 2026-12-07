@@ -1,10 +1,8 @@
 /**
- * A custom provider: a gateway of the customer's own (docs/custom-providers.md).
+ * A custom provider: a gateway of the customer's own (`docs/custom-providers.md`).
  *
- * Three steps: connect (address and key), pick models from the gateway's own
- * list, and edit what each chosen model is sent as and priced at. A preset
- * fills the fields -- address, wires, headers -- and nothing else: what is
- * saved is the fields, so publish never branches on which gateway it is.
+ * Three steps: connect (address and key), fetch & select models from the
+ * gateway's own list (or add by name), and review upstream IDs and token prices.
  */
 import { useMemo, useState } from 'react'
 import { ChevronDown, ChevronRight, X } from 'lucide-react'
@@ -18,10 +16,11 @@ import {
   type Wire,
 } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Input, Textarea } from '@/components/ui/input'
+import { Input, NO_AUTOFILL_PROPS, SecretInput, Textarea } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { useMutate } from '@/config-state'
-import { RATE_FIELDS, ratesFrom, ratesText, type RateField } from '@/lib/custom-rates'
+import { ratesFrom, ratesText, type RateField } from '@/lib/custom-rates'
+import { defaultProviderKey } from '@/lib/providers'
 
 interface PresetFields {
   label: string
@@ -39,34 +38,32 @@ const BOTH: Wire[] = ['anthropic_messages', 'openai_responses']
 
 /** What each preset fills in. The form's alone; publish never sees a preset. */
 export const PRESETS: Record<CustomPreset, PresetFields> = {
-  litellm: {
-    label: 'LiteLLM',
-    facts: 'your LiteLLM proxy, its models and prices',
-    baseUrl: null,
-    addressPlaceholder: 'http://localhost:4000',
-    // It serves every model on both, translating where its backend needs it.
-    wires: BOTH,
-    // Its streams carry `usage.cost` only when asked.
-    headers: { 'x-litellm-include-cost-in-streaming-usage': 'true' },
-    keyHint: 'Its virtual key. Leave empty if it has none.',
-  },
   openrouter: {
     label: 'OpenRouter',
-    facts: 'an OpenRouter account, its models and prices',
+    facts: 'OpenRouter API — multi-vendor catalog & pricing',
     baseUrl: 'https://openrouter.ai/api',
     addressPlaceholder: 'https://openrouter.ai/api',
     wires: BOTH,
     headers: {},
-    keyHint: 'Your OpenRouter key.',
+    keyHint: 'Your OpenRouter API key. Encrypted on save and never shown again.',
+  },
+  litellm: {
+    label: 'LiteLLM',
+    facts: 'Your LiteLLM proxy, its models and prices',
+    baseUrl: null,
+    addressPlaceholder: 'http://localhost:4000',
+    wires: BOTH,
+    headers: { 'x-litellm-include-cost-in-streaming-usage': 'true' },
+    keyHint: 'Virtual key for your LiteLLM proxy. Leave empty if none is required.',
   },
   other: {
-    label: 'Another gateway',
-    facts: 'any gateway serving Messages, Responses or Chat Completions',
+    label: 'Custom gateway',
+    facts: 'Any gateway serving Messages, Responses, or Chat Completions',
     baseUrl: null,
     addressPlaceholder: 'https://gateway.example.com',
     wires: null,
     headers: {},
-    keyHint: 'Leave empty if it takes none.',
+    keyHint: 'Leave empty if no key is required.',
   },
 }
 
@@ -77,9 +74,14 @@ const WIRE_LABEL: Record<Wire, string> = {
 }
 const WIRES = Object.keys(WIRE_LABEL) as Wire[]
 
+const CACHE_RATE_FIELDS: ReadonlyArray<{ field: RateField; label: string }> = [
+  { field: 'cache_read', label: 'Cache read ($/M)' },
+  { field: 'cache_write_5m', label: '5m cache write ($/M)' },
+  { field: 'cache_write_1h', label: '1h cache write ($/M)' },
+]
+
 /** One chosen model, as the table edits it: rates and body as typed. */
 interface Chosen {
-  /** The row's own, fixed while its fields are edited: React's key. */
   key: string
   id: string
   upstreamId: string
@@ -127,7 +129,7 @@ function headersOf(text: string): Record<string, string> {
 function priceLine(rates: Rates | null): string {
   if (!rates) return 'no price listed'
   const usd = (n: number) => `$${n < 0.01 ? n.toPrecision(2) : n.toFixed(2)}`
-  return `${usd(rates.input)} in / ${usd(rates.output)} out per M tokens`
+  return `${usd(rates.input)} in / ${usd(rates.output)} out / M`
 }
 
 export function CustomProviderForm({
@@ -135,14 +137,13 @@ export function CustomProviderForm({
   provider,
   existing,
   onDone,
+  onCancel,
 }: {
-  /** The preset a new provider starts from; an edited one keeps its own. */
   preset: CustomPreset
-  /** Set when editing. */
   provider?: ProviderRow
   existing: ProviderRow[]
-  /** Called once saved, with a sentence if its key did not seal. */
   onDone: (problem: string | null) => void
+  onCancel?: () => void
 }) {
   const preset: CustomPreset = provider?.preset ?? startingPreset
   const fields = PRESETS[preset]
@@ -167,13 +168,13 @@ export function CustomProviderForm({
     })),
   )
   const [listing, setListing] = useState<ModelListing | null>(null)
-  const [listing_busy, setListingBusy] = useState(false)
+  const [listingBusy, setListingBusy] = useState(false)
   const [listError, setListError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [typed, setTyped] = useState('')
   const [problem, setProblem] = useState<string | null>(null)
 
-  const defaultName = preset === 'other' ? 'custom' : preset
+  const defaultName = defaultProviderKey('custom', preset)
   const taken = !provider && existing.some((p) => p.providerKey === defaultName)
   const asks = preset === 'other'
 
@@ -271,7 +272,7 @@ export function CustomProviderForm({
         try {
           await config.setCredential(id, { kind: 'api_key', key: apiKey.trim() })
         } catch (err) {
-          keyProblem = `The provider was saved, but its key was not: ${(err as Error).message}. Set it on the provider card.`
+          keyProblem = `Saved provider, but could not save its API key: ${(err as Error).message}. Add it on the provider card.`
         }
       }
     })
@@ -281,25 +282,31 @@ export function CustomProviderForm({
   return (
     <div className="flex flex-col gap-5">
       <p className="text-[13px] text-muted-fg">
-        Requests go through this gateway to yours, as sent. Nothing here checks what a model can do: what your gateway
-        refuses, it refuses.
+        Forwards requests to this gateway endpoint and tracks spend using the token prices configured below.
       </p>
 
       <div className="grid gap-4 sm:grid-cols-2">
         {!provider && (
           <Field
-            label={taken ? 'Name' : 'Name (optional)'}
+            label={taken ? 'Provider name' : 'Provider name (optional)'}
             hint={
               taken
-                ? `\`${defaultName}\` is taken; this gateway needs its own name.`
-                : `Defaults to ${defaultName}. The prefix of every model id it serves.`
+                ? `\`${defaultName}\` is already used; choose a distinct name.`
+                : `Defaults to \`${defaultName}\` (models served as \`${defaultName}/<model>\`).`
             }
           >
-            <Input value={name} onChange={(e) => setName(e.target.value)} placeholder={defaultName} required={taken} />
+            <Input
+              {...NO_AUTOFILL_PROPS}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={defaultName}
+              required={taken}
+            />
           </Field>
         )}
-        <Field label="Gateway address" hint="On the hosted gateway it must be a public https:// address.">
+        <Field label="Gateway URL" hint="Must be reachable from the Tuneloop gateway.">
           <Input
+            {...NO_AUTOFILL_PROPS}
             value={baseUrl}
             onChange={(e) => setBaseUrl(e.target.value)}
             placeholder={fields.addressPlaceholder}
@@ -309,19 +316,18 @@ export function CustomProviderForm({
         </Field>
         <Field
           label="API key"
-          hint={provider?.credentialSet ? `${fields.keyHint} Leave empty to keep the one set.` : fields.keyHint}
+          hint={provider?.credentialSet ? `${fields.keyHint} Leave empty to keep the existing key.` : fields.keyHint}
         >
-          <Input
-            type="password"
-            autoComplete="off"
+          <SecretInput
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
-            placeholder={provider?.credentialSet ? '•••••••• (set)' : ''}
+            placeholder={provider?.credentialSet ? '•••••••• (saved)' : ''}
           />
         </Field>
         {asks && (
-          <Field label="Key header" hint="The header the key goes in, if not Authorization: Bearer.">
+          <Field label="Auth header (optional)" hint="Custom header name if not Authorization: Bearer.">
             <Input
+              {...NO_AUTOFILL_PROPS}
               value={authHeader}
               onChange={(e) => setAuthHeader(e.target.value)}
               placeholder="Authorization: Bearer"
@@ -333,8 +339,8 @@ export function CustomProviderForm({
       {asks && (
         <div className="grid gap-4 sm:grid-cols-2">
           <Field
-            label="Formats it serves"
-            hint="Claude Code speaks Messages and Codex speaks Responses. A format it doesn't serve is translated here."
+            label="Supported API formats"
+            hint="Claude Code speaks Anthropic Messages; Codex speaks OpenAI Responses. Unsupported formats are translated automatically."
           >
             <div className="flex flex-col gap-1.5">
               {WIRES.map((wire) => (
@@ -351,39 +357,43 @@ export function CustomProviderForm({
               ))}
             </div>
           </Field>
-          <Field label="Extra headers">
+          <Field label="Extra headers (optional)">
             <Textarea
               value={headers}
               onChange={(e) => setHeaders(e.target.value)}
-              placeholder="name: value, one per line"
+              placeholder="Header-Name: value (one per line)"
               rows={3}
             />
           </Field>
         </div>
       )}
 
-      <div>
-        <Button type="button" variant="outline" disabled={listing_busy || !baseUrl.trim()} onClick={() => void list()}>
-          List its models
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" variant="outline" disabled={listingBusy || !baseUrl.trim()} onClick={() => void list()}>
+          {listingBusy ? 'Fetching models…' : 'Fetch models'}
         </Button>
+        <span className="text-[12.5px] text-muted-fg">Or add model IDs manually below.</span>
       </div>
       {listError && <Alert>{listError}</Alert>}
 
       {listing && listing.models.length === 0 && (
         <Alert tone="info">
-          Couldn&apos;t read its model list: {listing.problems.join('; ') || 'it listed none'}. Add models by name
+          Could not fetch model list ({listing.problems.join('; ') || 'endpoint returned no models'}). Add models by ID
           below.
         </Alert>
       )}
       {listing && listing.models.length > 0 && (
         <div className="flex flex-col gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm">{listing.models.length} models. Tick the ones to use.</span>
+            <span className="text-[13px] font-medium">
+              {listing.models.length} available models — select models to enable
+            </span>
             <Input
+              {...NO_AUTOFILL_PROPS}
               className="ml-auto w-56"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search models"
+              placeholder="Search models…"
             />
             <Button type="button" size="sm" variant="ghost" onClick={selectAllShown}>
               Select all shown
@@ -393,10 +403,10 @@ export function CustomProviderForm({
             {shown.map((m) => (
               <label
                 key={m.id}
-                className="flex items-center gap-2.5 border-b border-border px-3 py-1.5 text-sm last:border-b-0"
+                className="flex cursor-pointer items-center gap-2.5 border-b border-border px-3 py-1.5 text-sm last:border-b-0 hover:bg-muted/40"
               >
                 <input type="checkbox" checked={isChosen(m.id)} onChange={() => toggle(m)} />
-                <span className="font-mono">{m.id}</span>
+                <span className="font-mono text-[13px]">{m.id}</span>
                 {m.note && <span className="truncate text-[12px] text-muted-fg">{m.note}</span>}
                 <span className="ml-auto whitespace-nowrap text-[12px] text-muted-fg">{priceLine(m.rates)}</span>
                 {m.context1m && <Badge>1M context</Badge>}
@@ -406,9 +416,11 @@ export function CustomProviderForm({
         </div>
       )}
 
-      <Field label="Add a model by name">
+      <Field label="Add model by ID">
         <div className="flex gap-2">
           <Input
+            {...NO_AUTOFILL_PROPS}
+            placeholder="e.g. anthropic/claude-sonnet-4-5"
             value={typed}
             onChange={(e) => setTyped(e.target.value)}
             onKeyDown={(e) => {
@@ -426,17 +438,16 @@ export function CustomProviderForm({
 
       {chosen.length > 0 && (
         <div className="flex flex-col gap-2">
-          <div className="overflow-x-auto rounded-control border border-border">
+          <div className="max-h-96 overflow-auto rounded-control border border-border">
             <table className="w-full text-sm">
-              <thead className="text-left text-[12px] text-muted-fg">
+              <thead className="sticky top-0 z-10 bg-surface text-left text-[12px] text-muted-fg">
                 <tr className="border-b border-border">
-                  <th className="px-2 py-1.5 font-medium">Model</th>
-                  <th className="px-2 py-1.5 font-medium">Sent as</th>
-                  <th className="px-2 py-1.5 font-medium">
-                    Price per M tokens (in / out / cache read / cache write / 1h cache write)
-                  </th>
-                  <th className="px-2 py-1.5 font-medium">1M context</th>
-                  <th />
+                  <th className="px-2.5 py-2 font-medium">Model ID</th>
+                  <th className="px-2.5 py-2 font-medium">Upstream model ID</th>
+                  <th className="px-2.5 py-2 font-medium">Input ($/M)</th>
+                  <th className="px-2.5 py-2 font-medium">Output ($/M)</th>
+                  <th className="px-2.5 py-2 text-center font-medium">1M context</th>
+                  <th className="px-2.5 py-2" />
                 </tr>
               </thead>
               <tbody>
@@ -453,20 +464,26 @@ export function CustomProviderForm({
             </table>
           </div>
           <p className="text-xs text-muted-fg">
-            A model without a price can&apos;t be ranked, so it can&apos;t go in a routing list or a study.
+            Input and output prices (per 1M tokens) are required for models used in auto-routing or benchmark studies.
+            Cache rates and request overrides are available under More.
           </p>
         </div>
       )}
 
       {(problem || error) && <Alert>{problem ?? error!.message}</Alert>}
-      <div>
+      <div className="flex flex-wrap items-center gap-2">
         <Button
           type="button"
           disabled={busy || !baseUrl.trim() || chosen.length === 0 || wires.length === 0}
           onClick={() => void save()}
         >
-          {provider ? 'Save' : 'Add provider'}
+          {busy ? 'Saving…' : provider ? 'Save changes' : 'Add provider'}
         </Button>
+        {onCancel && (
+          <Button type="button" variant="ghost" disabled={busy} onClick={onCancel}>
+            Cancel
+          </Button>
+        )}
       </div>
     </div>
   )
@@ -487,31 +504,45 @@ function ChosenRow({
   return (
     <>
       <tr className="border-b border-border align-middle">
-        <td className="px-2 py-1.5">
-          <Input className="font-mono" value={model.id} onChange={(e) => onChange({ id: e.target.value })} />
-        </td>
-        <td className="px-2 py-1.5">
+        <td className="px-2.5 py-1.5">
           <Input
-            className="font-mono"
+            {...NO_AUTOFILL_PROPS}
+            className="font-mono text-[13px]"
+            value={model.id}
+            onChange={(e) => onChange({ id: e.target.value })}
+          />
+        </td>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="font-mono text-[13px]"
             value={model.upstreamId}
             onChange={(e) => onChange({ upstreamId: e.target.value })}
           />
         </td>
-        <td className="px-2 py-1.5">
-          <div className="flex gap-1">
-            {RATE_FIELDS.map((field) => (
-              <Input
-                key={field}
-                className="w-20"
-                inputMode="decimal"
-                aria-label={field}
-                value={model.rates[field]}
-                onChange={(e) => onChange({ rates: { ...model.rates, [field]: e.target.value } })}
-              />
-            ))}
-          </div>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="w-24 font-mono text-[13px]"
+            inputMode="decimal"
+            placeholder="0.00"
+            aria-label="input"
+            value={model.rates.input}
+            onChange={(e) => onChange({ rates: { ...model.rates, input: e.target.value } })}
+          />
         </td>
-        <td className="px-2 py-1.5 text-center">
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="w-24 font-mono text-[13px]"
+            inputMode="decimal"
+            placeholder="0.00"
+            aria-label="output"
+            value={model.rates.output}
+            onChange={(e) => onChange({ rates: { ...model.rates, output: e.target.value } })}
+          />
+        </td>
+        <td className="px-2.5 py-1.5 text-center">
           <input
             type="checkbox"
             aria-label="1M context"
@@ -519,7 +550,7 @@ function ChosenRow({
             onChange={(e) => onChange({ context1m: e.target.checked })}
           />
         </td>
-        <td className="whitespace-nowrap px-2 py-1.5 text-right">
+        <td className="whitespace-nowrap px-2.5 py-1.5 text-right">
           <Button type="button" size="sm" variant="ghost" onClick={() => onChange({ open: !model.open })}>
             {model.open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
             More
@@ -530,41 +561,57 @@ function ChosenRow({
         </td>
       </tr>
       {model.open && (
-        <tr className="border-b border-border">
-          <td colSpan={5} className="px-2 py-2">
-            <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="Formats">
-                <div className="flex flex-col gap-1.5">
-                  {WIRES.map((wire) => (
-                    <label key={wire} className="flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={wires.includes(wire)}
-                        onChange={(e) =>
-                          onChange({
-                            wires: e.target.checked ? [...wires, wire] : wires.filter((w) => w !== wire),
-                          })
-                        }
-                      />
-                      {WIRE_LABEL[wire]}
-                    </label>
-                  ))}
-                </div>
-              </Field>
-              <Field
-                label="Extra request fields (JSON)"
-                hint={
-                  'Set on every request to this model, e.g. {"provider": {"order": ["anthropic"], ' +
-                  '"allow_fallbacks": false}} pins OpenRouter to one host.'
-                }
-              >
-                <Textarea
-                  className="font-mono"
-                  rows={3}
-                  value={model.bodyText}
-                  onChange={(e) => onChange({ bodyText: e.target.value })}
-                />
-              </Field>
+        <tr className="border-b border-border bg-muted/20">
+          <td colSpan={6} className="px-3.5 py-3">
+            <div className="flex flex-col gap-4">
+              <div className="grid gap-3 sm:grid-cols-3">
+                {CACHE_RATE_FIELDS.map(({ field, label }) => (
+                  <Field key={field} label={label}>
+                    <Input
+                      {...NO_AUTOFILL_PROPS}
+                      className="font-mono text-[13px]"
+                      inputMode="decimal"
+                      placeholder="Optional"
+                      aria-label={field}
+                      value={model.rates[field]}
+                      onChange={(e) => onChange({ rates: { ...model.rates, [field]: e.target.value } })}
+                    />
+                  </Field>
+                ))}
+              </div>
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="Supported API formats">
+                  <div className="flex flex-col gap-1.5">
+                    {WIRES.map((wire) => (
+                      <label key={wire} className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={wires.includes(wire)}
+                          onChange={(e) =>
+                            onChange({
+                              wires: e.target.checked ? [...wires, wire] : wires.filter((w) => w !== wire),
+                            })
+                          }
+                        />
+                        {WIRE_LABEL[wire]}
+                      </label>
+                    ))}
+                  </div>
+                </Field>
+                <Field
+                  label="Extra request fields (JSON)"
+                  hint={
+                    'Merged into requests to this model — e.g. {"provider": {"order": ["anthropic"], "allow_fallbacks": false}}.'
+                  }
+                >
+                  <Textarea
+                    className="font-mono"
+                    rows={3}
+                    value={model.bodyText}
+                    onChange={(e) => onChange({ bodyText: e.target.value })}
+                  />
+                </Field>
+              </div>
             </div>
           </td>
         </tr>

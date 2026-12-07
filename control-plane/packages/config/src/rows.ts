@@ -129,6 +129,33 @@ export interface ListModelRow {
 /** Whether the classifier is asked as an LLM or as a decision model. */
 export type ClassifierKind = 'llm' | 'decision'
 
+/**
+ * The organization's turn classifier, stored independently of `org_routing` so
+ * signals can be configured, published, and benchmarked before live
+ * auto-routing is enabled (migration 025).
+ */
+export interface ClassifierRow {
+  kind: ClassifierKind
+  model: string | null
+  timeoutMs: number
+  /** Null is the gateway's default template. */
+  systemPrompt: string | null
+  userTemplate: string | null
+  /** Null is the gateway's own re-run schedule (2, and 3). */
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
+export const DEFAULT_CLASSIFIER: ClassifierRow = {
+  kind: 'llm',
+  model: null,
+  timeoutMs: 1200,
+  systemPrompt: null,
+  userTemplate: null,
+  recheckEvery: null,
+  recheckMax: null,
+}
+
 /** `llm`: one field of the classifier's tool call. `header`: read from
  * `x-tuneloop-<name>` on the request. `docs/signals.md` §2. */
 export type SignalMethod = 'llm' | 'header'
@@ -201,12 +228,31 @@ export interface ConfigRows {
   providers: ProviderRow[]
   aliases: AliasRow[]
   bareAliasFallback: BareAliasFallback
+  /** Independent classifier settings; optional on snapshots stored before 025. */
+  classifier?: ClassifierRow | null
   /** Null when this organization has not enabled routing. */
   routing: RoutingRow | null
   /** `routing.default`: where everything goes that nothing else decides, in
    * fallback order. Empty when this organization has not enabled routing. */
   defaultModels: ListModelRow[]
   rules: RuleRow[]
-  /** Empty when this organization has not enabled routing. */
   signals: SignalRow[]
+}
+
+/**
+ * Resolve the classifier from `rows.classifier` when present, falling back to
+ * `rows.routing`'s legacy columns for version sources stored before migration 025.
+ */
+export function effectiveClassifier(rows: Pick<ConfigRows, 'classifier' | 'routing'>): ClassifierRow | null {
+  if (rows.classifier != null) return rows.classifier
+  if (!rows.routing) return null
+  return {
+    kind: rows.routing.classifierKind,
+    model: rows.routing.classifierModel,
+    timeoutMs: rows.routing.classifierTimeoutMs,
+    systemPrompt: rows.routing.classifierSystemPrompt,
+    userTemplate: rows.routing.classifierUserTemplate,
+    recheckEvery: rows.routing.classifierRecheckEvery,
+    recheckMax: rows.routing.classifierRecheckMax,
+  }
 }

@@ -260,6 +260,43 @@ export async function replaceAliases(db: DB, orgId: string, aliases: ImportedAli
   return aliases.length
 }
 
+export interface ImportedClassifierRow {
+  kind: 'llm' | 'decision'
+  model: string | null
+  timeoutMs: number
+  systemPrompt: string | null
+  userTemplate: string | null
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
+export async function replaceClassifier(db: DB, orgId: string, classifier: ImportedClassifierRow): Promise<void> {
+  await db.run(
+    `INSERT INTO org_classifier
+       (org_id, kind, model, timeout_ms, system_prompt, user_template, recheck_every, recheck_max, updated_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
+     ON CONFLICT (org_id) DO UPDATE SET
+       kind = EXCLUDED.kind,
+       model = EXCLUDED.model,
+       timeout_ms = EXCLUDED.timeout_ms,
+       system_prompt = EXCLUDED.system_prompt,
+       user_template = EXCLUDED.user_template,
+       recheck_every = EXCLUDED.recheck_every,
+       recheck_max = EXCLUDED.recheck_max,
+       updated_at = now()`,
+    [
+      orgId,
+      classifier.kind,
+      classifier.model,
+      classifier.timeoutMs,
+      classifier.systemPrompt,
+      classifier.userTemplate,
+      classifier.recheckEvery,
+      classifier.recheckMax,
+    ],
+  )
+}
+
 /**
  * Make the organization's routing be exactly this.
  *
@@ -274,24 +311,16 @@ export async function replaceRouting(db: DB, orgId: string, routing: ImportedRou
   await db.run(
     `INSERT INTO org_routing
        (org_id, model_id, horizon_calls, output_tokens_per_call,
-        switch_threshold_usd, health_cooldown_ms, classifier_model, classifier_timeout_ms,
-        classifier_system_prompt, classifier_user_template, classifier_kind,
-        use_subscription_models_first, classifier_recheck_every, classifier_recheck_max)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+        switch_threshold_usd, health_cooldown_ms, use_subscription_models_first)
+     VALUES ($1,$2,$3,$4,$5,$6,$7)
      ON CONFLICT (org_id) DO UPDATE SET
        model_id = EXCLUDED.model_id,
        horizon_calls = EXCLUDED.horizon_calls,
        output_tokens_per_call = EXCLUDED.output_tokens_per_call,
        switch_threshold_usd = EXCLUDED.switch_threshold_usd,
        health_cooldown_ms = EXCLUDED.health_cooldown_ms,
-       classifier_model = EXCLUDED.classifier_model,
-       classifier_timeout_ms = EXCLUDED.classifier_timeout_ms,
-       classifier_system_prompt = EXCLUDED.classifier_system_prompt,
-       classifier_user_template = EXCLUDED.classifier_user_template,
-       classifier_kind = EXCLUDED.classifier_kind,
        use_subscription_models_first = EXCLUDED.use_subscription_models_first,
-       classifier_recheck_every = EXCLUDED.classifier_recheck_every,
-       classifier_recheck_max = EXCLUDED.classifier_recheck_max`,
+       updated_at = now()`,
     [
       orgId,
       routing.modelId,
@@ -299,16 +328,18 @@ export async function replaceRouting(db: DB, orgId: string, routing: ImportedRou
       routing.outputTokensPerCall,
       routing.switchThresholdUsd,
       routing.healthCooldownMs,
-      routing.classifierModel,
-      routing.classifierTimeoutMs,
-      routing.classifierSystemPrompt,
-      routing.classifierUserTemplate,
-      routing.classifierKind,
       routing.useSubscriptionModelsFirst,
-      routing.classifierRecheckEvery,
-      routing.classifierRecheckMax,
     ],
   )
+  await replaceClassifier(db, orgId, {
+    kind: routing.classifierKind,
+    model: routing.classifierModel,
+    timeoutMs: routing.classifierTimeoutMs,
+    systemPrompt: routing.classifierSystemPrompt,
+    userTemplate: routing.classifierUserTemplate,
+    recheckEvery: routing.classifierRecheckEvery,
+    recheckMax: routing.classifierRecheckMax,
+  })
 
   // A rule's models cascade from the rule.
   await db.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])

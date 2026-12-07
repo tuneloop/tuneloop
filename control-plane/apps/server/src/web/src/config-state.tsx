@@ -1,19 +1,9 @@
 /**
- * The configuration draft, and the vocabulary the forms may offer.
- *
- * One loader for both, shared by every configuration page, with a `reload`
- * every mutation calls. The same reason `session.tsx` has `refresh`: a screen
- * that captured its data once at boot shows a ladder that no longer exists the
- * moment somebody else edits it, and here that means publishing a document the
- * person on screen never saw.
- *
- * The vocabulary comes from the gateway, which is the thing that will judge the
- * configuration. A dropdown built from a list in this file is a list that
- * silently misses the next label the classifier learns -- and a rule naming a
- * label nothing emits routes nothing while reading as configured.
+ * The configuration draft, the gateway vocabulary, and a deduplicated dry-run
+ * validation cache keyed by `draft.compiled`.
  */
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
-import { ApiError, config, type Draft, type Vocabulary } from '@/lib/api'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { ApiError, config, type Draft, type ValidateResult, type Vocabulary } from '@/lib/api'
 
 interface ConfigState {
   draft: Draft | null
@@ -22,6 +12,8 @@ interface ConfigState {
   gatewayError: string | null
   loading: boolean
   reload: () => Promise<void>
+  /** Deduplicated `/api/config/validate` dry-run for the current `draft.compiled`. */
+  validateDraft: () => Promise<ValidateResult | null>
 }
 
 const ConfigContext = createContext<ConfigState | null>(null)
@@ -31,10 +23,9 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
   const [vocabulary, setVocabulary] = useState<Vocabulary | null>(null)
   const [gatewayError, setGatewayError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const validateCacheRef = useRef<{ key: string; promise: Promise<ValidateResult | null> } | null>(null)
 
   const reload = useCallback(async () => {
-    // The draft is the one that must not fail: it is a plain read of this
-    // organization's own rows and does not touch the gateway.
     setDraft(await config.draft())
     try {
       setVocabulary(await config.vocabulary())
@@ -44,7 +35,7 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
       setGatewayError(
         err instanceof ApiError && err.status === 503
           ? err.message
-          : 'the gateway that validates configuration could not be reached',
+          : 'The gateway could not be reached to validate configuration.',
       )
     } finally {
       setLoading(false)
@@ -55,8 +46,27 @@ export function ConfigProvider({ children }: { children: ReactNode }) {
     void reload()
   }, [reload])
 
+  const validateDraft = useCallback(async (): Promise<ValidateResult | null> => {
+    if (!draft) return null
+    const key = JSON.stringify(draft.compiled)
+    if (validateCacheRef.current?.key === key) {
+      return validateCacheRef.current.promise
+    }
+    const promise = config
+      .validate()
+      .then((res) => res)
+      .catch(() => {
+        if (validateCacheRef.current?.key === key) {
+          validateCacheRef.current = null
+        }
+        return null
+      })
+    validateCacheRef.current = { key, promise }
+    return promise
+  }, [draft])
+
   return (
-    <ConfigContext.Provider value={{ draft, vocabulary, gatewayError, loading, reload }}>
+    <ConfigContext.Provider value={{ draft, vocabulary, gatewayError, loading, reload, validateDraft }}>
       {children}
     </ConfigContext.Provider>
   )

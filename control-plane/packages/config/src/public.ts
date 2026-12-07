@@ -22,15 +22,19 @@
  * a model id sooner or later.
  */
 import type { CompiledConfig } from './compile'
-import type {
-  AliasRow,
-  BareAliasFallback,
-  ConfigRows,
-  ModelRow,
-  ProviderRow,
-  RoutingRow,
-  ListModelRow,
-  RuleRow,
+import {
+  DEFAULT_CLASSIFIER,
+  effectiveClassifier,
+  type AliasRow,
+  type BareAliasFallback,
+  type ClassifierRow,
+  type ConfigRows,
+  type ModelRow,
+  type ProviderRow,
+  type RoutingRow,
+  type ListModelRow,
+  type RuleRow,
+  type SignalRow,
 } from './rows'
 import { credentialKeyVersion, sealedLegs, type CredentialKind, type Sealed } from './sealed'
 
@@ -56,9 +60,11 @@ export interface ConfigRowsView {
   providers: ProviderView[]
   aliases: AliasRow[]
   bareAliasFallback: BareAliasFallback
+  classifier: ClassifierRow
   routing: RoutingRow | null
   defaultModels: ListModelRow[]
   rules: RuleRow[]
+  signals: SignalRow[]
 }
 
 export function publicProvider(provider: ProviderRow): ProviderView {
@@ -75,7 +81,11 @@ export function publicProvider(provider: ProviderRow): ProviderView {
 }
 
 export function publicRows(rows: ConfigRows): ConfigRowsView {
-  return { ...rows, providers: rows.providers.map(publicProvider) }
+  return {
+    ...rows,
+    classifier: effectiveClassifier(rows) ?? DEFAULT_CLASSIFIER,
+    providers: rows.providers.map(publicProvider),
+  }
 }
 
 /**

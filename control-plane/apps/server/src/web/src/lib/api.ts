@@ -214,7 +214,7 @@ export interface MintedKey extends GatewayKey {
 }
 
 export const keys = {
-  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
+  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number; gatewayOrigin?: string }>('/api/keys'),
   /** Every key belongs to the authenticated creator. */
   create: (name: string, expiresInDays: number | null) =>
     api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
@@ -433,6 +433,16 @@ export interface SignalRow {
   values: Array<{ value: string; description: string; position: number }>
 }
 
+export interface ClassifierRow {
+  kind: 'llm' | 'decision'
+  model: string | null
+  timeoutMs: number
+  systemPrompt: string | null
+  userTemplate: string | null
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
 export interface RoutingRow {
   modelId: string
   horizonCalls: number
@@ -475,6 +485,7 @@ export interface Draft {
     providers: ProviderRow[]
     aliases: AliasRow[]
     bareAliasFallback: BareAliasFallback
+    classifier: ClassifierRow
     routing: RoutingRow | null
     /** `routing.default`, in fallback order. Empty while routing is off. */
     defaultModels: ListModelRow[]
@@ -550,6 +561,7 @@ export const config = {
   createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
   updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+  reorderProviders: (ids: string[]) => api.post<{ ok: true }>('/api/providers/reorder', { ids }),
   /** A custom gateway's model list, read through the gateway. */
   listCustomModels: (body: {
     preset: CustomPreset
@@ -571,9 +583,18 @@ export const config = {
   createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
   deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
+  reorderRules: (ids: string[]) => api.post<{ ok: true }>('/api/rules/reorder', { ids }),
   createSignal: (body: unknown) => api.post<{ id: string }>('/api/signals', body),
+  seedSignals: () => api.post<{ ok: true; added: number }>('/api/signals/seed'),
   updateSignal: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/signals/${id}`, body),
   deleteSignal: (id: string) => api.post<{ ok: true }>(`/api/signals/${id}/delete`),
+  updateClassifier: (body: {
+    kind: 'llm' | 'decision'
+    model: string | null
+    timeoutMs: number
+    recheckEvery: number | null
+    recheckMax: number | null
+  }) => api.post<{ ok: true }>('/api/classifier', body),
   updateClassifierPrompt: (body: { systemPrompt: string | null; userTemplate: string | null }) =>
     api.post<{ ok: true }>('/api/routing/classifier-prompt', body),
 }

@@ -616,14 +616,9 @@ async function readiness(db: DB, orgId: string) {
         : !github?.installed && !imported
           ? NO_REPOS
           : null
-  // And what routing by signals does too: drafts made from the published routing, sessions picked by labelling.
-  const signalsWhy = !published
-    ? NOT_PUBLISHED
-    : !routing
-      ? NO_ROUTING
-      : !isObject(published.compiled.classifier)
-        ? NO_CLASSIFIER
-        : null
+  // Signal-routed studies need a published classifier to label turns (live
+  // auto-routing need not be turned on yet unless the baseline is current routing).
+  const signalsWhy = !published ? NOT_PUBLISHED : !isObject(published.compiled.classifier) ? NO_CLASSIFIER : null
   return { why, signalsWhy, setup, routing }
 }
 
@@ -827,10 +822,14 @@ export async function createStudy(
   validator: Pick<Validator, 'validate'> | null,
   input: NewStudy,
 ): Promise<Study> {
-  const { why, signalsWhy, setup } = await readiness(db, input.orgId)
+  const { why, signalsWhy, setup, routing: publishedRouting } = await readiness(db, input.orgId)
   if (why) throw new StudyRefused(409, why)
-  const routing = routesBySignals(input.rule, input.baseline)
-  if (routing && signalsWhy) throw new StudyRefused(409, signalsWhy)
+  const routingBaseline = 'routing' in input.baseline
+  if (routingBaseline && !publishedRouting) {
+    throw new StudyRefused(409, NO_ROUTING)
+  }
+  const usesSignals = routesBySignals(input.rule, input.baseline)
+  if (usesSignals && signalsWhy) throw new StudyRefused(409, signalsWhy)
   const offered = await miningModels(db, input.orgId)
   const served = new Set(offered)
   const checked = checkStudyRule(input.rule, await publishedSignals(db, input.orgId), offered)
@@ -861,13 +860,14 @@ export async function createStudy(
     settings.rubrics = { ...rubrics, changed: { grading: false, judging: false } }
   }
 
-  const routingBaseline = 'routing' in input.baseline
   if (input.base && !routingBaseline) {
     throw new StudyRefused(400, 'a base routing is what a current-routing baseline runs: a one-model baseline has none')
   }
-  // Drafts are made from the published routing, so only a study that routes needs it.
+  // Drafts are made against the published snapshot whenever the study runs the
+  // current routing as baseline or expands signal-routing entries into drafts.
+  const needsDrafts = routingBaseline || rule.rules.length > 0
   let base: DraftBase | null = null
-  if (routing) {
+  if (needsDrafts) {
     try {
       base = await draftBase(db, input.orgId)
     } catch (error) {
@@ -877,7 +877,7 @@ export async function createStudy(
   }
   // The published block, with the study's lists in place of its own: its EV
   // settings and `model_id` stay the published ones, and every draft carries
-  // them. Only a current-routing baseline runs its lists.
+  // them. When auto-routing isn't enabled yet, drafts use `tuneloop-auto`.
   const published = (base?.active ?? null) as RoutingBlock | null
   const baseRouting: RoutingBlock | null =
     published && input.base ? { ...published, default: input.base.default, rules: input.base.rules } : published
@@ -885,7 +885,9 @@ export async function createStudy(
     baseline: input.effort?.baseline ?? null,
     candidates: input.effort?.candidates ?? null,
   }
-  const expanded = expandStudy(baseRouting, rule, efforts).configs
+  const draftSeed: RoutingBlock | null =
+    baseRouting ?? (!routingBaseline && rule.rules.length > 0 ? { model_id: 'tuneloop-auto' } : null)
+  const expanded = expandStudy(draftSeed, rule, efforts).configs
   const unserved = unservedModels(
     [...(routingBaseline && baseRouting ? [baseRouting] : []), ...expanded.map((c) => c.routing)],
     offered,
@@ -1225,7 +1227,9 @@ export async function addStudyConfigs(
       throw error
     }
     const made = existing.find((c) => c.role === 'baseline' && c.draftId) ?? existing.find((c) => c.draftId)
-    block = made ? asMade(made.routing!, made.draftId!) : ((base.active ?? null) as RoutingBlock | null)
+    block = made
+      ? asMade(made.routing!, made.draftId!)
+      : ((base.active ?? { model_id: 'tuneloop-auto' }) as RoutingBlock)
   }
   const planned = expandStudy(block, rule, efforts).configs.filter(
     (c) => !sameAsBaseline(c, baseline, efforts.baseline),

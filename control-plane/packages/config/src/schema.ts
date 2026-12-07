@@ -57,6 +57,20 @@ const WIRES = ['anthropic_messages', 'openai_responses', 'openai_chat_completion
 /** The forms that fill a custom provider in. The control plane's alone. */
 export const CUSTOM_PRESETS = ['litellm', 'openrouter', 'other'] as const
 
+/**
+ * Default instance prefix for a newly added provider when `Name` is left blank.
+ * `-platform` types use `-api` (`anthropic-api`, `openai-api`) to distinguish
+ * direct API keys cleanly from `-subscription` pass-through providers.
+ */
+export function defaultProviderKey(providerType: string, preset?: string | null): string {
+  if (providerType === CUSTOM_PROVIDER_TYPE) {
+    return preset && preset !== 'other' ? preset : CUSTOM_PROVIDER_TYPE
+  }
+  if (providerType === 'anthropic-platform') return 'anthropic-api'
+  if (providerType === 'openai-platform') return 'openai-api'
+  return providerType
+}
+
 /** Per-million-token USD rates. `input` and `output` are required; the
  * gateway's compiler fills a cache rate left out. */
 const ratesSchema = z
@@ -184,13 +198,7 @@ export function providerSchema(vocabulary: Vocabulary) {
     })
     .transform((p) => ({
       ...p,
-      // A custom provider is named for the gateway it reaches when nobody
-      // names it: `litellm`, `openrouter`.
-      providerKey:
-        p.providerKey ??
-        (p.providerType === CUSTOM_PROVIDER_TYPE && p.custom?.preset && p.custom.preset !== 'other'
-          ? p.custom.preset
-          : p.providerType),
+      providerKey: p.providerKey ?? defaultProviderKey(p.providerType, p.custom?.preset),
       upstreamIds: Object.fromEntries(Object.entries(p.upstreamIds).filter(([, name]) => name)),
     }))
 }
@@ -385,6 +393,23 @@ function modelList(empty: string) {
     .refine((models) => new Set(models).size === models.length, 'a list names each model once')
 }
 
+export const classifierSchema = z.object({
+  kind: z.enum(['llm', 'decision']).default('llm'),
+  model: z.string().trim().max(200).nullable().default(null),
+  timeoutMs: z.number().int().min(100).max(60_000).default(1_200),
+  recheckEvery: z.number().int().min(1).max(50).nullable().default(null),
+  recheckMax: z.number().int().min(1).max(10).nullable().default(null),
+})
+
+export const reorderSchema = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(64)).min(1, 'at least one id is required').max(200),
+  })
+  .refine((r) => new Set(r.ids).size === r.ids.length, {
+    message: 'each id must appear at most once',
+    path: ['ids'],
+  })
+
 export const routingSchema = z.object({
   modelId: identifier,
   /** `routing.default`: where everything goes that nothing else decides. */
@@ -398,14 +423,15 @@ export const routingSchema = z.object({
     .min(1_000)
     .max(24 * 60 * 60 * 1000)
     .default(60_000),
-  classifierKind: z.enum(['llm', 'decision']).default('llm'),
-  classifierModel: z.string().trim().max(200).nullable().default(null),
-  classifierTimeoutMs: z.number().int().min(100).max(60_000).default(1_200),
+  /** Optional legacy fields; omitted when editing routing settings independently of the classifier. */
+  classifierKind: z.enum(['llm', 'decision']).optional(),
+  classifierModel: z.string().trim().max(200).nullable().optional(),
+  classifierTimeoutMs: z.number().int().min(100).max(60_000).optional(),
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: z.boolean().nullable().default(null),
   /** Null is the gateway's own number (2, and 3). See migration 013. */
-  classifierRecheckEvery: z.number().int().min(1).max(50).nullable().default(null),
-  classifierRecheckMax: z.number().int().min(1).max(10).nullable().default(null),
+  classifierRecheckEvery: z.number().int().min(1).max(50).nullable().optional(),
+  classifierRecheckMax: z.number().int().min(1).max(10).nullable().optional(),
 })
 
 /**
@@ -434,7 +460,9 @@ export const publishSchema = z.object({
 export type ProviderInput = z.infer<ReturnType<typeof providerSchema>>
 export type RuleInput = z.infer<ReturnType<typeof ruleSchema>>
 export type SignalInput = z.infer<typeof signalSchema>
+export type ClassifierInput = z.infer<typeof classifierSchema>
 export type ClassifierPromptInput = z.infer<typeof classifierPromptSchema>
+export type ReorderInput = z.infer<typeof reorderSchema>
 export type RoutingInput = z.infer<typeof routingSchema>
 
 /**

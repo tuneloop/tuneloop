@@ -26,7 +26,7 @@
 import type { ListModelRow, RoutingRow, RuleRow } from '@tuneloop/cp-config'
 import type { DB, PgHandle } from './db'
 import { newConfigId } from './ids'
-import { replaceSignals, templateSignals, writeRuleMatches } from './config-signals'
+import { readSignals, replaceSignals, templateSignals, writeRuleMatches } from './config-signals'
 
 /** The platform's default routing, as one JSONB document. See migration 014. */
 export interface RoutingTemplate {
@@ -58,14 +58,14 @@ export interface RoutingInputRow {
   outputTokensPerCall: number
   switchThresholdUsd: number
   healthCooldownMs: number
-  classifierKind: 'llm' | 'decision'
-  classifierModel: string | null
-  classifierTimeoutMs: number
+  classifierKind?: 'llm' | 'decision'
+  classifierModel?: string | null
+  classifierTimeoutMs?: number
   /** Null leaves it to the gateway's compiler. See migration 012. */
   useSubscriptionModelsFirst: boolean | null
   /** Null is the gateway's own number. See migration 013. */
-  classifierRecheckEvery: number | null
-  classifierRecheckMax: number | null
+  classifierRecheckEvery?: number | null
+  classifierRecheckMax?: number | null
 }
 
 /**
@@ -125,16 +125,34 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
       [orgId, d.model_id, d.horizon_calls, d.output_tokens_per_call, d.switch_threshold_usd, d.health_cooldown_ms],
     )
     await writeDefaultModels(tx, orgId, owned(d.default))
-    // Signals before rules: a rule's match is a foreign key to the signal it
-    // reads, so it cannot name one that does not exist yet.
-    await replaceSignals(tx, orgId, templateSignals(d))
-    for (const [index, rule] of d.rules.entries()) {
+    // Preserve signals the organization already configured before enabling
+    // auto-routing; only seed from the platform template when none exist yet.
+    const existingSignals = await readSignals(tx, orgId)
+    const hadCustomSignals = existingSignals.length > 0
+    if (!hadCustomSignals) {
+      await replaceSignals(tx, orgId, templateSignals(d))
+    }
+    const activeSignals = hadCustomSignals ? existingSignals : await readSignals(tx, orgId)
+    const bySignal = new Map(activeSignals.map((s) => [s.name, s]))
+
+    let position = 0
+    for (const rule of d.rules) {
       const { harness_prompt, ...signals } = rule.match
+      const compatible = Object.entries(signals).every(([signalName, patterns]) => {
+        const sig = bySignal.get(signalName)
+        if (!sig) return false
+        if (sig.method !== 'llm') return true
+        const allowed = new Set([...sig.values.map((v) => v.value), 'not-enough-data'])
+        return patterns.every((p) =>
+          p.endsWith('*') ? sig.values.some((v) => v.value.startsWith(p.slice(0, -1))) : allowed.has(p),
+        )
+      })
+      if (!compatible) continue
       const ruleRowId = newConfigId('rule')
       await tx.run(
         `INSERT INTO org_routing_rules (id, org_id, match_harness_prompt, position)
          VALUES ($1,$2,$3,$4)`,
-        [ruleRowId, orgId, harness_prompt ?? [], index],
+        [ruleRowId, orgId, harness_prompt ?? [], position++],
       )
       await writeRuleModels(tx, ruleRowId, owned(rule.models))
       await writeRuleMatches(
@@ -144,22 +162,22 @@ export async function enableRouting(db: PgHandle, orgId: string): Promise<boolea
         Object.entries(signals).map(([signalName, patterns]) => ({ signalName, patterns })),
       )
     }
-    // Still tracking: nothing has been edited yet.
-    await tx.run(`UPDATE organizations SET routing_source = 'template' WHERE id = $1`, [orgId])
+    await tx.run(`UPDATE organizations SET routing_source = $2 WHERE id = $1`, [
+      orgId,
+      hadCustomSignals ? 'forked' : 'template',
+    ])
     return true
   })
 }
 
-/** Turn routing off: no `routing:` section is published and every request is
- * served the model it names. */
+/**
+ * Turn auto-routing off: no `routing:` section is published and every request
+ * is served the model it names. Signals and the classifier stay intact, since
+ * they are configured and benchmarked independently of live auto-routing.
+ */
 export async function disableRouting(db: PgHandle, orgId: string): Promise<boolean> {
   return db.tx(async (tx) => {
-    // Rules first: their matches restrict deleting a signal they name. Signals
-    // go with routing -- they are what its rules and its classifier read --
-    // and enabling again re-seeds them. A rule's models and the default's
-    // cascade from their rows.
     await tx.run(`DELETE FROM org_routing_rules WHERE org_id = $1`, [orgId])
-    await tx.run(`DELETE FROM org_signals WHERE org_id = $1`, [orgId])
     const n = await tx.run(`DELETE FROM org_routing WHERE org_id = $1`, [orgId])
     await tx.run(`UPDATE organizations SET routing_source = 'template' WHERE id = $1`, [orgId])
     return n > 0
@@ -183,10 +201,8 @@ export async function updateRouting(db: PgHandle, orgId: string, input: RoutingI
     const n = await tx.run(
       `UPDATE org_routing
           SET model_id = $2, horizon_calls = $3, output_tokens_per_call = $4,
-              switch_threshold_usd = $5, health_cooldown_ms = $6, classifier_model = $7,
-              classifier_timeout_ms = $8, classifier_kind = $9,
-              use_subscription_models_first = $10, classifier_recheck_every = $11,
-              classifier_recheck_max = $12, updated_at = now()
+              switch_threshold_usd = $5, health_cooldown_ms = $6,
+              use_subscription_models_first = $7, updated_at = now()
         WHERE org_id = $1`,
       [
         orgId,
@@ -195,15 +211,49 @@ export async function updateRouting(db: PgHandle, orgId: string, input: RoutingI
         input.outputTokensPerCall,
         input.switchThresholdUsd,
         input.healthCooldownMs,
-        input.classifierModel,
-        input.classifierTimeoutMs,
-        input.classifierKind,
         input.useSubscriptionModelsFirst,
-        input.classifierRecheckEvery,
-        input.classifierRecheckMax,
       ],
     )
     if (n === 0) return false
+    const touchesClassifier =
+      input.classifierKind !== undefined ||
+      input.classifierModel !== undefined ||
+      input.classifierTimeoutMs !== undefined ||
+      input.classifierRecheckEvery !== undefined ||
+      input.classifierRecheckMax !== undefined
+    if (touchesClassifier) {
+      const current = await tx.get<{
+        kind: string
+        model: string | null
+        timeoutMs: number
+        recheckEvery: number | null
+        recheckMax: number | null
+      }>(
+        `SELECT kind, model, timeout_ms AS "timeoutMs",
+                recheck_every AS "recheckEvery", recheck_max AS "recheckMax"
+           FROM org_classifier WHERE org_id = $1`,
+        [orgId],
+      )
+      await tx.run(
+        `INSERT INTO org_classifier (org_id, kind, model, timeout_ms, recheck_every, recheck_max, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now())
+         ON CONFLICT (org_id) DO UPDATE SET
+           kind = EXCLUDED.kind,
+           model = EXCLUDED.model,
+           timeout_ms = EXCLUDED.timeout_ms,
+           recheck_every = EXCLUDED.recheck_every,
+           recheck_max = EXCLUDED.recheck_max,
+           updated_at = now()`,
+        [
+          orgId,
+          input.classifierKind ?? current?.kind ?? 'llm',
+          input.classifierModel !== undefined ? input.classifierModel : (current?.model ?? null),
+          input.classifierTimeoutMs ?? current?.timeoutMs ?? 1200,
+          input.classifierRecheckEvery !== undefined ? input.classifierRecheckEvery : (current?.recheckEvery ?? null),
+          input.classifierRecheckMax !== undefined ? input.classifierRecheckMax : (current?.recheckMax ?? null),
+        ],
+      )
+    }
     await writeDefaultModels(tx, orgId, input.defaultModels)
     await markForked(tx, orgId)
     return true
@@ -284,6 +334,24 @@ export async function deleteRule(db: DB, orgId: string, ruleId: string): Promise
   const n = await db.run(`DELETE FROM org_routing_rules WHERE org_id = $1 AND id = $2`, [orgId, ruleId])
   if (n > 0) await markForked(db, orgId)
   return n > 0
+}
+
+/**
+ * Reorder an organization's routing rules (`org_routing_rules.position`).
+ * Returns false if `ids` does not match the organization's exact rule set.
+ */
+export async function reorderRules(db: PgHandle, orgId: string, ids: string[]): Promise<boolean> {
+  return db.tx(async (tx) => {
+    const existing = await tx.all<{ id: string }>(`SELECT id FROM org_routing_rules WHERE org_id = $1`, [orgId])
+    if (existing.length !== ids.length) return false
+    const held = new Set(existing.map((r) => r.id))
+    if (ids.some((id) => !held.has(id))) return false
+    for (const [position, id] of ids.entries()) {
+      await tx.run(`UPDATE org_routing_rules SET position = $3 WHERE org_id = $1 AND id = $2`, [orgId, id, position])
+    }
+    await markForked(tx, orgId)
+    return true
+  })
 }
 
 export type { ListModelRow, RoutingRow, RuleRow }

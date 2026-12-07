@@ -92,6 +92,15 @@ function makeDraft(providers: ProviderRow[], routingEnabled = false): Draft {
       providers,
       aliases: [],
       bareAliasFallback: 'none',
+      classifier: {
+        kind: 'llm',
+        model: null,
+        timeoutMs: 1200,
+        systemPrompt: null,
+        userTemplate: null,
+        recheckEvery: null,
+        recheckMax: null,
+      },
       routing: routingEnabled
         ? {
             modelId: 'tuneloop-auto',
