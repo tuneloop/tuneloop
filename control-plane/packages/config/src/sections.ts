@@ -26,6 +26,7 @@ export const EMPTY_ROWS: ConfigRows = {
   providers: [],
   aliases: [],
   bareAliasFallback: 'none',
+  classifier: null,
   routing: null,
   defaultModels: [],
   rules: [],

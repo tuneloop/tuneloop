@@ -52,24 +52,30 @@ function SubtabNav({ tab }: { tab: GatewayTab }) {
   const { draft } = useConfig()
   const changed = new Set<string>(draft?.unpublished ?? [])
   return (
-    <nav className="flex flex-wrap gap-1" aria-label="Gateway">
+    <nav className="flex flex-wrap items-center gap-1" aria-label="Gateway">
       {GATEWAY_TABS.map(({ tab: to, label }) => (
-        <button
-          key={to}
-          onClick={() => navigate(gatewayPath(to))}
-          aria-current={tab === to ? 'page' : undefined}
-          className={cn(
-            'inline-flex items-center gap-1.5 rounded-control border px-3.5 py-1.5 font-heading text-[14px] transition-colors',
-            tab === to
-              ? 'border-border bg-surface font-semibold text-fg shadow-[0_1px_2px_rgba(16,24,40,0.05)]'
-              : 'border-transparent font-medium text-muted-fg hover:text-fg',
-          )}
-        >
-          {label}
-          {changed.has(to) && (
-            <span aria-label="unpublished changes" className="size-[7px] rounded-full bg-warn" title="Unpublished" />
-          )}
-        </button>
+        <span key={to} className="contents">
+          {to === 'keys' && <span aria-hidden className="mx-1.5 h-5 w-px bg-border" />}
+          <button
+            onClick={() => navigate(gatewayPath(to))}
+            aria-current={tab === to ? 'page' : undefined}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-control border px-3.5 py-1.5 font-heading text-[14px] transition-colors',
+              tab === to
+                ? 'border-border bg-surface font-semibold text-fg shadow-[0_1px_2px_rgba(16,24,40,0.05)]'
+                : 'border-transparent font-medium text-muted-fg hover:text-fg',
+            )}
+          >
+            {label}
+            {changed.has(to) && (
+              <span
+                aria-label="unpublished changes"
+                className="size-[7px] rounded-full bg-warn"
+                title="Unpublished changes"
+              />
+            )}
+          </button>
+        </span>
       ))}
     </nav>
   )

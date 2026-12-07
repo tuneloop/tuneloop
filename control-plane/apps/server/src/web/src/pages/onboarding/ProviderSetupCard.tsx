@@ -23,29 +23,14 @@ import {
 } from '@/lib/api'
 import { useMutate } from '@/config-state'
 import { defaultEnabledCatalogModels, isReplayProviderType } from '@/lib/onboarding-models'
-import { CUSTOM_TYPE, isReady, typeOf } from '@/lib/providers'
+import { CUSTOM_TYPE, defaultProviderKey, isReady, providerTypeLabel, typeOf } from '@/lib/providers'
 import { CustomProviderForm, PRESETS } from '@/pages/CustomProvider'
 import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
-import { Input, Select } from '@/components/ui/input'
+import { Input, NO_AUTOFILL_PROPS, SecretInput, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 
-const DISPLAY_LABELS: Record<string, string> = {
-  'anthropic-platform': 'Anthropic API',
-  'openai-platform': 'OpenAI API',
-  gemini: 'Google Gemini',
-  bedrock: 'AWS Bedrock',
-  azure: 'Azure Foundry',
-  together: 'Together AI',
-  fireworks: 'Fireworks AI',
-  'anthropic-subscription': 'Claude Subscription',
-  'openai-subscription': 'ChatGPT Subscription',
-  'opencode-go': 'OpenCode Go',
-}
-
-export function providerTypeLabel(id: string): string {
-  return DISPLAY_LABELS[id] ?? id
-}
+export { providerTypeLabel }
 
 function kindsFor(transport: string): CredentialKind[] {
   return transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
@@ -144,7 +129,7 @@ export function ProviderSetupCard({
 
   const chosenType: ProviderType | undefined =
     vocabulary && selectedTypeId ? typeOf(vocabulary, selectedTypeId) : undefined
-  const defaultPrefix = selectedTypeId?.replace(/-platform$/, '') ?? ''
+  const defaultPrefix = selectedTypeId ? defaultProviderKey(selectedTypeId) : ''
   const prefixTaken = Boolean(defaultPrefix && existing.some((p) => p.providerKey === defaultPrefix))
 
   async function submitCatalog(event: FormEvent<HTMLFormElement>) {
@@ -293,7 +278,7 @@ export function ProviderSetupCard({
           </div>
 
           <div className="flex flex-col gap-2">
-            <span className="text-[12px] font-semibold text-muted-fg">Direct provider APIs (billed per token)</span>
+            <span className="text-[12px] font-semibold text-muted-fg">Pay-as-you-go APIs (billed per token)</span>
             <div className="grid gap-2 sm:grid-cols-3">
               {meteredTypes.map((t) => (
                 <button
@@ -398,17 +383,23 @@ export function ProviderSetupCard({
             <div className="grid gap-3 sm:grid-cols-2">
               {prefixTaken && (
                 <Field label="Provider name" hint={`\`${defaultPrefix}\` is already used; pick a distinct prefix.`}>
-                  <Input name="providerKey" placeholder={`${defaultPrefix}-2`} required />
+                  <Input {...NO_AUTOFILL_PROPS} name="providerKey" placeholder={`${defaultPrefix}-2`} required />
                 </Field>
               )}
               {chosenType.transport === 'bedrock' && (
                 <Field label="AWS region">
-                  <Input name="region" placeholder="us-east-1" defaultValue="us-east-1" required />
+                  <Input
+                    {...NO_AUTOFILL_PROPS}
+                    name="region"
+                    placeholder="us-east-1"
+                    defaultValue="us-east-1"
+                    required
+                  />
                 </Field>
               )}
               {chosenType.endpoint_example && (
                 <Field label="Resource address" hint="Resource origin alone, without a path.">
-                  <Input name="endpoint" placeholder={chosenType.endpoint_example} required />
+                  <Input {...NO_AUTOFILL_PROPS} name="endpoint" placeholder={chosenType.endpoint_example} required />
                 </Field>
               )}
             </div>
@@ -463,23 +454,23 @@ export function ProviderSetupCard({
 
           {!chosenType.allow_client_credential ? (
             kind === 'api_key' ? (
-              <Field label="API key" hint="Encrypted and stored locally; never shown again.">
-                <Input name="key" type="password" autoComplete="off" required autoFocus />
+              <Field label="API key" hint="Encrypted on save and never shown again.">
+                <SecretInput name="key" required autoFocus />
               </Field>
             ) : kind === 'bedrock_bearer' ? (
-              <Field label="Bedrock bearer token" hint="Encrypted and stored locally; never shown again.">
-                <Input name="token" type="password" autoComplete="off" required autoFocus />
+              <Field label="Bedrock bearer token" hint="Encrypted on save and never shown again.">
+                <SecretInput name="token" required autoFocus />
               </Field>
             ) : (
               <div className="grid gap-3 sm:grid-cols-2">
                 <Field label="Access key ID">
-                  <Input name="accessKey" autoComplete="off" required />
+                  <Input {...NO_AUTOFILL_PROPS} name="accessKey" required />
                 </Field>
                 <Field label="Secret access key">
-                  <Input name="secretKey" type="password" autoComplete="off" required />
+                  <SecretInput name="secretKey" required />
                 </Field>
                 <Field label="Session token (optional)">
-                  <Input name="sessionToken" type="password" autoComplete="off" />
+                  <SecretInput name="sessionToken" />
                 </Field>
               </div>
             )

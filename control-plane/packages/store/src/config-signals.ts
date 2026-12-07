@@ -14,10 +14,10 @@
  * refused; the pair of rules whose relationship silently changed is the
  * validator's catch at the next publish (§6).
  */
-import type { RuleMatchRow, SignalMethod, SignalRow, SignalValueRow } from '@tuneloop/cp-config'
+import type { ClassifierKind, RuleMatchRow, SignalMethod, SignalRow, SignalValueRow } from '@tuneloop/cp-config'
 import type { DB, PgHandle } from './db'
 import { newConfigId } from './ids'
-import { markForked } from './config-routing'
+import { markForked, readTemplate } from './config-routing'
 
 /** A signal as it is written: everything but the row ids. */
 export interface SignalInputRow {
@@ -242,18 +242,82 @@ export async function deleteSignal(db: PgHandle, orgId: string, signalRowId: str
   })
 }
 
-/** Set the classifier's templates. Null is the gateway's default. */
+/**
+ * Seed the platform's default signals (`task_type`, `complexity`) into
+ * `org_signals` without requiring auto-routing to be turned on. Skips any
+ * signal name the organization already has.
+ */
+export async function seedDefaultSignals(db: PgHandle, orgId: string): Promise<{ added: number }> {
+  const template = await readTemplate(db)
+  const defaults = templateSignals(template?.document ?? {})
+  if (defaults.length === 0) return { added: 0 }
+  return db.tx(async (tx) => {
+    const existing = await tx.all<{ name: string; position: number }>(
+      `SELECT name, position FROM org_signals WHERE org_id = $1`,
+      [orgId],
+    )
+    const held = new Set(existing.map((s) => s.name))
+    let nextPos = existing.reduce((max, s) => Math.max(max, s.position + 1), 0)
+    let added = 0
+    for (const signal of defaults) {
+      if (held.has(signal.name)) continue
+      const id = newConfigId('sig')
+      await tx.run(
+        `INSERT INTO org_signals (id, org_id, name, method, description, position)
+         VALUES ($1,$2,$3,$4,$5,$6)`,
+        [id, orgId, signal.name, signal.method, signal.description, nextPos++],
+      )
+      await writeValues(tx, id, signal)
+      added++
+    }
+    return { added }
+  })
+}
+
+export interface ClassifierInputRow {
+  kind: ClassifierKind
+  model: string | null
+  timeoutMs: number
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
+/** Update the organization's classifier settings (`org_classifier`), independent of `org_routing`. */
+export async function updateClassifier(db: PgHandle, orgId: string, input: ClassifierInputRow): Promise<void> {
+  await db.tx(async (tx) => {
+    await tx.run(
+      `INSERT INTO org_classifier (org_id, kind, model, timeout_ms, recheck_every, recheck_max, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now())
+       ON CONFLICT (org_id) DO UPDATE SET
+         kind = EXCLUDED.kind,
+         model = EXCLUDED.model,
+         timeout_ms = EXCLUDED.timeout_ms,
+         recheck_every = EXCLUDED.recheck_every,
+         recheck_max = EXCLUDED.recheck_max,
+         updated_at = now()`,
+      [orgId, input.kind, input.model, input.timeoutMs, input.recheckEvery, input.recheckMax],
+    )
+    const hasRouting = await tx.get(`SELECT 1 FROM org_routing WHERE org_id = $1`, [orgId])
+    if (hasRouting) await markForked(tx, orgId)
+  })
+}
+
+/** Set the classifier's templates (`org_classifier`). Null is the gateway's default. */
 export async function updateClassifierPrompt(
   db: DB,
   orgId: string,
   input: { systemPrompt: string | null; userTemplate: string | null },
 ): Promise<boolean> {
-  const n = await db.run(
-    `UPDATE org_routing SET classifier_system_prompt = $2, classifier_user_template = $3,
-            updated_at = now()
-      WHERE org_id = $1`,
+  await db.run(
+    `INSERT INTO org_classifier (org_id, system_prompt, user_template, updated_at)
+     VALUES ($1, $2, $3, now())
+     ON CONFLICT (org_id) DO UPDATE SET
+       system_prompt = EXCLUDED.system_prompt,
+       user_template = EXCLUDED.user_template,
+       updated_at = now()`,
     [orgId, input.systemPrompt, input.userTemplate],
   )
-  if (n > 0) await markForked(db, orgId)
-  return n > 0
+  const hasRouting = await db.get(`SELECT 1 FROM org_routing WHERE org_id = $1`, [orgId])
+  if (hasRouting) await markForked(db, orgId)
+  return true
 }

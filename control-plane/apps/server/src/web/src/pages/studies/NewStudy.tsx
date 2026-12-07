@@ -168,7 +168,8 @@ export function NewStudy({
     if (usual) setBaselineModel(usual)
   }, [chosen, data, baselinePicked])
 
-  const baseline: Baseline = bySignals ? baselineKind : 'model'
+  const hasPublishedRouting = Boolean(data?.base)
+  const baseline: Baseline = bySignals && hasPublishedRouting ? baselineKind : 'model'
   const rule: StudyRule = useMemo(
     () => (bySignals ? ruleOf(entries, fallback) : ruleOf([], fallback)),
     [bySignals, entries, fallback],
@@ -396,7 +397,9 @@ export function NewStudy({
 
         <Field label="Baseline">
           <div className="flex flex-wrap items-center gap-3">
-            {bySignals ? <Seg options={BASELINES} value={baselineKind} onChange={setBaselineKind} /> : null}
+            {bySignals && hasPublishedRouting ? (
+              <Seg options={BASELINES} value={baselineKind} onChange={setBaselineKind} />
+            ) : null}
             {baseline === 'model' ? (
               <SearchSelect
                 aria-label="Baseline model"

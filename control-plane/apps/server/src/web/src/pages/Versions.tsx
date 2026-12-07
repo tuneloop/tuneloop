@@ -1,18 +1,9 @@
 /**
- * What has been published, and rolling back to it.
- *
- * Publishing itself is the bar across the top of the Gateway tab. This is the
- * history: every version, which one the gateway is running, and the document
- * the draft compiles to.
- *
- * **Rolling back restores the draft too.** A version's rows were kept when it
- * was published, and rolling back writes them back as well as moving the
- * pointer -- so the draft is what is running again, rather than one Publish
- * from undoing the rollback. Whatever the draft held unpublished is discarded,
- * which is why the button asks first when there is any.
+ * Published configuration history, confirmed rollback, and collapsible JSON
+ * inspection of the compiled draft document.
  */
 import { useEffect, useRef, useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy } from 'lucide-react'
 import { config } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -21,16 +12,33 @@ import { Alert, Badge } from '@/components/ui/misc'
 import { sectionList } from '@/components/PublishBar'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
+import { cn } from '@/lib/utils'
+
+function formatTimestamp(iso: string): string {
+  const date = new Date(iso)
+  return (
+    date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) +
+    ' · ' +
+    date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })
+  )
+}
 
 export function Versions() {
   const { me } = useSession()
   const { draft } = useConfig()
   const { run, busy, error } = useMutate()
+  const [jsonOpen, setJsonOpen] = useState(false)
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
-  if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
-  // What the last card shows and what Copy puts on the clipboard: one string,
-  // so the two can never disagree.
+  if (!draft) {
+    return (
+      <div className="flex flex-col gap-4" aria-busy="true" aria-label="Loading versions">
+        <div className="h-44 animate-pulse rounded-panel border border-border bg-surface" />
+        <div className="h-14 animate-pulse rounded-panel border border-border bg-surface" />
+      </div>
+    )
+  }
+
   const configText = JSON.stringify(draft.compiled, null, 2)
   const unpublished = draft.unpublished
 
@@ -40,53 +48,58 @@ export function Versions() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Versions</CardTitle>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <CardTitle>Published versions</CardTitle>
+            {!canEdit && <Badge>View only</Badge>}
+          </div>
           <CardDescription>
-            Each publish is a new version, and none is ever changed. Rolling back runs an earlier one again and puts the
-            draft back to what it was published from.
+            Every publish creates an immutable snapshot. Rolling back activates an earlier version immediately and
+            restores the draft to match it.
           </CardDescription>
         </CardHeader>
-        <div className="divide-y divide-border">
+        <div className="max-h-[420px] divide-y divide-border overflow-y-auto border-t border-border">
           {draft.versions.length === 0 && (
-            <div className="px-5 py-4 text-sm text-muted-fg">
-              Nothing published yet. The gateway answers 503 for this organization until something is.
+            <div className="px-5 py-6 text-sm text-muted-fg">
+              No versions published yet. Gateway requests will fail until you publish your first configuration.
             </div>
           )}
           {draft.versions.map((version) => (
-            <div key={version.version} className="flex flex-wrap items-center gap-3 px-5 py-3">
-              <span className="font-mono text-sm">v{version.version}</span>
-              {version.active && <Badge tone="primary">running</Badge>}
-              <span className="text-sm">{version.label ?? <span className="text-muted-fg">no label</span>}</span>
-              <span className="ml-auto text-xs text-muted-fg">{new Date(version.publishedAt).toLocaleString()}</span>
-              {/* The column is there on every row, the running one included, so
-                  the timestamps line up whether or not a row has the button. */}
+            <div
+              key={version.version}
+              className={cn('flex flex-wrap items-center gap-3 px-5 py-3', version.active && 'bg-tint-success/25')}
+            >
+              <span className="w-12 font-mono text-sm font-semibold">v{version.version}</span>
+              {version.active && <Badge tone="primary">Active</Badge>}
+              <span className="min-w-0 flex-1 truncate text-sm">
+                {version.label ?? <span className="text-muted-fg">No note</span>}
+              </span>
+              <span className="text-xs text-muted-fg">{formatTimestamp(version.publishedAt)}</span>
               {canEdit && (
                 <div className="flex w-52 justify-end">
                   {!version.active &&
                     (!version.restorable ? (
                       <span
                         className="text-xs text-muted-fg"
-                        title="Published before the control plane kept what each version was made from"
+                        title="Published before source rows were archived for rollback"
                       >
-                        Can't be restored
+                        Not restorable
                       </span>
-                    ) : unpublished.length > 0 ? (
+                    ) : (
                       <ConfirmButton
-                        idle="Roll back to this"
-                        armed="Discard changes and roll back?"
-                        title={`Roll back to this: discards the unpublished changes in ${sectionList(unpublished)}`}
+                        idle="Roll back"
+                        armed={
+                          unpublished.length > 0
+                            ? `Discard changes & activate v${version.version}?`
+                            : `Activate v${version.version}?`
+                        }
+                        title={
+                          unpublished.length > 0
+                            ? `Discards unpublished changes in ${sectionList(unpublished)} and activates v${version.version}`
+                            : `Switch live gateway traffic to v${version.version}`
+                        }
                         disabled={busy}
                         onConfirm={() => void run(() => config.rollback(version.version))}
                       />
-                    ) : (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() => void run(() => config.rollback(version.version))}
-                      >
-                        Roll back to this
-                      </Button>
                     ))}
                 </div>
               )}
@@ -96,25 +109,37 @@ export function Versions() {
       </Card>
 
       <Card>
-        <CardHeader className="flex-row items-start gap-3">
-          <div className="flex min-w-0 flex-1 flex-col gap-1">
-            <CardTitle>Draft document</CardTitle>
-            <CardDescription>
-              What the draft compiles to, and what Publish hands the gateway to expand and validate. Credentials are
-              redacted.
-            </CardDescription>
-          </div>
+        <div className="flex flex-wrap items-center gap-3 px-5 py-3.5">
+          <button
+            type="button"
+            aria-expanded={jsonOpen}
+            onClick={() => setJsonOpen((v) => !v)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left text-[13.5px] font-semibold text-fg transition-colors hover:text-primary"
+          >
+            {jsonOpen ? (
+              <ChevronDown size={15} className="shrink-0 text-muted-fg" aria-hidden />
+            ) : (
+              <ChevronRight size={15} className="shrink-0 text-muted-fg" aria-hidden />
+            )}
+            <span>Inspect compiled configuration (JSON)</span>
+            <span className="hidden font-normal text-[12.5px] text-muted-fg sm:inline">
+              — Redacted snapshot compiled from current draft
+            </span>
+          </button>
           <CopyButton text={configText} />
-        </CardHeader>
-        <CardBody>
-          <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 text-xs">{configText}</pre>
-        </CardBody>
+        </div>
+        {jsonOpen && (
+          <CardBody className="border-t border-border pt-4">
+            <pre className="max-h-96 overflow-auto rounded-control bg-muted p-3 font-mono text-xs leading-relaxed">
+              {configText}
+            </pre>
+          </CardBody>
+        )}
       </Card>
     </div>
   )
 }
 
-/** How long "Copied" stays up before the button goes back to "Copy". */
 const COPIED_MS = 2000
 
 function CopyButton({ text }: { text: string }) {
@@ -128,8 +153,6 @@ function CopyButton({ text }: { text: string }) {
       await navigator.clipboard.writeText(text)
       setState('copied')
     } catch {
-      // No clipboard permission, or a non-secure origin: say so rather than
-      // pretending it worked.
       setState('failed')
     }
     timer.current = setTimeout(() => setState('idle'), COPIED_MS)
@@ -150,7 +173,7 @@ function CopyButton({ text }: { text: string }) {
       }
     >
       {state === 'copied' ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
-      {state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy'}
+      {state === 'copied' ? 'Copied' : state === 'failed' ? 'Copy failed' : 'Copy JSON'}
     </Button>
   )
 }

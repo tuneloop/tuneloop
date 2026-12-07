@@ -120,15 +120,33 @@ describe('providers', () => {
     })
   })
 
-  it('names an unnamed provider after its type', async () => {
+  it('names an unnamed provider after its type, using `-api` for `-platform` types', async () => {
     const org = await signup(h.app, { email: 'owner@unnamed.test', orgName: 'Unnamed Co' })
-    const res = await as(h.app, org, {
+    const sub = await as(h.app, org, {
       method: 'POST',
       url: '/api/providers',
       payload: { providerType: 'anthropic-subscription', models: ['claude-opus-5'] },
     })
-    expect(res.statusCode).toBe(201)
-    expect((await draft(org)).compiled.providers[0].id).toBe('anthropic-subscription')
+    expect(sub.statusCode).toBe(201)
+    const apiProv = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/providers',
+      payload: { providerType: 'anthropic-platform', models: ['claude-opus-5'] },
+    })
+    expect(apiProv.statusCode).toBe(201)
+    expect((await draft(org)).compiled.providers.map((p: any) => p.id)).toEqual([
+      'anthropic-subscription',
+      'anthropic-api',
+    ])
+
+    // Reorder providers so `anthropic-api` serves bare model names first.
+    const ids = ((await draft(org)).rows.providers as Array<{ id: string }>).map((p) => p.id).reverse()
+    const reordered = await as(h.app, org, { method: 'POST', url: '/api/providers/reorder', payload: { ids } })
+    expect(reordered.statusCode).toBe(200)
+    expect((await draft(org)).compiled.providers.map((p: any) => p.id)).toEqual([
+      'anthropic-api',
+      'anthropic-subscription',
+    ])
   })
 
   it('changes the enabled models, and keeps their order', async () => {
@@ -525,6 +543,43 @@ describe('routing and the platform template', () => {
     await as(h.app, ladderOrg, { method: 'POST', url: '/api/routing', payload: saved })
     state = await draft(ladderOrg)
     expect(state.rows.routing.classifierRecheckEvery).toBeNull()
+  })
+
+  it('configures signals and classifier before auto-routing is enabled, and preserves them when routing is turned off', async () => {
+    const org = await signup(h.app, { email: 'owner@signals-first.test', orgName: 'Signals First Co' })
+    await addProvider(org, 'anthropic-api')
+
+    const seeded = await as(h.app, org, { method: 'POST', url: '/api/signals/seed', payload: {} })
+    expect(seeded.statusCode).toBe(201)
+
+    const cls = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/classifier',
+      payload: {
+        kind: 'llm',
+        model: 'anthropic-api/claude-opus-5',
+        timeoutMs: 1500,
+        recheckEvery: null,
+        recheckMax: null,
+      },
+    })
+    expect(cls.statusCode).toBe(200)
+
+    const beforeRouting = await draft(org)
+    expect(beforeRouting.rows.routing).toBeNull()
+    expect((beforeRouting.rows.signals as any[]).map((s) => s.name)).toEqual(['task_type', 'complexity'])
+    expect(beforeRouting.compiled).not.toHaveProperty('routing')
+    expect(beforeRouting.compiled.classifier).toEqual({ model: 'anthropic-api/claude-opus-5', timeout_ms: 1500 })
+    expect(beforeRouting.unpublished).toEqual(['providers', 'signals'])
+
+    // Enabling and later disabling routing keeps the configured signals & classifier intact.
+    expect((await as(h.app, org, { method: 'POST', url: '/api/routing/enable', payload: {} })).statusCode).toBe(201)
+    expect((await as(h.app, org, { method: 'POST', url: '/api/routing/disable', payload: {} })).statusCode).toBe(200)
+
+    const afterDisable = await draft(org)
+    expect(afterDisable.rows.routing).toBeNull()
+    expect((afterDisable.rows.signals as any[]).map((s) => s.name)).toEqual(['task_type', 'complexity'])
+    expect(afterDisable.compiled.classifier).toEqual({ model: 'anthropic-api/claude-opus-5', timeout_ms: 1500 })
   })
 })
 

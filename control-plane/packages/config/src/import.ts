@@ -294,6 +294,16 @@ export interface ImportedSignal {
   values: Array<{ value: string; description: string }>
 }
 
+export interface ImportedClassifier {
+  kind: 'llm' | 'decision'
+  model: string | null
+  timeoutMs: number
+  systemPrompt: string | null
+  userTemplate: string | null
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
 /**
  * What a document asks for.
  *
@@ -310,6 +320,8 @@ export interface ImportPlan {
    * whole, so one that does not name a policy is saying `none`. */
   bareAliasFallback: BareAliasFallback | null
   routing: ImportedRouting | null
+  classifier: ImportedClassifier | null
+  signals: ImportedSignal[] | null
   /** Things done silently that the person has to know about. */
   warnings: string[]
 }
@@ -500,21 +512,39 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
       'routing',
     )
   }
-  if (doc.signals && !statesLadder) {
-    throw new ImportRefused(
-      'a `signals:` block needs routing in the same document: signals are what rules ' +
-        'match on and what the classifier answers, and both live with routing.',
-      'signals',
-    )
-  }
-  if (doc.classifier && !statesLadder) {
-    throw new ImportRefused(
-      'a `classifier:` block needs routing in the same document: the classifier is ' +
-        'stored on the routing row, because an organization has at most one and it is what routing ' +
-        'calls to decide which rule applies.',
-      'classifier',
-    )
-  }
+
+  const importedSignals: ImportedSignal[] | null =
+    doc.signals?.map((signal) => ({
+      name: signal.name,
+      method: signal.method,
+      description: signal.description ?? '',
+      values: (signal.values ?? []).map((value) => ({
+        value: value.name,
+        description: value.description ?? '',
+      })),
+    })) ?? null
+
+  const importedClassifier: ImportedClassifier | null = doc.classifier
+    ? {
+        kind: doc.classifier.kind ?? 'llm',
+        model: doc.classifier.model,
+        timeoutMs: doc.classifier.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
+        systemPrompt: doc.classifier.system_prompt ?? null,
+        userTemplate: doc.classifier.user_template ?? null,
+        recheckEvery: doc.classifier.recheck?.every ?? null,
+        recheckMax: doc.classifier.recheck?.max ?? null,
+      }
+    : statesLadder
+      ? {
+          kind: 'llm',
+          model: null,
+          timeoutMs: ROUTING_DEFAULTS.classifierTimeoutMs,
+          systemPrompt: null,
+          userTemplate: null,
+          recheckEvery: null,
+          recheckMax: null,
+        }
+      : null
 
   const routing: ImportedRouting | null = statesLadder
     ? {
@@ -524,14 +554,14 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
         outputTokensPerCall: ladder!.output_tokens_per_call ?? ROUTING_DEFAULTS.outputTokensPerCall,
         switchThresholdUsd: ladder!.switch_threshold_usd ?? ROUTING_DEFAULTS.switchThresholdUsd,
         healthCooldownMs: ladder!.health_cooldown_ms ?? ROUTING_DEFAULTS.healthCooldownMs,
-        classifierKind: doc.classifier?.kind ?? 'llm',
-        classifierModel: doc.classifier?.model ?? null,
-        classifierTimeoutMs: doc.classifier?.timeout_ms ?? ROUTING_DEFAULTS.classifierTimeoutMs,
-        classifierSystemPrompt: doc.classifier?.system_prompt ?? null,
-        classifierUserTemplate: doc.classifier?.user_template ?? null,
+        classifierKind: importedClassifier?.kind ?? 'llm',
+        classifierModel: importedClassifier?.model ?? null,
+        classifierTimeoutMs: importedClassifier?.timeoutMs ?? ROUTING_DEFAULTS.classifierTimeoutMs,
+        classifierSystemPrompt: importedClassifier?.systemPrompt ?? null,
+        classifierUserTemplate: importedClassifier?.userTemplate ?? null,
         useSubscriptionModelsFirst: ladder!.use_subscription_models_first ?? null,
-        classifierRecheckEvery: doc.classifier?.recheck?.every ?? null,
-        classifierRecheckMax: doc.classifier?.recheck?.max ?? null,
+        classifierRecheckEvery: importedClassifier?.recheckEvery ?? null,
+        classifierRecheckMax: importedClassifier?.recheckMax ?? null,
         rules: ladder!.rules.map((rule) => {
           const { harness_prompt, ...signals } = rule.match
           return {
@@ -542,16 +572,7 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
               .map(([signalName, patterns]) => ({ signalName, patterns })),
           }
         }),
-        signals:
-          doc.signals?.map((signal) => ({
-            name: signal.name,
-            method: signal.method,
-            description: signal.description ?? '',
-            values: (signal.values ?? []).map((value) => ({
-              value: value.name,
-              description: value.description ?? '',
-            })),
-          })) ?? null,
+        signals: importedSignals,
       }
     : null
 
@@ -560,6 +581,8 @@ export function planImport(rawDocument: unknown, vocabulary: Vocabulary): Import
     aliases: aliases ?? null,
     bareAliasFallback: doc.routing ? (doc.routing.bare_alias_fallback ?? 'none') : null,
     routing,
+    classifier: importedClassifier,
+    signals: importedSignals,
     warnings,
   }
 }

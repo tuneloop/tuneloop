@@ -16,6 +16,7 @@ import { cn } from '@/lib/utils'
 export function ModelInput({
   value,
   onChange,
+  onPick,
   choices,
   list = false,
   disabled,
@@ -23,6 +24,8 @@ export function ModelInput({
 }: {
   value: string
   onChange: (value: string) => void
+  /** Optional callback fired when an entry is chosen from the completion menu. */
+  onPick?: (ref: string) => void
   choices: ModelChoice[]
   /** Comma separated: complete the entry under the caret, not the whole value. */
   list?: boolean
@@ -85,6 +88,11 @@ export function ModelInput({
     setActive(null)
   }
   const pick = (ref: string) => {
+    if (onPick) {
+      onPick(ref)
+      close()
+      return
+    }
     const next = complete(value, caret, ref, list)
     placeCaret.current = next.caret
     setCaret(next.caret)

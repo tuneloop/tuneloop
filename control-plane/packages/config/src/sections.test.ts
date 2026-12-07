@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { EMPTY_ROWS, unpublishedSections } from './sections'
-import type { ConfigRows, ProviderRow, RoutingRow } from './rows'
+import { DEFAULT_CLASSIFIER, type ConfigRows, type ProviderRow, type RoutingRow } from './rows'
 
 const provider: ProviderRow = {
   id: 'prv_1',
@@ -60,6 +60,19 @@ describe('unpublishedSections', () => {
   it('counts the classifier as a signals change', () => {
     const changed = { ...running, routing: { ...routing, classifierTimeoutMs: 3000 } }
     expect(unpublishedSections(changed, running)).toEqual(['signals'])
+  })
+
+  it('counts decoupled classifier and signals changes even when routing is off', () => {
+    const base: ConfigRows = {
+      ...EMPTY_ROWS,
+      providers: [provider],
+      classifier: { ...DEFAULT_CLASSIFIER, model: 'anthropic/claude-opus-5', timeoutMs: 1200 },
+    }
+    const changed: ConfigRows = {
+      ...base,
+      classifier: { ...DEFAULT_CLASSIFIER, model: 'anthropic/claude-opus-5', timeoutMs: 2500 },
+    }
+    expect(unpublishedSections(changed, base)).toEqual(['signals'])
   })
 
   it('counts the default list as a routing change', () => {

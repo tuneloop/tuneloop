@@ -302,8 +302,8 @@ describe('nothing is written unless everything is', () => {
   })
 
   it('refuses a document that parses to nothing it can act on', async () => {
-    const res = await importDoc(owner, { classifier: { model: 'x' } })
-    expect(res.statusCode).toBe(422)
+    const res = await importDoc(owner, {})
+    expect(res.statusCode).toBe(400)
   })
 })
 
@@ -381,6 +381,15 @@ describe('refusals a person can act on', () => {
   it('refuses a member, who may read the configuration and not replace it', async () => {
     const res = await importDoc(member, { providers: [] })
     expect(res.statusCode).toBe(403)
+  })
+
+  it('refuses a signals-only import with a 409 when active routing rules match on signals', async () => {
+    await importDoc(owner, FULL)
+    const res = await importDoc(owner, {
+      signals: [{ name: 'task_type', method: 'llm', values: [{ name: 'coding:explore' }] }],
+    })
+    expect(res.statusCode).toBe(409)
+    expect((res.json() as { error: string }).error).toMatch(/include `routing:`/)
   })
 
   it('refuses a caller with no session', async () => {
