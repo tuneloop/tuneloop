@@ -427,23 +427,58 @@ pub fn antigravity_conversation_id(body: &Value) -> Option<String> {
     None
 }
 
-/// Extract `sender=<token>` from a `<SYSTEM_MESSAGE>` `[Message]` header.
-pub fn system_message_sender(text: &str) -> Option<&str> {
-    let start = text.find("<SYSTEM_MESSAGE>")?;
-    let inner = &text[start + "<SYSTEM_MESSAGE>".len()..];
-    let msg_line = inner
-        .lines()
-        .map(str::trim)
-        .find(|line| line.starts_with("[Message]"))?;
-    let idx = msg_line.find("sender=")?;
-    let after = &msg_line[idx + "sender=".len()..];
+/// Extract `sender=<token>` from a `[Message] ... sender=...` header line,
+/// allowing optional leading list numbering (`1. [Message] ...`) as written in
+/// compacted `# Parent Agent Messages` sections.
+fn sender_from_message_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let rest = trimmed
+        .strip_prefix("[Message]")
+        .or_else(|| {
+            let (_, after_dot) = trimmed.split_once(". ")?;
+            after_dot.strip_prefix("[Message]")
+        })
+        .or_else(|| trimmed.strip_prefix("- [Message]"))?;
+    let idx = rest.find("sender=")?;
+    let after = &rest[idx + "sender=".len()..];
     let sender = after.split_whitespace().next().unwrap_or("");
     (!sender.is_empty()).then_some(sender)
 }
 
+/// Extract `sender=<token>` from a `<SYSTEM_MESSAGE>` `[Message]` header.
+pub fn system_message_sender(text: &str) -> Option<&str> {
+    let start = text.find("<SYSTEM_MESSAGE>")?;
+    let inner = &text[start + "<SYSTEM_MESSAGE>".len()..];
+    inner.lines().find_map(sender_from_message_line)
+}
+
+/// Extract `sender=<token>` from `# Parent Agent Messages` inside a compacted
+/// subagent's `<CONTEXT_SUMMARY>` / checkpoint text.
+fn summary_parent_sender(text: &str) -> Option<&str> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<CONTEXT_SUMMARY>")
+        && !trimmed.starts_with("# Resuming from a compaction")
+    {
+        return None;
+    }
+    let idx = trimmed.find("# Parent Agent Messages")?;
+    let after = &trimmed[idx + "# Parent Agent Messages".len()..];
+    for line in after.lines() {
+        let t = line.trim();
+        if t.starts_with("# ") || t.starts_with("## ") {
+            break;
+        }
+        if let Some(sender) = sender_from_message_line(t) {
+            return Some(sender);
+        }
+    }
+    None
+}
+
 /// When `contents[0]` opens a subagent conversation via `<SYSTEM_MESSAGE>` from
 /// a parent agent (`sender=<parent-uuid>`, distinct from `conv_id` and not a
-/// `<conv_id>/task-...` background task), return `<parent-uuid>`.
+/// `<conv_id>/task-...` background task), or resumes a compacted subagent whose
+/// `<CONTEXT_SUMMARY>` records `# Parent Agent Messages`, return `<parent-uuid>`.
 pub fn antigravity_subagent_parent_id(body: &Value, conv_id: Option<&str>) -> Option<String> {
     let first = body.get("contents")?.as_array()?.first()?;
     if first.get("role").and_then(Value::as_str).unwrap_or("user") != "user" {
@@ -457,7 +492,7 @@ pub fn antigravity_subagent_parent_id(body: &Value, conv_id: Option<&str>) -> Op
         if text.contains("<USER_REQUEST>") {
             return None;
         }
-        if let Some(sender) = system_message_sender(text) {
+        if let Some(sender) = system_message_sender(text).or_else(|| summary_parent_sender(text)) {
             if !sender.contains('/') && conv_id != Some(sender) {
                 return Some(sender.to_string());
             }
@@ -626,6 +661,22 @@ mod tests {
                 cache_creation_1h: 0,
                 reports_cache_writes: false,
             }
+        );
+    }
+
+    #[test]
+    fn compacted_subagent_summary_preserves_parent_conversation_id() {
+        let body = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": "<CONTEXT_SUMMARY>\n# Resuming from a compaction\n\n# Parent Agent Messages\nThe following were messages from your parent agent:\n1. [Message] timestamp=2026-12-07T05:57:56Z sender=7d8424dd-64b3-44e4-bccb-a1ea5c5de819 priority=MESSAGE_PRIORITY_HIGH content=Research repo\n\n# Previous Session Summary:\n</CONTEXT_SUMMARY>"
+                }]
+            }]
+        });
+        assert_eq!(
+            antigravity_subagent_parent_id(&body, Some("06e894d2-8802-4e7a-92a8-b140a9ec4ef6")),
+            Some("7d8424dd-64b3-44e4-bccb-a1ea5c5de819".to_string())
         );
     }
 }

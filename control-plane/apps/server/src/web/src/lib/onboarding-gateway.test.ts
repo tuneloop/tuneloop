@@ -324,7 +324,7 @@ describe('buildHarnessConfig', () => {
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_API_KEY="tl_sk_agy"')
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai')
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto')
-    expect(agy.blocks[0]!.text).toContain('x-tuneloop-repo:')
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"')
 
     expect(agy.blocks[1]!.collapsible).toBe(true)
     expect(agy.blocks[1]!.label).toContain('admin_settings.json')

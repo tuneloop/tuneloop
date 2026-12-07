@@ -540,7 +540,9 @@ fn read_gemini(value: &serde_json::Value) -> TurnRead {
 
     for sys in crate::gemini::system_instruction_texts(value) {
         let trimmed = sys.trim_start();
-        if trimmed.contains("[PolicyGuardian]") || trimmed.starts_with(SECURITY_MONITOR_OPENING) {
+        if (trimmed.contains("PolicyGuardian") && !trimmed.contains("<user_information>"))
+            || trimmed.starts_with(SECURITY_MONITOR_OPENING)
+        {
             return TurnRead::plain(Turn::Harness(HarnessPrompt::SecurityMonitor));
         }
         let lower = trimmed.to_ascii_lowercase();
@@ -579,16 +581,19 @@ fn read_gemini(value: &serde_json::Value) -> TurnRead {
     let Some(parts) = last.get("parts").and_then(serde_json::Value::as_array) else {
         return TurnRead::plain(Turn::Continuation);
     };
-    if parts
+    let has_fn_response = parts
         .iter()
-        .any(|p| p.get("functionResponse").is_some() || p.get("function_response").is_some())
-    {
-        return TurnRead::plain(Turn::Continuation);
-    }
+        .any(|p| p.get("functionResponse").is_some() || p.get("function_response").is_some());
 
     let conv_id = crate::gemini::antigravity_conversation_id(value);
-    if contents.len() == 1
+    if !has_fn_response
+        && contents.len() == 1
         && crate::gemini::antigravity_subagent_parent_id(value, conv_id.as_deref()).is_some()
+        && !parts.iter().any(|p| {
+            p.get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| t.trim_start().starts_with("<CONTEXT_SUMMARY>"))
+        })
     {
         return TurnRead::plain(Turn::Subagent);
     }
@@ -602,15 +607,14 @@ fn read_gemini(value: &serde_json::Value) -> TurnRead {
             has_media = true;
         }
         if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
-            if text.trim_start().starts_with("[PolicyGuardian]") {
-                return TurnRead::plain(Turn::Harness(HarnessPrompt::SecurityMonitor));
-            }
             if let Some(unwrapped) = crate::gemini::unwrap_user_request(text) {
                 if !unwrapped.trim().is_empty() {
                     has_user_request = true;
                 }
             } else if text.contains("<SYSTEM_MESSAGE>") {
                 has_system_message = true;
+            } else if text.trim_start().starts_with("<CONTEXT_SUMMARY>") {
+                // Post-compaction summary context: not a new developer prompt.
             } else {
                 let cleaned = strip_reminders(text);
                 if !cleaned.trim().is_empty() && !is_synthetic(&cleaned) {
@@ -620,7 +624,13 @@ fn read_gemini(value: &serde_json::Value) -> TurnRead {
         }
     }
 
-    if has_user_request || has_media || has_real_text {
+    if has_user_request {
+        return TurnRead::plain(Turn::User);
+    }
+    if has_fn_response {
+        return TurnRead::plain(Turn::Continuation);
+    }
+    if has_media || has_real_text {
         TurnRead::plain(Turn::User)
     } else if has_system_message {
         TurnRead::plain(Turn::Harness(HarnessPrompt::BackgroundEvent))
@@ -2192,13 +2202,38 @@ mod tests {
             Turn::Harness(HarnessPrompt::BackgroundEvent)
         );
 
-        // 5. PolicyGuardian, Title, and Compaction side calls
+        // 5. PolicyGuardian, Title, and Compaction side calls, plus post-compaction continuation
+        //    and mid-loop `<USER_REQUEST>` beside `functionResponse`
         assert_eq!(
             gemini(serde_json::json!({
-                "systemInstruction": {"parts": [{"text": "[PolicyGuardian] Evaluate command safety."}]},
+                "systemInstruction": {"parts": [{"text": "You are the PolicyGuardian Destruction Auditor. Evaluate command safety."}]},
                 "contents": [{"role": "user", "parts": [{"text": "rm -rf /"}]}]
             })),
             Turn::Harness(HarnessPrompt::SecurityMonitor)
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": "<CONTEXT_SUMMARY>\n# Parent Agent Messages\n1. [Message] timestamp=2026-12-07T05:57:56Z sender=parent-uuid priority=MESSAGE_PRIORITY_HIGH content=Research\n</CONTEXT_SUMMARY>"}]
+                }]
+            })),
+            Turn::Continuation
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [
+                    {"role": "user", "parts": [{"text": "<USER_REQUEST>\nfirst\n</USER_REQUEST>"}]},
+                    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "/a"}}}]},
+                    {"role": "user", "parts": [
+                        {"functionResponse": {"name": "read_file", "response": {"output": "hi"}}},
+                        {"text": "<USER_REQUEST>\nstop and check b instead\n</USER_REQUEST>"}
+                    ]}
+                ]
+            })),
+            Turn::User
         );
         assert_eq!(
             gemini(serde_json::json!({

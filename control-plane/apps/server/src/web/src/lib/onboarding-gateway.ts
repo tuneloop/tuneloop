@@ -281,7 +281,7 @@ export function buildHarnessConfig(
       `export AGY_LLM_GATEWAY_TIER_PRO=${resolved.defaultModel}`,
       `export AGY_LLM_GATEWAY_TIER_FLASH=${resolved.smallModel}`,
       `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${resolved.smallModel}`,
-      'export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename \\"$PWD\\")"',
+      'export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"',
       '',
       `agy --model ${resolved.defaultModel}`,
     ]

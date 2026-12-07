@@ -79,7 +79,7 @@ instructions and tools into it, which is the same value for every session.
 | Codex | a subagent's result returned to the waiting parent (`<subagent_notification>`) | continuation of the parent's turn |
 | opencode | title, sent to `small_model` | `conversation_title` |
 | pi | compaction: history summary and split-turn summary | `conversation_summary` |
-| Antigravity | `[PolicyGuardian]` command safety check | `security_monitor` |
+| Antigravity | `PolicyGuardian` command safety / destruction auditor | `security_monitor` |
 | Antigravity | conversation title / summary generation | `conversation_title` |
 | Antigravity | context compaction (`<CONTEXT_SUMMARY>`) | `conversation_summary` |
 | Antigravity | background command, timer, or subagent `<SYSTEM_MESSAGE>` wakeup | `background_event`, which serves on the turn's model as a continuation does |
