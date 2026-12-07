@@ -80,10 +80,18 @@ export interface ArtifactListItem {
   complexity: number | null
   complexityBasis: string | null
   /**
-   * A PR's: the sessions linked to it. A ticket's: the sessions with blocks
-   * charged anywhere in its subtree. Never sliced to a scope.
+   * A PR's: the non-synthetic sessions linked to it. A ticket's: the sessions
+   * with blocks charged anywhere in its subtree. Never sliced to a scope.
    */
   sessions: number
+  /**
+   * Distinct non-synthetic sessions linked or charged to this artifact (or its
+   * subtree, for tickets): the exact count `/sessions?artifact=...&linked=1`
+   * opens.
+   */
+  linkedSessions: number
+  /** Latest timestamp across completion, session activity, and creation. */
+  lastActivityAt: string | null
   /** The whole cost, from every session. 0 when `costMeasured` is false. */
   costUsd: number
   /** False when no block carries this row's cost: "not measured", which is not $0. */
@@ -119,6 +127,24 @@ interface WindowOptions {
   complexity?: ComplexityBucket[]
   /** Tickets of these Jira issue types only; PRs ignore it. Absent: every type. */
   itypes?: string[]
+}
+
+export interface ArtifactListOptions extends WindowOptions {
+  /**
+   * When true and a `[from, to)` window is set, include open/uncompleted
+   * artifacts (`completed_at IS NULL`) whose latest session activity or
+   * `created_at` falls in `[from, to)`, and keep parent tickets above matched
+   * descendants so windowed trees stay intact.
+   */
+  includeActive?: boolean
+}
+
+export interface ArtifactListResult {
+  artifacts: ArtifactListItem[]
+  totals: {
+    costUsd: number
+    shareUsd: number | null
+  }
 }
 
 /** Postgres placeholders, numbered as they are bound; `$1` is always the organization. Shared with defect-rate.ts. */
@@ -400,137 +426,311 @@ interface ListRow {
   externalId: string | null
   createdAt: Date | null
   completedAt: Date | null
+  lastActivityAt: Date | null
   parentId: string | null
   complexity: number | null
   complexityBasis: string | null
   sessions: number
+  linkedSessions: number
   costUsd: number | null
   costEstimated: boolean | null
   shareUsd: number | null
+  totalCostUsd: number | null
+  totalShareUsd: number | null
 }
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null)
 
+/** PR-only arm of `block_artifacts_resolved` (074), skipping ticket resolution when listing PRs. */
+function prBlocksResolvedSql(orgExpr: string): string {
+  return `SELECT org_id, session_id, block_idx, artifact_id FROM (
+    SELECT ba.org_id, ba.session_id, ba.block_idx, ba.artifact_id,
+           ROW_NUMBER() OVER (
+             PARTITION BY ba.org_id, ba.session_id, ba.block_idx
+             ORDER BY CASE
+                        WHEN ba.producer = 'pr-attribution' THEN 4
+                        WHEN ba.producer = 'outcomes-git' AND ba.role = 'reviewed' THEN 3
+                        WHEN ba.producer = 'enrich-session' AND ba.role = 'reviewed' THEN 2
+                        ELSE 1
+                      END DESC,
+                      CASE WHEN a.ident ~ '^[0-9]+$' THEN a.ident::bigint END ASC NULLS LAST,
+                      ba.artifact_id ASC
+           ) AS n
+      FROM block_artifacts ba
+      JOIN artifacts a ON a.org_id = ba.org_id AND a.id = ba.artifact_id AND a.kind = 'pr'
+     WHERE ba.org_id = ${orgExpr}
+  ) ranked WHERE n = 1`
+}
+
 /**
- * The Artifacts tab's rows (store.ts `artifactList`): the PRs, or the ticket
- * tree, with each row's sessions and cost.
- *
- * A row's cost is the distinct usage rows of the blocks charged to it -- to
- * it or anything under it, on the ticket tree -- summed. Blocks partition a
- * session, so a session that also did other work is not charged whole. A
- * session spanning several PRs is counted in each, so the column can exceed
- * total spend.
- *
- * Under a scope (a team, a person), the rows are what the scope's sessions
- * touched, each still at its whole cost, and `shareUsd` is the scope's own
- * part of it: enterprise slices the cost column itself, which here is the
- * share column (docs/metrics.md §3).
- *
- * The window, when there is one, keeps only artifacts completed in it, the
- * headline's basis; the cost stays all-time. With none, every row is listed,
- * open PRs too.
+ * The Artifacts tab's rows alongside deduplicated total spend across the
+ * matched items. Bounds `block_usage` / `usage_facts` joins to candidate
+ * artifacts (`pop`), excludes synthetic sessions, and computes whole `cost_usd`
+ * + scoped `share_usd` in one pass.
  */
-export async function artifactList(
+export async function artifactListWithTotals(
   db: DB,
   orgId: string,
   kind: ArtifactKind,
-  opts: WindowOptions = {},
-): Promise<ArtifactListItem[]> {
+  opts: ArtifactListOptions = {},
+): Promise<ArtifactListResult> {
   const scope = opts.scope ?? ORG_SCOPE
-  const p = new Params(orgId)
+  const scoped = isScoped(scope)
   const ticketTree = kind === 'ticket'
-  // Every row's numbers in one pass, not a subquery per row: each read of
-  // `block_artifacts_resolved` evaluates its whole ranking, so a correlated
-  // read per row made the list quadratic (11 s for 200 PRs, 189 s for 120
-  // tickets, on 2026-11-30). `res` is the view read once, `subtree` each
-  // listed row's descendants (itself, for a PR), `charged` the blocks charged
-  // anywhere in that subtree, and `cost` and `work` their sums.
-  const ctes: string[] = [
-    `res AS MATERIALIZED (
-       SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1
-     )`,
-  ]
-  if (ticketTree) {
-    // In the tree, an ancestor of something worked on belongs in the list even
-    // with no sessions of its own, or its whole subtree reparents itself to the
-    // top level. Recursive, because the chain can have two unworked links.
-    ctes.push(`tree_parents(id) AS (
-         SELECT c.parent_artifact_id FROM artifacts c
-          WHERE c.org_id = $1 AND c.parent_artifact_id IS NOT NULL
-            AND EXISTS (SELECT 1 FROM session_artifacts sa WHERE sa.org_id = c.org_id AND sa.artifact_id = c.id)
-         UNION
-         SELECT p.parent_artifact_id FROM artifacts p JOIN tree_parents t ON t.id = p.id
-          WHERE p.org_id = $1 AND p.parent_artifact_id IS NOT NULL
+  const p = new Params(orgId)
+  const kindParam = p.bind(kind)
+  const fromParam = opts.from ? p.bind(new Date(opts.from)) : null
+  const toParam = opts.to ? p.bind(new Date(opts.to)) : null
+  const hasWindow = Boolean(fromParam || toParam)
+
+  const ctes: string[] = []
+  if (scoped) {
+    ctes.push(`scoped_sessions AS MATERIALIZED (
+         SELECT s.session_id
+           FROM sessions s
+           LEFT JOIN api_keys k ON k.org_id = s.org_id AND k.id = s.key_id
+          WHERE s.org_id = $1 AND s.synthetic IS NULL AND ${sessionInScope(scope, 's', 'k', p)}
        )`)
-    // On the tree, a row's numbers are its subtree's: `sessions` counts the
-    // population the drill-in selects, over the same walk the cost sums, so
-    // count, cost and list are one rule. A `UNION`, so a parent cycle ends.
-    ctes.push(`subtree(root, id) AS (
-         SELECT t.id, t.id FROM artifacts t WHERE t.org_id = $1 AND t.kind = 'ticket'
+  }
+  const inScopeSql = (sessionCol: string) =>
+    scoped ? `EXISTS (SELECT 1 FROM scoped_sessions ss WHERE ss.session_id = ${sessionCol})` : 'false'
+
+  ctes.push(
+    `res AS MATERIALIZED (
+       SELECT r.org_id, r.session_id, r.block_idx, r.artifact_id,
+              COALESCE(s.ended_at, s.last_request_at, s.started_at) AS session_at,
+              ${inScopeSql('r.session_id')} AS in_scope
+         FROM (${ticketTree ? 'SELECT org_id, session_id, block_idx, artifact_id FROM block_artifacts_resolved WHERE org_id = $1' : prBlocksResolvedSql('$1')}) r
+         JOIN sessions s ON s.org_id = r.org_id AND s.session_id = r.session_id
+        WHERE s.synthetic IS NULL
+     )`,
+    `links AS MATERIALIZED (
+       SELECT sa.org_id, sa.session_id, sa.artifact_id,
+              COALESCE(s.ended_at, s.last_request_at, s.started_at) AS session_at,
+              ${inScopeSql('sa.session_id')} AS in_scope
+         FROM session_artifacts sa
+         JOIN sessions s ON s.org_id = sa.org_id AND s.session_id = sa.session_id
+        WHERE sa.org_id = $1 AND s.synthetic IS NULL
+     )`,
+    `act AS (
+       SELECT artifact_id, MAX(session_at) AS last_session_at
+         FROM (
+           SELECT artifact_id, session_at FROM links
+           UNION ALL
+           SELECT artifact_id, session_at FROM res
+         ) ev
+        GROUP BY artifact_id
+     )`,
+  )
+
+  const completedCond = [
+    fromParam ? `a.completed_at >= ${fromParam}` : '',
+    toParam ? `a.completed_at < ${toParam}` : '',
+  ]
+    .filter(Boolean)
+    .join(' AND ')
+  const activeExpr = 'COALESCE(act.last_session_at, a.created_at)'
+  const activeCond = [
+    `${activeExpr} IS NOT NULL`,
+    fromParam ? `${activeExpr} >= ${fromParam}` : '',
+    toParam ? `${activeExpr} < ${toParam}` : '',
+  ]
+    .filter(Boolean)
+    .join(' AND ')
+  const windowMatchSql = !hasWindow
+    ? NO_CONSTRAINT
+    : opts.includeActive
+      ? `((a.completed_at IS NOT NULL AND ${completedCond}) OR (a.completed_at IS NULL AND ${activeCond}))`
+      : completedCond
+
+  const directReachSql = (alias: string) =>
+    !scoped
+      ? NO_CONSTRAINT
+      : `(EXISTS (SELECT 1 FROM links lk WHERE lk.artifact_id = ${alias}.id AND lk.in_scope)
+          OR EXISTS (SELECT 1 FROM res rs WHERE rs.artifact_id = ${alias}.id AND rs.in_scope))`
+
+  if (ticketTree && opts.includeActive) {
+    ctes.push(
+      `worked_reached AS MATERIALIZED (
+         SELECT t.id
+           FROM artifacts t
+          WHERE t.org_id = $1 AND t.kind = ${kindParam}
+            AND ${directReachSql('t')}
+            AND (EXISTS (SELECT 1 FROM links lk WHERE lk.artifact_id = t.id)
+                 OR EXISTS (SELECT 1 FROM res rs WHERE rs.artifact_id = t.id)
+                 OR COALESCE(t.source, '') = 'user')
+       )`,
+      `matched_base AS MATERIALIZED (
+         SELECT a.id
+           FROM artifacts a
+           JOIN worked_reached wr ON wr.id = a.id
+           LEFT JOIN act ON act.artifact_id = a.id
+          WHERE a.org_id = $1 AND ${windowMatchSql}
+       )`,
+      `tree_parents(id) AS (
+         SELECT c.parent_artifact_id FROM artifacts c
+           JOIN matched_base mb ON mb.id = c.id
+          WHERE c.org_id = $1 AND c.parent_artifact_id IS NOT NULL
+         UNION
+         SELECT p.parent_artifact_id FROM artifacts p
+           JOIN tree_parents tp ON tp.id = p.id
+          WHERE p.org_id = $1 AND p.parent_artifact_id IS NOT NULL
+       )`,
+      `pop AS MATERIALIZED (
+         SELECT id FROM matched_base
+         UNION
+         SELECT tp.id FROM tree_parents tp
+           JOIN artifacts pa ON pa.org_id = $1 AND pa.id = tp.id AND pa.kind = ${kindParam}
+       )`,
+    )
+  } else if (ticketTree) {
+    ctes.push(
+      `worked_reached AS MATERIALIZED (
+         SELECT t.id
+           FROM artifacts t
+          WHERE t.org_id = $1 AND t.kind = ${kindParam}
+            AND ${directReachSql('t')}
+            AND (EXISTS (SELECT 1 FROM links lk WHERE lk.artifact_id = t.id)
+                 OR EXISTS (SELECT 1 FROM res rs WHERE rs.artifact_id = t.id)
+                 OR COALESCE(t.source, '') = 'user')
+       )`,
+      `tree_parents(id) AS (
+         SELECT c.parent_artifact_id FROM artifacts c
+           JOIN worked_reached wr ON wr.id = c.id
+          WHERE c.org_id = $1 AND c.parent_artifact_id IS NOT NULL
+         UNION
+         SELECT p.parent_artifact_id FROM artifacts p
+           JOIN tree_parents tp ON tp.id = p.id
+          WHERE p.org_id = $1 AND p.parent_artifact_id IS NOT NULL
+       )`,
+      `reachable_tickets AS (
+         SELECT id FROM worked_reached
+         UNION
+         SELECT tp.id FROM tree_parents tp
+           JOIN artifacts pa ON pa.org_id = $1 AND pa.id = tp.id AND pa.kind = ${kindParam}
+       )`,
+      `matched_base AS MATERIALIZED (
+         SELECT a.id
+           FROM artifacts a
+           JOIN reachable_tickets rt ON rt.id = a.id
+           LEFT JOIN act ON act.artifact_id = a.id
+          WHERE a.org_id = $1 AND ${windowMatchSql}
+       )`,
+      `pop AS MATERIALIZED (SELECT id FROM matched_base)`,
+    )
+  } else {
+    ctes.push(
+      `matched_base AS MATERIALIZED (
+         SELECT a.id
+           FROM artifacts a
+           LEFT JOIN act ON act.artifact_id = a.id
+          WHERE a.org_id = $1 AND a.kind = ${kindParam}
+            AND ${reachableRepo('a')}
+            AND ${directReachSql('a')}
+            AND (EXISTS (SELECT 1 FROM links lk WHERE lk.artifact_id = a.id) OR COALESCE(a.source, '') = 'user')
+            AND ${windowMatchSql}
+       )`,
+      `pop AS MATERIALIZED (SELECT id FROM matched_base)`,
+    )
+  }
+
+  if (ticketTree) {
+    ctes.push(
+      `subtree(root, id) AS (
+         SELECT pop.id, pop.id FROM pop
          UNION
          SELECT st.root, c.id FROM artifacts c JOIN subtree st ON c.parent_artifact_id = st.id WHERE c.org_id = $1
-       )`)
-    ctes.push(`charged AS (
-         SELECT r.org_id, st.root, r.session_id, r.block_idx FROM res r JOIN subtree st ON st.id = r.artifact_id
-       )`)
+       )`,
+      `charged AS (
+         SELECT r.org_id, st.root, r.session_id, r.block_idx, r.session_at, r.in_scope
+           FROM res r JOIN subtree st ON st.id = r.artifact_id
+       )`,
+      `linked_work AS (
+         SELECT root, COUNT(DISTINCT session_id)::int AS linked_sessions, MAX(session_at) AS last_session_at
+           FROM (
+             SELECT st.root, lk.session_id, lk.session_at FROM links lk JOIN subtree st ON st.id = lk.artifact_id
+             UNION ALL
+             SELECT ch.root, ch.session_id, ch.session_at FROM charged ch
+           ) lw
+          GROUP BY root
+       )`,
+    )
   } else {
-    ctes.push(`charged AS (SELECT r.org_id, r.artifact_id AS root, r.session_id, r.block_idx FROM res r)`)
+    ctes.push(
+      `charged AS (
+         SELECT r.org_id, r.artifact_id AS root, r.session_id, r.block_idx, r.session_at, r.in_scope
+           FROM res r JOIN pop ON pop.id = r.artifact_id
+       )`,
+      `pr_links AS (
+         SELECT lk.artifact_id AS root, COUNT(DISTINCT lk.session_id)::int AS sessions
+           FROM links lk JOIN pop ON pop.id = lk.artifact_id
+          GROUP BY lk.artifact_id
+       )`,
+      `linked_work AS (
+         SELECT root, COUNT(DISTINCT session_id)::int AS linked_sessions, MAX(session_at) AS last_session_at
+           FROM (
+             SELECT lk.artifact_id AS root, lk.session_id, lk.session_at FROM links lk JOIN pop ON pop.id = lk.artifact_id
+             UNION ALL
+             SELECT ch.root, ch.session_id, ch.session_at FROM charged ch
+           ) lw
+          GROUP BY root
+       )`,
+    )
   }
-  // The cost column is the whole cost, from every session (docs/metrics.md
-  // §3). NULL when no block carries any of it, "not measured": not coalesced,
-  // since that NULL is what tells "measured as zero" from "never measured".
-  // DISTINCT, so a usage row two blocks of a subtree reach counts once.
-  const costOf = (name: string, where: string) =>
-    `${name} AS (
-       SELECT d.root, SUM(d.cost_usd) AS cost_usd, bool_or(d.estimated) AS estimated
-         FROM (SELECT DISTINCT ch.root, u.session_id, u.idx, u.cost_usd, u.estimated
-                 FROM charged ch
-                 JOIN block_usage bu ON bu.org_id = ch.org_id AND bu.session_id = ch.session_id
-                                    AND bu.block_idx = ch.block_idx
-                 JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
-                WHERE ${where}) d
-        GROUP BY d.root
-     )`
-  ctes.push(costOf('cost', NO_CONSTRAINT))
-  // Under a scope, the share column: whose money the headline counts. Under a
-  // scope that paid nothing into a listed row, NULL, "not measured": the row
-  // stays listed and reports no spend of theirs, rather than vanishing or
-  // claiming $0 (enterprise's sliced cost column).
-  const scoped = isScoped(scope)
-  if (scoped) ctes.push(costOf('share', scopeCostPredicate(scope, p, 'ch')))
-  ctes.push(`work AS (SELECT root, COUNT(DISTINCT session_id) AS sessions FROM charged GROUP BY root)`)
-  const ancestorHaving = ticketTree ? `OR a.id IN (SELECT id FROM tree_parents)` : ''
-  // A ticket's sessions are its subtree's charged sessions; a PR's, its links.
-  const sessionsExpr = ticketTree ? `COALESCE(w.sessions, 0)` : `COUNT(DISTINCT sa.session_id)`
-  // The list admits the population the numbers count: blocks and links come
-  // from different writers, so "charged but not linked" is reachable (a
-  // ticket's charges always are), and absent is worse than present.
-  const workHaving = ticketTree ? `OR w.sessions IS NOT NULL` : ''
-  const reach = ticketTree ? withSubtreeReach(scope, p, 'a', 'res') : artifactReach(scope, p, 'a', 'res')
-  const range = completionWindow(opts, p)
+
+  ctes.push(
+    `work AS (SELECT root, COUNT(DISTINCT session_id)::int AS sessions FROM charged GROUP BY root)`,
+    `usage_rows AS MATERIALIZED (
+       SELECT DISTINCT ch.root, u.session_id, u.idx, u.cost_usd, u.estimated, ch.in_scope
+         FROM charged ch
+         JOIN block_usage bu ON bu.org_id = ch.org_id AND bu.session_id = ch.session_id AND bu.block_idx = ch.block_idx
+         JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+     )`,
+    `cost AS (
+       SELECT root,
+              SUM(cost_usd) AS cost_usd,
+              bool_or(estimated) AS estimated,
+              SUM(cost_usd) FILTER (WHERE in_scope) AS share_usd
+         FROM usage_rows
+        GROUP BY root
+     )`,
+    `totals AS (
+       SELECT COALESCE(SUM(cost_usd), 0) AS total_usd,
+              COALESCE(SUM(cost_usd) FILTER (WHERE in_scope), 0) AS share_usd
+         FROM (
+           SELECT DISTINCT session_id, idx, cost_usd, in_scope
+             FROM usage_rows
+            WHERE root IN (SELECT id FROM matched_base)
+         ) td
+     )`,
+  )
+
+  const sessionsExpr = ticketTree ? `COALESCE(w.sessions, 0)` : `COALESCE(pl.sessions, 0)`
   const rows = await db.all<ListRow>(
     `WITH RECURSIVE ${ctes.join(',\n     ')}
      SELECT a.id, a.kind, a.title, a.ident, a.repo, a.status, a.source, a.details,
             a.external_id AS "externalId", a.created_at AS "createdAt", a.completed_at AS "completedAt",
+            GREATEST(a.completed_at, lw.last_session_at, a.created_at) AS "lastActivityAt",
             a.parent_artifact_id AS "parentId", a.complexity, a.complexity_basis AS "complexityBasis",
             ${sessionsExpr} AS sessions,
+            COALESCE(lw.linked_sessions, 0) AS "linkedSessions",
             c.cost_usd AS "costUsd",
             c.estimated AS "costEstimated",
-            ${scoped ? 'sh.cost_usd' : 'NULL::double precision'} AS "shareUsd"
-       FROM artifacts a
-       LEFT JOIN session_artifacts sa ON sa.org_id = a.org_id AND sa.artifact_id = a.id
+            ${scoped ? 'c.share_usd' : 'NULL::double precision'} AS "shareUsd",
+            tot.total_usd AS "totalCostUsd",
+            ${scoped ? 'tot.share_usd' : 'NULL::double precision'} AS "totalShareUsd"
+       FROM pop
+       JOIN artifacts a ON a.org_id = $1 AND a.id = pop.id
        LEFT JOIN cost c ON c.root = a.id
-       ${scoped ? 'LEFT JOIN share sh ON sh.root = a.id' : ''}
        LEFT JOIN work w ON w.root = a.id
-      WHERE a.org_id = $1 AND a.kind = ${p.bind(kind)} ${range} AND ${reach} AND ${reachableRepo('a')}
-      -- The primary key, so every other a.* column is functionally dependent;
-      -- cost, share and work have one row per artifact.
-      GROUP BY a.org_id, a.id, c.cost_usd, c.estimated, ${scoped ? 'sh.cost_usd,' : ''} w.sessions
-     HAVING (COUNT(DISTINCT sa.session_id) > 0 OR COALESCE(a.source, '') = 'user' ${ancestorHaving} ${workHaving})
+       ${ticketTree ? '' : 'LEFT JOIN pr_links pl ON pl.root = a.id'}
+       LEFT JOIN linked_work lw ON lw.root = a.id
+       CROSS JOIN totals tot
       ORDER BY COALESCE(a.created_at, a.completed_at) DESC NULLS LAST, "costUsd" DESC NULLS LAST, a.id`,
     p.values,
   )
-  return rows.map((r) => {
+
+  const artifacts = rows.map((r) => {
     const details = r.details ?? {}
     return {
       id: r.id,
@@ -543,10 +743,12 @@ export async function artifactList(
       externalId: r.externalId,
       createdAt: iso(r.createdAt),
       completedAt: iso(r.completedAt),
+      lastActivityAt: iso(r.lastActivityAt),
       parentId: r.parentId,
       complexity: r.complexity == null ? null : Number(r.complexity),
       complexityBasis: r.complexityBasis,
       sessions: Number(r.sessions),
+      linkedSessions: Number(r.linkedSessions),
       costUsd: Number(r.costUsd ?? 0),
       costMeasured: r.costUsd != null,
       costEstimated: r.costEstimated === true,
@@ -557,6 +759,27 @@ export async function artifactList(
       parentKey: typeof details.parent_key === 'string' && details.parent_key ? details.parent_key : null,
     }
   })
+
+  return {
+    artifacts,
+    totals: {
+      costUsd: rows.length ? Number(rows[0]!.totalCostUsd ?? 0) : 0,
+      shareUsd: scoped ? (rows.length ? Number(rows[0]!.totalShareUsd ?? 0) : 0) : null,
+    },
+  }
+}
+
+/**
+ * The Artifacts tab's rows (store.ts `artifactList`): the PRs, or the ticket
+ * tree, with each row's sessions and cost.
+ */
+export async function artifactList(
+  db: DB,
+  orgId: string,
+  kind: ArtifactKind,
+  opts: ArtifactListOptions = {},
+): Promise<ArtifactListItem[]> {
+  return (await artifactListWithTotals(db, orgId, kind, opts)).artifacts
 }
 
 /** One of a session's PRs or tickets, for the drawer's chips. */

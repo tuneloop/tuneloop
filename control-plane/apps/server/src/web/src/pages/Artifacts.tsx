@@ -1,23 +1,15 @@
 /**
- * Artifacts: the pull requests and Jira tickets sessions worked on, and what
- * each cost (docs/artifacts.md §8). The cost per merged PR and per closed
- * ticket (`/api/artifacts/summary`) is for a metrics view of its own, not this.
+ * Artifacts tab (docs/artifacts.md §8, docs/artifacts-ux.md):
  *
- * tuneloop-enterprise's Artifacts tab (apps/server/src/client/artifacts.ts,
- * its PRs and Tickets sub-tabs) in this app's React, with the Tickets view's
- * logic in `lib/ticket-table.ts` and the PRs view's in `lib/pr-table.ts`.
- * Search and sort are the client's, as there.
- *
- * The window is on when each artifact was completed (a PR merged, a ticket
- * closed). The last 14 days by default; All lists open ones too.
- *
- * Whose artifacts the server decides (docs/metrics.md §3): owners and admins
- * pick a team, or see the organization's; a team lead sees their team's, a
- * member their own. Under a team or a member's own, each row is still at its
- * whole cost, with that scope's share in a column beside it.
- *
- * The URL carries the view, the window, the search and the sort, as
- * enterprise's does, replacing the history entry as they change.
+ * - Global scope bar (`WindowPicker` defaulting to `30d` + `Team` picker or
+ *   read-only scope badge), decoupled from lifecycle `Status` so active open
+ *   PRs and in-progress tickets appear alongside shipped items.
+ * - Client-side `Status`, `Repository`, `Size`, `Type`, and `Search` filters
+ *   synced to URL query params, with `pushState` + `popstate` support and an
+ *   in-memory query cache for instant Back navigation.
+ * - Scrollable `<Card>` tables with fixed `<colgroup>` widths, sticky headers,
+ *   proportional spend bars, `XS`–`XL` size badges, two-line Ticket cells,
+ *   Jira/Analysis status callouts, and reconciled `{n} →` session drill-ins.
  */
 import { useEffect, useMemo, useState } from 'react'
 import {
@@ -26,26 +18,35 @@ import {
   NO_TEAM,
   teams as teamsApi,
   type ArtifactKind,
+  type ArtifactListResponse,
   type ArtifactRow,
   type MetricScope,
   type Team,
 } from '@/lib/api'
+import { formatDateShort, usd } from '@/components/charts'
+import { WindowPicker } from '@/components/WindowPicker'
+import { Button } from '@/components/ui/button'
+import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input, Select } from '@/components/ui/input'
 import { Alert, Badge } from '@/components/ui/misc'
+import { MultiSelect } from '@/components/ui/multi-select'
 import { Seg } from '@/components/ui/seg'
-import { WindowPicker } from '@/components/WindowPicker'
 import {
   complexityBucket,
-  COMPLEXITY_LABELS,
   defaultDir,
   PR_COLS,
-  prMatches,
+  prFilter,
   prSort,
+  SIZE_LABELS,
   withShareColumn,
+  type ComplexityBucket,
+  type PrStatusFilter,
 } from '@/lib/pr-table'
 import {
+  canonTicketType,
   defaultCollapsed,
   issueTypeLabel,
+  ticketColumns,
   ticketCostText,
   ticketDescendantCount,
   ticketFilterKeepingAncestors,
@@ -55,50 +56,95 @@ import {
   ticketTitleIsPlaceholder,
   ticketTitleText,
   ticketTree,
-  TICKET_COLS,
   visibleTicketEntries,
   type TicketRow,
+  type TicketStatusFilter,
 } from '@/lib/ticket-table'
-import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
-import { navigate } from '@/router'
-import { Button } from '@/components/ui/button'
 import { isAdmin } from '@/lib/roles'
-import { useSession } from '@/session'
+import { readWin, windowRange, type TimeWindow, type Win } from '@/lib/time-window'
 import { cn } from '@/lib/utils'
+import { navigate } from '@/router'
+import { useSession } from '@/session'
 
 const KINDS: ReadonlyArray<{ value: ArtifactKind; label: string }> = [
   { value: 'pr', label: 'Pull requests' },
   { value: 'ticket', label: 'Tickets' },
 ]
-/** The last 14 days: what was merged or closed lately. All lists open ones too. */
-const DEFAULT_WIN: Win = '14'
-/** Roots and their children open; a story's subtasks start folded (enterprise's `TICKET_EXPAND_THROUGH`). */
+
+const PR_STATUSES: ReadonlyArray<{ value: PrStatusFilter; label: string }> = [
+  { value: 'all', label: 'All' },
+  { value: 'open', label: 'Open' },
+  { value: 'merged', label: 'Merged' },
+  { value: 'closed', label: 'Closed' },
+]
+
+const TICKET_STATUSES: ReadonlyArray<{ value: TicketStatusFilter; label: string }> = [
+  { value: 'all', label: 'All' },
+  { value: 'active', label: 'Active' },
+  { value: 'done', label: 'Done' },
+  { value: 'wont_do', label: "Won't do" },
+]
+
+const SIZES: ReadonlyArray<{ value: ComplexityBucket; label: string }> = [
+  { value: 'trivial', label: `${SIZE_LABELS.trivial} (1–10 lines)` },
+  { value: 'small', label: `${SIZE_LABELS.small} (11–100)` },
+  { value: 'medium', label: `${SIZE_LABELS.medium} (101–500)` },
+  { value: 'large', label: `${SIZE_LABELS.large} (501–1.5k)` },
+  { value: 'xl', label: `${SIZE_LABELS.xl} (1.5k+)` },
+]
+
+const DEFAULT_WIN: Win = '30'
+const DEFAULT_SORT = 'recent'
 const TICKET_EXPAND_THROUGH = 1
+
+/** In-memory cache so Browser Back from `/sessions` and tab toggles render immediately. */
+const LIST_CACHE = new Map<string, ArtifactListResponse>()
 
 interface View extends TimeWindow {
   kind: ArtifactKind
-  /** An owner's or admin's team: an id, `NO_TEAM`, or empty for every team. */
   team: string
+  prStatus: PrStatusFilter
+  ticketStatus: TicketStatusFilter
+  repos: string[]
+  sizes: ComplexityBucket[]
+  itypes: string[]
+  unmeasured: boolean
   q: string
   sort: string
   dir: 'asc' | 'desc'
 }
 
+function readPrStatus(raw: string | null): PrStatusFilter {
+  return PR_STATUSES.some((o) => o.value === raw) ? (raw as PrStatusFilter) : 'all'
+}
+
+function readTicketStatus(raw: string | null): TicketStatusFilter {
+  return TICKET_STATUSES.some((o) => o.value === raw) ? (raw as TicketStatusFilter) : 'all'
+}
+
 function readView(): View {
   const p = new URLSearchParams(window.location.search)
+  const kind: ArtifactKind = p.get('kind') === 'ticket' ? 'ticket' : 'pr'
+  const statusRaw = p.get('status')
+  const sort = p.get('sort') || DEFAULT_SORT
   return {
-    kind: p.get('kind') === 'ticket' ? 'ticket' : 'pr',
+    kind,
     team: p.get('team') ?? '',
     win: readWin(p.get('win'), Boolean(p.get('from') || p.get('to')), DEFAULT_WIN),
     from: p.get('from') ?? '',
     to: p.get('to') ?? '',
+    prStatus: kind === 'pr' ? readPrStatus(statusRaw) : 'all',
+    ticketStatus: kind === 'ticket' ? readTicketStatus(statusRaw) : 'all',
+    repos: (p.get('repo') ?? '').split(',').filter(Boolean),
+    sizes: (p.get('size') ?? '').split(',').filter((s): s is ComplexityBucket => SIZES.some((o) => o.value === s)),
+    itypes: (p.get('type') ?? '').split(',').filter(Boolean),
+    unmeasured: p.get('unmeasured') === '1',
     q: p.get('q') ?? '',
-    sort: p.get('sort') || 'created',
-    dir: p.get('dir') === 'asc' ? 'asc' : 'desc',
+    sort,
+    dir: p.get('dir') === 'asc' ? 'asc' : p.get('dir') === 'desc' ? 'desc' : defaultDir(sort),
   }
 }
 
-/** The URL for a view, dropping what is default or empty. */
 function urlFor(v: View): string {
   const p = new URLSearchParams()
   if (v.kind !== 'pr') p.set('kind', v.kind)
@@ -108,40 +154,41 @@ function urlFor(v: View): string {
     if (v.from) p.set('from', v.from)
     if (v.to) p.set('to', v.to)
   }
+  const status = v.kind === 'pr' ? v.prStatus : v.ticketStatus
+  if (status !== 'all') p.set('status', status)
+  if (v.kind === 'pr' && v.repos.length) p.set('repo', v.repos.join(','))
+  if (v.kind === 'pr' && v.sizes.length) p.set('size', v.sizes.join(','))
+  if (v.kind === 'ticket' && v.itypes.length) p.set('type', v.itypes.join(','))
+  if (v.kind === 'ticket' && v.unmeasured) p.set('unmeasured', '1')
   if (v.q) p.set('q', v.q)
-  if (v.sort !== 'created') p.set('sort', v.sort)
-  if (v.dir === 'asc') p.set('dir', 'asc')
+  if (v.sort !== DEFAULT_SORT) p.set('sort', v.sort)
+  if (v.dir !== defaultDir(v.sort)) p.set('dir', v.dir)
   const qs = p.toString()
   return window.location.pathname + (qs ? `?${qs}` : '')
 }
 
-function dayOf(s: string | null | undefined): string {
-  return s ? s.slice(0, 10) : '—'
-}
-
-/** "Sessions →": the Sessions page, filtered to the sessions with work charged to this artifact, over all time. */
+/** Opens `/sessions` filtered to every non-synthetic session linked or charged to this artifact. */
 function drillIn(id: string, label: string, subtree: boolean) {
-  const p = new URLSearchParams({ win: 'all', artifact: id, artifactLabel: label })
+  const p = new URLSearchParams({ win: 'all', artifact: id, artifactLabel: label, linked: '1' })
   if (subtree) p.set('subtree', '1')
   navigate(`/sessions?${p}`)
 }
 
-/** Enterprise's ticket badge classes, as this app's badge tones. */
 function badgeTone(cls: string): 'primary' | 'warn' | 'muted' {
   return cls === 'b-success' ? 'primary' : cls === 'b-partial' ? 'warn' : 'muted'
 }
 
-const PR_STATUS: Record<string, { label: string; tone: 'primary' | 'muted' }> = {
-  open: { label: 'Open', tone: 'muted' },
+const PR_STATUS_BADGE: Record<string, { label: string; tone: 'primary' | 'warn' | 'muted' }> = {
+  open: { label: 'Open', tone: 'warn' },
   merged: { label: 'Merged', tone: 'primary' },
   closed: { label: 'Closed', tone: 'muted' },
 }
 
-const th = 'border-b border-border px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
+const th =
+  'sticky top-0 z-10 border-b border-border bg-surface px-2.5 py-2 text-[12px] font-medium uppercase tracking-[0.05em] text-muted-fg'
 const td = 'border-b border-border px-2.5 py-2.5 align-middle'
 const num = 'text-right font-mono text-[12px]'
 
-/** Whose share the share column is, for the scope the server applied; null when the list isn't scoped. */
 function shareLabel(scope: MetricScope | null): string | null {
   if (!scope) return null
   if (scope.team) return "Team's share"
@@ -149,42 +196,59 @@ function shareLabel(scope: MetricScope | null): string | null {
   return null
 }
 
+function colTooltip(colKey: string, share: string | null): string | undefined {
+  if (colKey === 'cost') {
+    return share
+      ? 'Total session spend attributed to this item across the whole organization.'
+      : 'Session spend attributed to this item across all linked sessions.'
+  }
+  if (colKey === 'share' && share) {
+    return share === "Team's share"
+      ? "Session spend attributed to this item from your selected team's sessions."
+      : 'Session spend attributed to this item from your own sessions.'
+  }
+  return undefined
+}
+
 export function Artifacts() {
   const { me } = useSession()
   const admin = isAdmin(me?.user.role)
   const [view, setView] = useState<View>(readView)
-  const [rows, setRows] = useState<ArtifactRow[] | null>(null)
-  // What the server scoped the list to, which decides the share column.
-  const [scope, setScope] = useState<MetricScope | null>(null)
-  // An owner's or admin's team picker.
   const [teams, setTeams] = useState<Team[]>([])
-  // Whether the organization's GitHub App is installed: without it the PRs view is empty, and says why.
-  const [githubConnected, setGithubConnected] = useState<boolean | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
 
-  // The rows, for this view's kind and window. Search and sort are the
-  // client's, so they don't refetch.
   const { kind, win, from, to, team } = view
+  const cacheKey = useMemo(() => JSON.stringify({ kind, win, from, to, team }), [kind, win, from, to, team])
+  const [data, setData] = useState<ArtifactListResponse | null>(() => LIST_CACHE.get(cacheKey) ?? null)
+
+  useEffect(() => {
+    const onPop = () => setView(readView())
+    window.addEventListener('popstate', onPop)
+    return () => window.removeEventListener('popstate', onPop)
+  }, [])
+
   useEffect(() => {
     let live = true
+    const cached = LIST_CACHE.get(cacheKey)
+    if (cached) setData(cached)
+    else setData(null)
     setLoading(true)
     setError(null)
     const range = windowRange({ win, from, to })
     artifactsApi
-      .list(kind, range, team || undefined)
-      .then((list) => {
+      .list(kind, range, team || undefined, true)
+      .then((res) => {
+        LIST_CACHE.set(cacheKey, res)
         if (!live) return
-        setRows(list.artifacts)
-        setScope(list.scope)
-        setGithubConnected(list.githubConnected)
+        setData(res)
       })
       .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
       .finally(() => live && setLoading(false))
     return () => {
       live = false
     }
-  }, [kind, win, from, to, team])
+  }, [cacheKey, kind, win, from, to, team])
 
   useEffect(() => {
     if (!admin) return
@@ -194,20 +258,30 @@ export function Artifacts() {
       .catch(() => setTeams([]))
   }, [admin])
 
-  function update(change: Partial<View>) {
+  function update(change: Partial<View>, push = false) {
     const next = { ...view, ...change }
     setView(next)
-    window.history.replaceState({}, '', urlFor(next))
+    if (push) window.history.pushState({}, '', urlFor(next))
+    else window.history.replaceState({}, '', urlFor(next))
   }
-
-  // Search filters the rows already here, as it is typed.
-  const search = (q: string) => update({ q })
 
   function switchKind(next: ArtifactKind) {
     if (next === view.kind) return
-    // Each view starts with a fresh search and sort, as enterprise's sub-tabs do.
-    setRows(null)
-    update({ kind: next, q: '', sort: 'created', dir: 'desc' })
+    update(
+      {
+        kind: next,
+        q: '',
+        prStatus: 'all',
+        ticketStatus: 'all',
+        repos: [],
+        sizes: [],
+        itypes: [],
+        unmeasured: false,
+        sort: DEFAULT_SORT,
+        dir: defaultDir(DEFAULT_SORT),
+      },
+      true,
+    )
   }
 
   function sortBy(col: string) {
@@ -215,16 +289,51 @@ export function Artifacts() {
     else update({ sort: col, dir: defaultDir(col) })
   }
 
+  const rows = data?.artifacts ?? null
+  const share = shareLabel(data?.scope ?? null)
   const windowed = view.win !== 'all'
-  const share = shareLabel(scope)
+
+  const repoOptions = useMemo(() => {
+    if (!rows || view.kind !== 'pr') return []
+    const counts = new Map<string, number>()
+    for (const r of rows) {
+      if (r.repo) counts.set(r.repo, (counts.get(r.repo) ?? 0) + 1)
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([repo, count]) => ({ value: repo, label: `${repo} (${count})` }))
+  }, [rows, view.kind])
+
+  const itypeOptions = useMemo(() => {
+    if (!rows || view.kind !== 'ticket') return []
+    const pool = view.unmeasured ? rows : rows.filter((r) => r.costMeasured)
+    const counts = new Map<string, { label: string; count: number }>()
+    for (const r of pool) {
+      const key = canonTicketType(r.issueType)
+      if (!key) continue
+      const existing = counts.get(key)
+      if (existing) existing.count++
+      else counts.set(key, { label: issueTypeLabel(r), count: 1 })
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1].count - a[1].count || a[0].localeCompare(b[0]))
+      .map(([key, v]) => ({ value: key, label: `${v.label} (${v.count})` }))
+  }, [rows, view.kind, view.unmeasured])
+
+  const ticketSplit = useMemo(
+    () => (rows && view.kind === 'ticket' ? ticketFilterMeasured(rows) : { kept: [], hidden: 0 }),
+    [rows, view.kind],
+  )
 
   return (
-    <div className={cn('flex flex-col gap-4', loading && rows ? 'opacity-60' : '')}>
-      <h2 className="font-heading text-[19px] font-semibold">Artifacts</h2>
-      <div className="flex flex-wrap items-center gap-2">
-        <Seg options={KINDS} value={view.kind} onChange={switchKind} />
-        <span className="w-2" />
-        <WindowPicker value={view} onChange={update} />
+    <div className={cn('flex flex-col gap-4', loading && data ? 'opacity-65 transition-opacity' : '')}>
+      <div>
+        <h2 className="font-heading text-[19px] font-semibold">Artifacts</h2>
+        <p className="text-[13px] text-muted-fg">Pull requests and tickets linked to sessions, and what each cost.</p>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2.5">
+        <WindowPicker value={{ win, from, to }} onChange={(c) => update(c)} />
         {admin && teams.length ? (
           <Select
             className="ml-auto w-[200px]"
@@ -240,449 +349,790 @@ export function Artifacts() {
             ))}
             <option value={NO_TEAM}>No team</option>
           </Select>
+        ) : !admin ? (
+          <div className="ml-auto">
+            <Badge>{me?.user.team ? `Team: ${me.user.team.name}` : 'My activity'}</Badge>
+          </div>
         ) : null}
       </div>
-      {!admin && share ? (
-        <p className="text-[13px] text-muted-fg">
-          {scope?.team
-            ? `The pull requests and tickets ${me?.user.team ? `${me.user.team.name}'s` : "your team's"} sessions worked on. Cost is what each one cost in all; Team's share is what your team spent on it.`
-            : 'The pull requests and tickets your sessions worked on. Cost is what each one cost in all; Your share is what your sessions spent on it.'}
-        </p>
-      ) : null}
+
+      <div className="relative z-20 flex flex-wrap items-center gap-2.5">
+        <Seg options={KINDS} value={view.kind} tone="primary" onChange={switchKind} />
+        {view.kind === 'pr' ? (
+          <>
+            <Seg options={PR_STATUSES} value={view.prStatus} onChange={(prStatus) => update({ prStatus })} />
+            {repoOptions.length >= 2 ? (
+              <MultiSelect
+                className="w-[185px]"
+                all="All repositories"
+                noun="repos"
+                options={repoOptions}
+                value={view.repos}
+                onChange={(repos) => update({ repos })}
+              />
+            ) : null}
+            <MultiSelect
+              className="w-[155px]"
+              all="All sizes"
+              noun="sizes"
+              options={SIZES.map((o) => ({ value: o.value, label: o.label }))}
+              value={view.sizes}
+              onChange={(v) => update({ sizes: v as ComplexityBucket[] })}
+            />
+            <Input
+              type="search"
+              className="ml-auto w-[235px]"
+              placeholder="Search by repo, title, or #number…"
+              value={view.q}
+              onChange={(e) => update({ q: e.target.value })}
+            />
+          </>
+        ) : (
+          <>
+            <Seg
+              options={TICKET_STATUSES}
+              value={view.ticketStatus}
+              onChange={(ticketStatus) => update({ ticketStatus })}
+            />
+            {itypeOptions.length >= 2 ? (
+              <MultiSelect
+                className="w-[155px]"
+                all="All types"
+                noun="types"
+                options={itypeOptions}
+                value={view.itypes}
+                onChange={(itypes) => update({ itypes })}
+              />
+            ) : null}
+            {ticketSplit.hidden > 0 ? (
+              <label
+                className="flex cursor-pointer items-center gap-1.5 rounded-control border border-border bg-surface px-2.5 py-1.5 text-[12.5px] text-muted-fg hover:text-fg"
+                title="Tickets mentioned in commits or pull requests with no attributed session spend"
+              >
+                <input
+                  type="checkbox"
+                  checked={view.unmeasured}
+                  onChange={(e) => update({ unmeasured: e.target.checked })}
+                />
+                Show {ticketSplit.hidden} mentioned-only {ticketSplit.hidden === 1 ? 'ticket' : 'tickets'}
+              </label>
+            ) : null}
+            <Input
+              type="search"
+              className="ml-auto w-[235px]"
+              placeholder="Search tickets by key or title…"
+              value={view.q}
+              onChange={(e) => update({ q: e.target.value })}
+            />
+          </>
+        )}
+      </div>
 
       {error ? <Alert>{error.message}</Alert> : null}
-      {!rows ? (
+
+      {data ? (
+        <StatusCallouts kind={view.kind} data={data} admin={admin} hiddenUnmeasured={ticketSplit.hidden} />
+      ) : null}
+
+      {!data ? (
         error ? null : (
-          <div className="text-sm text-muted-fg">Loading…</div>
+          <TableSkeleton />
         )
+      ) : view.kind === 'pr' ? (
+        <PrTable
+          rows={data.artifacts}
+          totals={data.totals}
+          view={view}
+          onSort={sortBy}
+          windowed={windowed}
+          githubConnected={data.githubConnected}
+          canConnect={admin}
+          share={share}
+        />
       ) : (
-        <>
-          {windowed && rows.length ? (
-            <p className="text-[13px] text-muted-fg">
-              {view.kind === 'pr'
-                ? 'Listing the pull requests merged in this window. Choose All to see open ones too.'
-                : 'Listing the tickets closed in this window. Choose All to see open ones too.'}
-            </p>
-          ) : null}
-          {view.kind === 'pr' ? (
-            <PrTable
-              rows={rows}
-              q={view.q}
-              onSearch={search}
-              sort={view.sort}
-              dir={view.dir}
-              onSort={sortBy}
-              windowed={windowed}
-              githubConnected={githubConnected}
-              canConnect={admin}
-              share={share}
-            />
-          ) : (
-            <TicketTable
-              rows={rows}
-              q={view.q}
-              onSearch={search}
-              sort={view.sort}
-              dir={view.dir}
-              onSort={sortBy}
-              windowed={windowed}
-              share={share}
-            />
-          )}
-        </>
+        <TicketTable
+          key={cacheKey}
+          rows={data.artifacts}
+          totals={data.totals}
+          view={view}
+          split={ticketSplit}
+          onSort={sortBy}
+          windowed={windowed}
+          jiraConnected={data.jiraConnected}
+          share={share}
+        />
       )}
     </div>
   )
 }
 
-/** The cost cell: a figure, or "not measured" with why, and a mark when part of it is estimated. */
-function CostCell({ row, unmeasuredTip }: { row: ArtifactRow | TicketRow; unmeasuredTip: string }) {
+function StatusCallouts({
+  kind,
+  data,
+  admin,
+  hiddenUnmeasured,
+}: {
+  kind: ArtifactKind
+  data: ArtifactListResponse
+  admin: boolean
+  hiddenUnmeasured: number
+}) {
+  if (kind === 'pr' && !data.githubConnected && data.artifacts.length === 0) {
+    return (
+      <Alert tone="info">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span>
+            {admin
+              ? 'GitHub is not connected yet. Connect GitHub in Settings to see the pull requests your sessions opened, merged, and reviewed, and what each one cost.'
+              : 'Pull requests appear here once an owner or admin connects GitHub in Settings.'}
+          </span>
+          {admin ? (
+            <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+              Connect GitHub →
+            </Button>
+          ) : null}
+        </div>
+      </Alert>
+    )
+  }
+
+  if (kind === 'ticket' && !data.jiraConnected) {
+    return (
+      <Alert tone="info">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span>
+            {admin
+              ? 'Jira is not connected yet. Connect Jira in Settings to load ticket titles, statuses, epic hierarchy, and story points.'
+              : 'Ticket details appear here once an owner or admin connects Jira in Settings.'}
+          </span>
+          {admin ? (
+            <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+              Open Settings →
+            </Button>
+          ) : null}
+        </div>
+      </Alert>
+    )
+  }
+
+  if (kind === 'ticket' && admin && !data.llmSessionsEnabled && hiddenUnmeasured > 0) {
+    return (
+      <Alert tone="info">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span>
+            {hiddenUnmeasured} referenced {hiddenUnmeasured === 1 ? 'ticket has' : 'tickets have'} no direct
+            pull-request spend. Enable session enrichment in Settings → Analysis to attribute sessions that worked on
+            tickets directly.
+          </span>
+          <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+            Configure →
+          </Button>
+        </div>
+      </Alert>
+    )
+  }
+
+  return null
+}
+
+function TableSkeleton() {
+  return (
+    <Card>
+      <CardHeader>
+        <div className="h-5 w-40 animate-pulse rounded-control bg-muted/70" />
+        <div className="mt-1 h-4 w-72 animate-pulse rounded-control bg-muted/50" />
+      </CardHeader>
+      <CardBody className="flex flex-col gap-2.5">
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} className="h-11 animate-pulse rounded-control bg-muted/50" />
+        ))}
+      </CardBody>
+    </Card>
+  )
+}
+
+function CostCell({
+  row,
+  maxCost,
+  unmeasuredTip,
+}: {
+  row: ArtifactRow | TicketRow
+  maxCost: number
+  unmeasuredTip: string
+}) {
   if (!row.costMeasured) {
     return (
-      <span className="italic text-muted-fg" title={unmeasuredTip}>
+      <span className="font-sans italic text-muted-fg" title={unmeasuredTip}>
         {ticketCostText(row)}
       </span>
     )
   }
+  const pctWidth = maxCost > 0 ? Math.min(100, Math.max(row.costUsd > 0 ? 3 : 0, (row.costUsd / maxCost) * 100)) : 0
   return (
-    <>
-      {ticketCostText(row)}
+    <div className="flex items-center justify-end gap-2">
+      {pctWidth > 0 ? (
+        <span className="hidden h-2 w-12 overflow-hidden rounded-xs bg-muted sm:inline-block">
+          <span className="block h-full bg-primary/70" style={{ width: `${pctWidth.toFixed(0)}%` }} />
+        </span>
+      ) : null}
+      <span className="font-semibold">{ticketCostText(row)}</span>
       {'costEstimated' in row && row.costEstimated ? (
-        <span className="ml-1 text-muted-fg" title="Includes imported sessions, whose cost is estimated">
+        <span className="font-sans text-[11px] text-muted-fg" title="Includes imported sessions with estimated cost">
           est.
         </span>
       ) : null}
-    </>
+    </div>
   )
 }
 
-/** The share cell: the team's or member's part of the cost, or "none" when none of their spend is on the row. */
 function ShareCell({ row, label }: { row: ArtifactRow | TicketRow; label: string }) {
   if (!row.shareMeasured) {
-    const whose = label === "Team's share" ? "the team's sessions" : 'your sessions'
+    const whose = label === "Team's share" ? 'your selected team' : 'you'
     return (
-      <span className="italic text-muted-fg" title={`None of ${whose}' work was charged here.`}>
-        none
+      <span className="text-muted-fg" title={`No session spend from ${whose} on this item.`}>
+        —
       </span>
     )
   }
-  return <>{'$' + (Number(row.shareUsd) || 0).toFixed(2)}</>
+  return <>{usd(Number(row.shareUsd) || 0)}</>
+}
+
+function SessionsCell({ count, onClick }: { count: number; onClick: () => void }) {
+  if (count <= 0) {
+    return <span className="font-mono text-[12px] text-muted-fg">0</span>
+  }
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className="whitespace-nowrap font-mono text-[12px] font-medium text-primary hover:underline"
+    >
+      {count} →
+    </button>
+  )
 }
 
 function SortHeader({
   cols,
   sort,
   dir,
+  share,
   onSort,
 }: {
   cols: Array<[string, string, number]>
   sort: string
   dir: 'asc' | 'desc'
+  share: string | null
   onSort: (col: string) => void
 }) {
   return (
     <tr>
-      {cols.map(([key, label, numeric]) => (
-        <th
-          key={key}
-          className={cn(th, 'cursor-pointer select-none hover:text-fg', numeric ? 'text-right' : 'text-left')}
-          onClick={() => onSort(key)}
-        >
-          {label}
-          {key === sort ? (dir === 'asc' ? ' ▴' : ' ▾') : ''}
-        </th>
-      ))}
-      <th className={th} />
+      {cols.map(([key, label, numeric]) => {
+        const active = key === sort
+        const tip = colTooltip(key, share)
+        return (
+          <th
+            key={key}
+            aria-sort={active ? (dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+            className={cn(th, numeric ? 'text-right' : 'text-left')}
+          >
+            <button
+              type="button"
+              onClick={() => onSort(key)}
+              title={tip}
+              className={cn(
+                'inline-flex items-center gap-1 whitespace-nowrap uppercase tracking-[0.05em] transition-colors hover:text-fg',
+                active ? 'text-fg' : 'text-muted-fg',
+              )}
+            >
+              <span>{label}</span>
+              {tip ? <span className="text-[10px] text-muted-fg/80">?</span> : null}
+              {active ? <span>{dir === 'asc' ? '▴' : '▾'}</span> : null}
+            </button>
+          </th>
+        )
+      })}
     </tr>
   )
-}
-
-interface TableProps {
-  rows: ArtifactRow[]
-  q: string
-  onSearch: (q: string) => void
-  sort: string
-  dir: 'asc' | 'desc'
-  onSort: (col: string) => void
-  windowed: boolean
-  /** The share column's header, when the list is scoped; null hides it. */
-  share: string | null
 }
 
 function Empty({ children }: { children: React.ReactNode }) {
   return <p className="py-6 text-center text-sm italic text-muted-fg">{children}</p>
 }
 
-function SessionsButton({ onClick }: { onClick: () => void }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      className="whitespace-nowrap rounded-control border border-border bg-surface px-2.5 py-1 text-[12px] text-fg transition-colors hover:border-primary hover:text-primary"
-    >
-      Sessions →
-    </button>
-  )
-}
-
 // ---- Pull requests ------------------------------------------------------------
+
+const PR_COL_W: Record<string, string> = {
+  status: '96px',
+  size: '72px',
+  cost: '160px',
+  share: '138px',
+  created: '116px',
+  merged: '116px',
+  sessions: '90px',
+}
 
 function PrTable({
   rows,
-  q,
-  onSearch,
-  sort,
-  dir,
+  totals,
+  view,
   onSort,
   windowed,
   githubConnected,
   canConnect,
   share,
-}: TableProps & { githubConnected: boolean | null; canConnect: boolean }) {
+}: {
+  rows: ArtifactRow[]
+  totals: { costUsd: number; shareUsd: number | null }
+  view: View
+  onSort: (col: string) => void
+  windowed: boolean
+  githubConnected: boolean
+  canConnect: boolean
+  share: string | null
+}) {
+  const cols = withShareColumn(PR_COLS, share)
+  const isSubFiltered =
+    view.prStatus !== 'all' || view.repos.length > 0 || view.sizes.length > 0 || Boolean(view.q.trim())
+
   const shown = useMemo(
     () =>
       prSort(
-        rows.filter((r) => prMatches(r, q)),
-        sort,
-        dir,
+        prFilter(rows, {
+          q: view.q,
+          status: view.prStatus,
+          repos: view.repos,
+          sizes: view.sizes,
+        }),
+        view.sort,
+        view.dir,
       ),
-    [rows, q, sort, dir],
+    [rows, view.q, view.prStatus, view.repos, view.sizes, view.sort, view.dir],
   )
-  if (!rows.length && githubConnected === false) {
-    // Pull requests come from GitHub: without the App there are none to show, however many sessions made them.
-    return canConnect ? (
-      <div className="flex flex-col items-center gap-3 py-6 text-center text-sm text-muted-fg">
-        <p>
-          Connect GitHub in Settings to see the pull requests your sessions opened, merged and reviewed, and what each
-          one cost.
-        </p>
-        <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
-          Connect GitHub
-        </Button>
-      </div>
-    ) : (
-      <Empty>Pull requests show here once an owner or admin connects GitHub in Settings.</Empty>
-    )
+
+  const summary = useMemo(() => {
+    let merged = 0
+    let open = 0
+    let closed = 0
+    let maxCost = 0.01
+    let sumCost = 0
+    let sumShare = 0
+    for (const r of shown) {
+      if (r.status === 'merged') merged++
+      else if (r.status === 'open') open++
+      else if (r.status === 'closed') closed++
+      if (r.costMeasured) {
+        maxCost = Math.max(maxCost, r.costUsd)
+        sumCost += r.costUsd
+      }
+      if (r.shareMeasured && r.shareUsd != null) sumShare += r.shareUsd
+    }
+    const spend = isSubFiltered ? sumCost : totals.costUsd
+    const shareSpend = share ? (isSubFiltered ? sumShare : (totals.shareUsd ?? 0)) : null
+    const parts = [`${shown.length} ${shown.length === 1 ? 'pull request' : 'pull requests'}`]
+    const breakdown: string[] = []
+    if (merged) breakdown.push(`${merged} merged`)
+    if (open) breakdown.push(`${open} open`)
+    if (closed) breakdown.push(`${closed} closed`)
+    if (breakdown.length > 1 || (breakdown.length === 1 && view.prStatus === 'all')) {
+      parts.push(breakdown.join(' · '))
+    }
+    if (spend > 0 || shown.some((r) => r.costMeasured)) {
+      parts.push(`${usd(spend)} total spend`)
+    }
+    if (shareSpend != null && share) {
+      parts.push(`${usd(shareSpend)} ${share.toLowerCase()}`)
+    }
+    return { text: parts.join(' · '), maxCost }
+  }, [shown, isSubFiltered, totals, share, view.prStatus])
+
+  if (!rows.length && !githubConnected) {
+    return null
   }
-  if (!rows.length) {
-    return (
-      <Empty>
-        {windowed
-          ? 'No pull requests merged in this window.'
-          : "No PRs linked yet. A PR appears here once it's linked to a session — from the transcript (gh pr create / merge) or by matching code you pushed yourself."}
-      </Empty>
-    )
-  }
+
   return (
-    <div className="flex flex-col gap-3">
-      <Input
-        type="search"
-        className="w-[340px]"
-        placeholder="Search PRs by title or #number…"
-        value={q}
-        onChange={(e) => onSearch(e.target.value)}
-      />
-      <table className="w-full border-collapse text-[13.5px]">
-        <thead>
-          <SortHeader cols={withShareColumn(PR_COLS, share)} sort={sort} dir={dir} onSort={onSort} />
-        </thead>
-        <tbody>
-          {shown.map((r) => {
-            const label = (r.repo ? `${r.repo} ` : '') + `#${r.ident ?? ''}`
-            const bucket = complexityBucket(r.complexity)
-            const status = PR_STATUS[r.status ?? '']
-            return (
-              <tr key={r.id} className="hover:bg-muted">
-                <td className={td}>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {r.externalId ? (
-                      <a
-                        href={r.externalId}
-                        target="_blank"
-                        rel="noopener"
-                        className="font-semibold text-primary hover:underline"
-                      >
-                        {label}
-                      </a>
-                    ) : (
-                      <span className="font-semibold">{label}</span>
-                    )}
-                    {bucket ? (
-                      <Badge title={`${Number(r.complexity)} lines changed`}>{COMPLEXITY_LABELS[bucket]}</Badge>
-                    ) : null}
-                  </div>
-                  {r.title ? <div className="mt-0.5 max-w-[520px] truncate text-muted-fg">{r.title}</div> : null}
-                </td>
-                <td className={td}>{status ? <Badge tone={status.tone}>{status.label}</Badge> : r.status || '—'}</td>
-                <td className={cn(td, num)}>{r.sessions}</td>
-                <td className={cn(td, num)}>
-                  <CostCell
-                    row={r}
-                    unmeasuredTip="No session's work was charged to this pull request, so its cost was never measured. This is not $0."
-                  />
-                </td>
-                {share ? (
-                  <td className={cn(td, num)}>
-                    <ShareCell row={r} label={share} />
-                  </td>
-                ) : null}
-                <td className={cn(td, num)}>{dayOf(r.createdAt)}</td>
-                <td className={cn(td, num)}>{dayOf(r.completedAt)}</td>
-                <td className={cn(td, 'text-right')}>
-                  {/* By id, not the number as text: `#1` would also match #10 and #101. */}
-                  <SessionsButton onClick={() => drillIn(r.id, label, false)} />
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
-      {shown.length ? null : <Empty>No PRs match your search.</Empty>}
-    </div>
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+        <div>
+          <CardTitle>Pull requests</CardTitle>
+          <CardDescription>{summary.text}</CardDescription>
+        </div>
+        <button
+          type="button"
+          onClick={() => navigate('/metrics?kind=pr')}
+          className="text-[12.5px] font-medium text-primary hover:underline"
+        >
+          Trends in Metrics →
+        </button>
+      </CardHeader>
+      <CardBody className="p-0">
+        {!rows.length ? (
+          <div className="px-5 py-4">
+            <Empty>
+              {windowed
+                ? 'No pull requests linked or merged in this time range.'
+                : canConnect
+                  ? 'No pull requests linked yet. Pull requests appear once linked from a session (gh pr create / merge) or matched to your commit email in Settings → Your account.'
+                  : 'No pull requests linked yet. Pull requests appear once linked from a session or matched to your commit email in Settings → Your account.'}
+            </Empty>
+          </div>
+        ) : !shown.length ? (
+          <div className="px-5 py-4">
+            <Empty>No pull requests match your current filters.</Empty>
+          </div>
+        ) : (
+          <div className="max-h-[calc(100vh-290px)] overflow-auto">
+            <table className="w-full table-fixed border-collapse text-[13.5px]">
+              <colgroup>
+                {cols.map(([key]) => (
+                  <col key={key} style={PR_COL_W[key] ? { width: PR_COL_W[key] } : undefined} />
+                ))}
+              </colgroup>
+              <thead>
+                <SortHeader cols={cols} sort={view.sort} dir={view.dir} share={share} onSort={onSort} />
+              </thead>
+              <tbody>
+                {shown.map((r) => {
+                  const label = (r.repo ? `${r.repo} ` : '') + `#${r.ident ?? ''}`
+                  const bucket = complexityBucket(r.complexity)
+                  const status = PR_STATUS_BADGE[r.status ?? '']
+                  return (
+                    <tr key={r.id} className="hover:bg-muted">
+                      <td className={cn(td, 'min-w-0 pl-4')}>
+                        <div className="flex items-center gap-1.5">
+                          {r.externalId ? (
+                            <a
+                              href={r.externalId}
+                              target="_blank"
+                              rel="noopener"
+                              className="truncate font-semibold text-primary hover:underline"
+                            >
+                              {label}
+                            </a>
+                          ) : (
+                            <span className="truncate font-semibold">{label}</span>
+                          )}
+                        </div>
+                        {r.title ? (
+                          <div className="mt-0.5 truncate text-[13px] text-muted-fg" title={r.title}>
+                            {r.title}
+                          </div>
+                        ) : null}
+                      </td>
+                      <td className={td}>
+                        {status ? <Badge tone={status.tone}>{status.label}</Badge> : r.status || '—'}
+                      </td>
+                      <td className={td}>
+                        {bucket ? (
+                          <Badge title={`${Number(r.complexity)} lines changed`}>{SIZE_LABELS[bucket]}</Badge>
+                        ) : (
+                          <span className="text-muted-fg">—</span>
+                        )}
+                      </td>
+                      <td className={cn(td, num)}>
+                        <CostCell
+                          row={r}
+                          maxCost={summary.maxCost}
+                          unmeasuredTip="Linked to a session, but no model spend was attributed to this pull request."
+                        />
+                      </td>
+                      {share ? (
+                        <td className={cn(td, num)}>
+                          <ShareCell row={r} label={share} />
+                        </td>
+                      ) : null}
+                      <td className={cn(td, num)} title={r.createdAt ?? undefined}>
+                        {formatDateShort(r.createdAt)}
+                      </td>
+                      <td className={cn(td, num)} title={r.completedAt ?? undefined}>
+                        {formatDateShort(r.completedAt)}
+                      </td>
+                      <td className={cn(td, 'pr-4 text-right')}>
+                        <SessionsCell count={r.linkedSessions} onClick={() => drillIn(r.id, label, false)} />
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardBody>
+    </Card>
   )
 }
 
 // ---- Tickets ------------------------------------------------------------------
 
-/** Fixed widths for every column but the ticket's, sized to their widest content (enterprise's `TICKET_COL_W`). */
 const TICKET_COL_W: Record<string, string> = {
-  status: '108px',
-  sessions: '96px',
-  cost: '116px',
-  share: '116px',
-  points: '84px',
-  created: '112px',
+  status: '106px',
+  cost: '160px',
+  share: '138px',
+  points: '72px',
+  created: '116px',
+  closed: '116px',
+  sessions: '90px',
 }
 
-function TicketTable({ rows, q, onSearch, sort, dir, onSort, windowed, share }: TableProps) {
-  const cols = withShareColumn(TICKET_COLS, share)
-  // Which rows are folded, by id: the default fold until the user changes
-  // one, then theirs, kept through sorts and searches. A new load resets it.
+function TicketTable({
+  rows,
+  totals,
+  view,
+  split,
+  onSort,
+  windowed,
+  jiraConnected,
+  share,
+}: {
+  rows: ArtifactRow[]
+  totals: { costUsd: number; shareUsd: number | null }
+  view: View
+  split: { kept: TicketRow[]; hidden: number }
+  onSort: (col: string) => void
+  windowed: boolean
+  jiraConnected: boolean
+  share: string | null
+}) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean> | null>(null)
-  // Tickets named by a session and never charged: hidden by default, so the
-  // table answers where the money went.
-  const [showUnmeasured, setShowUnmeasured] = useState(false)
-  const [loaded, setLoaded] = useState(rows)
-  if (loaded !== rows) {
-    setLoaded(rows)
-    setCollapsed(null)
-    setShowUnmeasured(false)
-  }
+  const pool = view.unmeasured ? rows : split.kept
+  const hasPoints = useMemo(() => pool.some((r) => r.storyPoints != null), [pool])
+  const cols = ticketColumns(hasPoints, share)
 
-  // Unmeasured rows leave first, so the search and its ancestors run over the
-  // population the reader chose: a search must not bring back hidden rows.
-  const split = useMemo(() => ticketFilterMeasured(rows), [rows])
+  const isSubFiltered = view.ticketStatus !== 'all' || view.itypes.length > 0 || Boolean(view.q.trim())
+
   const entries = useMemo(() => {
-    const pool = showUnmeasured ? rows : split.kept
-    return ticketTree(ticketFilterKeepingAncestors(pool, q), sort, dir)
-  }, [rows, split, showUnmeasured, q, sort, dir])
-  // Subtree sizes off the whole tree, before folding: a folded row's "+N"
-  // counts what it hides.
-  const kids = useMemo(() => ticketDescendantCount(entries), [entries])
-  const folds = collapsed ?? defaultCollapsed(entries, TICKET_EXPAND_THROUGH)
-  // A search reaches past the folds, which come back when it is cleared.
-  const visible = q.trim() ? entries : visibleTicketEntries(entries, folds)
+    const filtered = ticketFilterKeepingAncestors(pool, {
+      q: view.q,
+      status: view.ticketStatus,
+      itypes: view.itypes,
+    })
+    return ticketTree(filtered, view.sort, view.dir)
+  }, [pool, view.q, view.ticketStatus, view.itypes, view.sort, view.dir])
 
-  if (!rows.length) {
-    return (
-      <Empty>
-        {windowed
-          ? 'No tickets closed in this window.'
-          : "No tickets linked yet. A ticket appears here once a session's commit message or pull request names its key. Connect Jira in Settings to give tickets their titles, statuses and story points."}
-      </Empty>
-    )
+  const kids = useMemo(() => ticketDescendantCount(entries), [entries])
+  const hasNested = useMemo(() => entries.some((e) => (kids[e.node.id] ?? 0) > 0), [entries, kids])
+  const folds = collapsed ?? defaultCollapsed(entries, TICKET_EXPAND_THROUGH)
+  const anyFolded = useMemo(
+    () => entries.some((e) => (kids[e.node.id] ?? 0) > 0 && Boolean(folds[e.node.id])),
+    [entries, kids, folds],
+  )
+  const visible = isSubFiltered ? entries : visibleTicketEntries(entries, folds)
+
+  const summary = useMemo(() => {
+    let done = 0
+    let active = 0
+    let wontDo = 0
+    let maxCost = 0.01
+    let rootCost = 0
+    let rootShare = 0
+    for (const { node: r, depth } of entries) {
+      if (r.status === 'done') done++
+      else if (r.status === 'wont_do') wontDo++
+      else active++
+      if (r.costMeasured) {
+        maxCost = Math.max(maxCost, r.costUsd)
+        if (depth === 0) rootCost += r.costUsd
+      }
+      if (depth === 0 && r.shareMeasured && r.shareUsd != null) {
+        rootShare += r.shareUsd
+      }
+    }
+    const spend = isSubFiltered ? rootCost : totals.costUsd
+    const shareSpend = share ? (isSubFiltered ? rootShare : (totals.shareUsd ?? 0)) : null
+    const parts = [`${entries.length} ${entries.length === 1 ? 'ticket' : 'tickets'}`]
+    const breakdown: string[] = []
+    if (done) breakdown.push(`${done} done`)
+    if (active) breakdown.push(`${active} active`)
+    if (wontDo) breakdown.push(`${wontDo} won't do`)
+    if (breakdown.length > 1 || (breakdown.length === 1 && view.ticketStatus === 'all')) {
+      parts.push(breakdown.join(' · '))
+    }
+    if (spend > 0 || entries.some((e) => e.node.costMeasured)) {
+      parts.push(`${usd(spend)} total spend`)
+    }
+    if (shareSpend != null && share) {
+      parts.push(`${usd(shareSpend)} ${share.toLowerCase()}`)
+    }
+    return { text: parts.join(' · '), maxCost }
+  }, [entries, isSubFiltered, totals, share, view.ticketStatus])
+
+  function toggleAllFolds() {
+    if (anyFolded) {
+      setCollapsed({})
+    } else {
+      setCollapsed(defaultCollapsed(entries, 0))
+    }
   }
 
   return (
-    <div className="flex flex-col gap-3">
-      <Input
-        type="search"
-        className="w-[340px]"
-        placeholder="Search tickets by key or title…"
-        value={q}
-        onChange={(e) => onSearch(e.target.value)}
-      />
-      {split.hidden ? (
-        <label
-          className="flex w-fit cursor-pointer items-center gap-1.5 text-[12px] text-muted-fg"
-          title="Tickets a session named, in a commit message or a pull request, with no session's work charged to them, so they carry no cost. Hidden by default so the table shows where the money went."
-        >
-          <input type="checkbox" checked={showUnmeasured} onChange={(e) => setShowUnmeasured(e.target.checked)} />
-          Show {split.hidden} unmeasured {split.hidden === 1 ? 'ticket' : 'tickets'}
-        </label>
-      ) : null}
-      <table className="w-full table-fixed border-collapse text-[13.5px]">
-        <colgroup>
-          {cols.map(([key]) => (
-            <col key={key} style={TICKET_COL_W[key] ? { width: TICKET_COL_W[key] } : undefined} />
-          ))}
-          <col style={{ width: '112px' }} />
-        </colgroup>
-        <thead>
-          <SortHeader cols={cols} sort={sort} dir={dir} onSort={onSort} />
-        </thead>
-        <tbody>
-          {visible.map(({ node: r, depth }) => {
-            const key = r.ident || r.id
-            const n = kids[r.id] || 0
-            const isCollapsed = !!folds[r.id]
-            const type = issueTypeLabel(r)
-            const st = ticketStatusBadge(r.status)
-            return (
-              <tr key={r.id} className="hover:bg-muted">
-                <td className={cn(td, 'whitespace-nowrap')}>
-                  <div className="flex min-w-0 items-center gap-1.5" style={{ paddingLeft: depth * 22 }}>
-                    {n ? (
-                      <button
-                        type="button"
-                        className="w-4 flex-none text-muted-fg hover:text-fg"
-                        aria-expanded={!isCollapsed}
-                        title={isCollapsed ? 'Expand' : 'Collapse'}
-                        onClick={() => setCollapsed({ ...folds, [r.id]: !isCollapsed })}
-                      >
-                        {isCollapsed ? '▸' : '▾'}
-                      </button>
-                    ) : (
-                      <span className="w-4 flex-none" />
-                    )}
-                    {r.externalId ? (
-                      <a
-                        href={r.externalId}
-                        target="_blank"
-                        rel="noopener"
-                        className="flex-none font-semibold text-primary hover:underline"
-                      >
-                        {key}
-                      </a>
-                    ) : (
-                      <span className="flex-none font-semibold">{key}</span>
-                    )}
-                    <span
-                      className={cn('min-w-0 truncate', ticketTitleIsPlaceholder(r) ? 'italic text-muted-fg' : '')}
-                      title={r.title ?? undefined}
-                    >
-                      {ticketTitleText(r)}
-                    </span>
-                    {type ? <Badge className="uppercase tracking-[0.04em]">{type}</Badge> : null}
-                    {isCollapsed ? (
-                      <span
-                        className="flex-none text-[11px] text-muted-fg"
-                        title={`${n} nested ${n === 1 ? 'ticket' : 'tickets'} hidden`}
-                      >
-                        +{n}
-                      </span>
-                    ) : null}
-                  </div>
-                </td>
-                <td className={td}>
-                  <Badge tone={badgeTone(st.cls)}>{st.label}</Badge>
-                </td>
-                <td className={cn(td, num)}>{r.sessions}</td>
-                <td className={cn(td, num)}>
-                  <CostCell
-                    row={r}
-                    unmeasuredTip={
-                      n
-                        ? "No session's work was charged to this ticket or anything under it, so its cost was never measured. This is not $0."
-                        : "No session's work was charged to this ticket, so its cost was never measured. This is not $0."
-                    }
-                  />
-                </td>
-                {share ? (
-                  <td className={cn(td, num)}>
-                    <ShareCell row={r} label={share} />
-                  </td>
-                ) : null}
-                <td className={cn(td, num)}>
-                  {r.storyPoints == null ? (
-                    <span
-                      className="text-muted-fg"
-                      title="No story-point estimate on this issue in Jira. This is not 0 points."
-                    >
-                      {ticketPointsText(r)}
-                    </span>
-                  ) : (
-                    ticketPointsText(r)
-                  )}
-                </td>
-                <td className={cn(td, num)}>{dayOf(r.createdAt)}</td>
-                <td className={cn(td, 'text-right')}>
-                  {/* Always the subtree, so the drill-in matches the Sessions and Cost cells beside it. */}
-                  <SessionsButton onClick={() => drillIn(r.id, key, true)} />
-                </td>
-              </tr>
-            )
-          })}
-        </tbody>
-      </table>
-      {entries.length ? null : q.trim() ? (
-        <Empty>No tickets match your search.</Empty>
-      ) : (
-        <Empty>
-          No ticket has any session&apos;s work charged to it yet. Tick the box above to see the {split.hidden}{' '}
-          unmeasured {split.hidden === 1 ? 'one' : 'ones'}.
-        </Empty>
-      )}
-    </div>
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3">
+        <div>
+          <CardTitle>Tickets</CardTitle>
+          <CardDescription>{summary.text}</CardDescription>
+        </div>
+        <div className="flex items-center gap-3">
+          {hasNested && !isSubFiltered ? (
+            <button
+              type="button"
+              onClick={toggleAllFolds}
+              className="rounded-control border border-border px-2.5 py-1 text-[12px] text-muted-fg transition-colors hover:text-fg"
+            >
+              {anyFolded ? 'Expand all' : 'Collapse all'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => navigate('/metrics?kind=ticket')}
+            className="text-[12.5px] font-medium text-primary hover:underline"
+          >
+            Trends in Metrics →
+          </button>
+        </div>
+      </CardHeader>
+      <CardBody className="p-0">
+        {!rows.length ? (
+          <div className="px-5 py-4">
+            <Empty>
+              {windowed
+                ? 'No tickets linked or closed in this time range.'
+                : 'No tickets linked yet. A ticket appears once a commit message or pull request references its key.'}
+            </Empty>
+          </div>
+        ) : !entries.length ? (
+          <div className="px-5 py-4">
+            {isSubFiltered ? (
+              <Empty>No tickets match your current filters.</Empty>
+            ) : (
+              <Empty>
+                No tickets have attributed session spend in this range. Enable &ldquo;Show {split.hidden} mentioned-only{' '}
+                {split.hidden === 1 ? 'ticket' : 'tickets'}&rdquo; above to view referenced keys.
+              </Empty>
+            )}
+          </div>
+        ) : (
+          <div className="max-h-[calc(100vh-290px)] overflow-auto">
+            <table className="w-full table-fixed border-collapse text-[13.5px]">
+              <colgroup>
+                {cols.map(([key]) => (
+                  <col key={key} style={TICKET_COL_W[key] ? { width: TICKET_COL_W[key] } : undefined} />
+                ))}
+              </colgroup>
+              <thead>
+                <SortHeader cols={cols} sort={view.sort} dir={view.dir} share={share} onSort={onSort} />
+              </thead>
+              <tbody>
+                {visible.map(({ node: r, depth }) => {
+                  const key = r.ident || r.id
+                  const n = kids[r.id] || 0
+                  const isCollapsed = !isSubFiltered && Boolean(folds[r.id])
+                  const type = issueTypeLabel(r)
+                  const st = ticketStatusBadge(r.status)
+                  const placeholder = ticketTitleIsPlaceholder(r)
+                  const sessionCount = r.linkedSessions ?? r.sessions
+                  return (
+                    <tr key={r.id} className="hover:bg-muted">
+                      <td className={cn(td, 'min-w-0 pl-4')}>
+                        <div
+                          className={cn('min-w-0', depth > 0 ? 'border-l border-border/70 pl-2.5' : '')}
+                          style={depth > 0 ? { marginLeft: (depth - 1) * 18 } : undefined}
+                        >
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {n > 0 && !isSubFiltered ? (
+                              <button
+                                type="button"
+                                className="w-4 flex-none text-left text-muted-fg hover:text-fg"
+                                aria-expanded={!isCollapsed}
+                                title={isCollapsed ? 'Expand sub-items' : 'Collapse sub-items'}
+                                onClick={() => setCollapsed({ ...folds, [r.id]: !isCollapsed })}
+                              >
+                                {isCollapsed ? '▸' : '▾'}
+                              </button>
+                            ) : (
+                              <span className="w-4 flex-none" />
+                            )}
+                            {r.externalId ? (
+                              <a
+                                href={r.externalId}
+                                target="_blank"
+                                rel="noopener"
+                                className="flex-none font-semibold text-primary hover:underline"
+                              >
+                                {key}
+                              </a>
+                            ) : (
+                              <span className="flex-none font-semibold">{key}</span>
+                            )}
+                            {type ? <Badge className="uppercase tracking-[0.04em]">{type}</Badge> : null}
+                            {isCollapsed && n > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => setCollapsed({ ...folds, [r.id]: false })}
+                                className="flex-none rounded-full border border-border bg-surface px-2 py-px text-[11px] text-muted-fg transition-colors hover:border-primary hover:text-primary"
+                                title={`Expand ${n} nested ${n === 1 ? 'sub-item' : 'sub-items'}`}
+                              >
+                                +{n} {n === 1 ? 'sub-item' : 'sub-items'}
+                              </button>
+                            ) : null}
+                          </div>
+                          <div
+                            className={cn(
+                              'mt-0.5 truncate pl-[22px] text-[13px]',
+                              placeholder ? 'italic text-muted-fg/80' : 'text-muted-fg',
+                            )}
+                            title={r.title ?? undefined}
+                          >
+                            {ticketTitleText(r, jiraConnected)}
+                          </div>
+                        </div>
+                      </td>
+                      <td className={td}>
+                        <Badge tone={badgeTone(st.cls)}>{st.label}</Badge>
+                      </td>
+                      <td className={cn(td, num)}>
+                        <CostCell
+                          row={r}
+                          maxCost={summary.maxCost}
+                          unmeasuredTip={
+                            n
+                              ? 'Linked to a session, but no model spend was attributed to this ticket or its sub-items.'
+                              : 'Linked to a session, but no model spend was attributed to this ticket.'
+                          }
+                        />
+                      </td>
+                      {share ? (
+                        <td className={cn(td, num)}>
+                          <ShareCell row={r} label={share} />
+                        </td>
+                      ) : null}
+                      {hasPoints ? (
+                        <td className={cn(td, num)}>
+                          {r.storyPoints == null ? (
+                            <span className="text-muted-fg" title="No story-point estimate set in Jira.">
+                              {ticketPointsText(r)}
+                            </span>
+                          ) : (
+                            ticketPointsText(r)
+                          )}
+                        </td>
+                      ) : null}
+                      <td className={cn(td, num)} title={r.createdAt ?? undefined}>
+                        {formatDateShort(r.createdAt)}
+                      </td>
+                      <td className={cn(td, num)} title={r.completedAt ?? undefined}>
+                        {formatDateShort(r.completedAt)}
+                      </td>
+                      <td className={cn(td, 'pr-4 text-right')}>
+                        <SessionsCell count={sessionCount} onClick={() => drillIn(r.id, key, true)} />
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </CardBody>
+    </Card>
   )
 }

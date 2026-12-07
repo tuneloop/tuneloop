@@ -722,6 +722,8 @@ export interface SessionListItem {
   nToolCalls: number | null
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
+  /** Attributed spend on `artifact_id` when filtered by an artifact; null when link-only. */
+  artifactCostUsd?: number | null
   owner: SessionOwner | null
   /** Why it isn't developer work (a replay, the mining model), as its client declared; null when it is. */
   synthetic: string | null
@@ -854,11 +856,13 @@ export interface ArtifactRow {
   externalId: string | null
   createdAt: string | null
   completedAt: string | null
+  lastActivityAt: string | null
   parentId: string | null
   /** A PR's changed lines. */
   complexity: number | null
   complexityBasis: string | null
   sessions: number
+  linkedSessions: number
   /** The whole cost, from every session. 0 when not measured. */
   costUsd: number
   costMeasured: boolean
@@ -895,20 +899,33 @@ export interface SessionArtifact {
   storyPoints: number | null
 }
 
-function artifactQuery(kind: ArtifactKind, window: { from?: string; to?: string }, team?: string): string {
+function artifactQuery(
+  kind: ArtifactKind,
+  window: { from?: string; to?: string },
+  team?: string,
+  includeActive?: boolean,
+): string {
   const params = new URLSearchParams({ kind })
   if (window.from) params.set('from', window.from)
   if (window.to) params.set('to', window.to)
   if (team) params.set('team', team)
+  if (includeActive) params.set('include_active', '1')
   return params.toString()
+}
+
+export interface ArtifactListResponse {
+  artifacts: ArtifactRow[]
+  totals: { costUsd: number; shareUsd: number | null }
+  githubConnected: boolean
+  jiraConnected: boolean
+  llmSessionsEnabled: boolean
+  scope: MetricScope
 }
 
 export const artifacts = {
   /** `team`: an owner's or admin's pick; anyone else's scope is their own, and `scope` says what was applied. */
-  list: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
-    api.get<{ artifacts: ArtifactRow[]; githubConnected: boolean; scope: MetricScope }>(
-      `/api/artifacts?${artifactQuery(kind, window, team)}`,
-    ),
+  list: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string, includeActive?: boolean) =>
+    api.get<ArtifactListResponse>(`/api/artifacts?${artifactQuery(kind, window, team, includeActive)}`),
   summary: (kind: ArtifactKind, window: { from?: string; to?: string }, team?: string) =>
     api.get<ArtifactSummary>(`/api/artifacts/summary?${artifactQuery(kind, window, team)}`),
 }

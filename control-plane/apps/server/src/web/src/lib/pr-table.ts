@@ -1,14 +1,9 @@
 /**
- * The PRs view's search, sort and complexity pill, without the DOM.
- *
- * Ported from tuneloop-enterprise's apps/server/src/client/artifacts.ts
- * (`PR_COLS`, `prVal`, the search in `renderPrTable`) and core.ts
- * (`complexityLabel`). One change: enterprise sorted and printed a PR with no
- * charged block as $0.00, on the grounds that a PR always has one. Here it
- * need not (a member linked to a PR but charged nothing on it; a PR whose
- * blocks another PR outranked), so cost follows the Tickets view's rule: not
- * measured, sorted last both ways.
+ * The PRs view's search, filters, sort and size pill, without the DOM.
  */
+
+export type ComplexityBucket = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
+export type PrStatusFilter = 'all' | 'open' | 'merged' | 'closed'
 
 /** The row the PR table reads: a subset of the API's artifact row. */
 export interface PrRow {
@@ -19,34 +14,50 @@ export interface PrRow {
   status: string | null
   externalId: string | null
   sessions: number
+  linkedSessions?: number
   costUsd: number
   costMeasured: boolean
   /** Under a scope, its sessions' part of the cost (docs/metrics.md §3). */
   shareUsd?: number | null
   shareMeasured?: boolean
+  complexity?: number | null
   createdAt: string | null
   completedAt: string | null
+  lastActivityAt?: string | null
 }
 
 /** The columns, `[key, label, numeric?]`; numeric ones right-align. */
 export const PR_COLS: Array<[string, string, number]> = [
   ['pr', 'Pull request', 0],
   ['status', 'Status', 0],
-  ['sessions', 'Sessions', 1],
+  ['size', 'Size', 0],
   ['cost', 'Cost', 1],
   ['created', 'Created', 1],
   ['merged', 'Merged', 1],
+  ['sessions', 'Sessions', 1],
 ]
 
-/** A column's sort key. Created falls back to the merge time, as the server's order does. */
+const PR_STATUS_ORDER: Record<string, number> = {
+  open: 1,
+  merged: 2,
+  closed: 3,
+}
+
+/** A column's sort key. Nulls (unmeasured cost, unmerged date, missing size) sink last both ways. */
 export function prVal(r: PrRow, col: string): string | number | null {
-  if (col === 'pr') return Number(r.ident) || 0
-  if (col === 'status') return (r.status || '').toLowerCase()
-  if (col === 'sessions') return r.sessions || 0
+  if (col === 'pr') {
+    const repo = (r.repo || '').toLowerCase()
+    const num = String(Number(r.ident) || 0).padStart(12, '0')
+    return `${repo}\0${num}`
+  }
+  if (col === 'status') return PR_STATUS_ORDER[(r.status || '').toLowerCase()] ?? 99
+  if (col === 'size') return r.complexity == null ? null : Number(r.complexity)
+  if (col === 'sessions') return r.linkedSessions ?? r.sessions ?? 0
   if (col === 'cost') return r.costMeasured ? r.costUsd || 0 : null
   if (col === 'share') return shareVal(r)
-  if (col === 'created') return r.createdAt || r.completedAt || ''
-  if (col === 'merged') return r.completedAt || ''
+  if (col === 'created') return r.createdAt || r.completedAt || null
+  if (col === 'merged') return r.completedAt || null
+  if (col === 'recent') return r.lastActivityAt || r.completedAt || r.createdAt || null
   return ''
 }
 
@@ -68,7 +79,7 @@ export function withShareColumn(
   return [...cols.slice(0, at), ['share', label, 1], ...cols.slice(at)]
 }
 
-/** Sort rows in place; a null key (cost not measured) sinks to the bottom either way. */
+/** Sort rows in place; a null key sinks to the bottom either way. */
 export function prSort<T extends PrRow>(rows: T[], col: string, dir: 'asc' | 'desc'): T[] {
   const mul = dir === 'asc' ? 1 : -1
   return rows.sort((a, b) => {
@@ -81,7 +92,7 @@ export function prSort<T extends PrRow>(rows: T[], col: string, dir: 'asc' | 'de
   })
 }
 
-/** The direction a column opens in: text A to Z, numbers biggest first. */
+/** The direction a column opens in: text/stage A to Z, numbers and dates biggest/newest first. */
 export function defaultDir(col: string): 'asc' | 'desc' {
   return col === 'pr' || col === 'status' || col === 'key' ? 'asc' : 'desc'
 }
@@ -102,9 +113,29 @@ export function prMatches(r: PrRow, q: string): boolean {
   return hay.indexOf(term) !== -1
 }
 
-export type ComplexityBucket = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
+export interface PrFilterOptions {
+  q?: string
+  status?: PrStatusFilter
+  repos?: string[]
+  sizes?: ComplexityBucket[]
+}
 
-/** A PR's complexity is its changed lines, bucketed as enterprise's `COMPLEXITY_RANGES`. */
+export function prFilter<T extends PrRow>(rows: T[], opts: PrFilterOptions = {}): T[] {
+  const status = opts.status ?? 'all'
+  const repos = opts.repos && opts.repos.length ? new Set(opts.repos) : null
+  const sizes = opts.sizes && opts.sizes.length ? new Set(opts.sizes) : null
+  return rows.filter((r) => {
+    if (status !== 'all' && (r.status || '').toLowerCase() !== status) return false
+    if (repos && (!r.repo || !repos.has(r.repo))) return false
+    if (sizes) {
+      const b = complexityBucket(r.complexity)
+      if (!b || !sizes.has(b)) return false
+    }
+    return prMatches(r, opts.q ?? '')
+  })
+}
+
+/** A PR's size is its changed lines, bucketed as enterprise's `COMPLEXITY_RANGES`. */
 export function complexityBucket(lines: number | null | undefined): ComplexityBucket | null {
   if (lines == null) return null
   const n = Number(lines)
@@ -120,7 +151,7 @@ export const COMPLEXITY_LABELS: Record<ComplexityBucket, string> = {
   xl: 'Highly Complex',
 }
 
-/** Line-count size labels for the Metrics tab (AL-329). */
+/** Line-count size labels shared across Metrics and Artifacts (AL-329, AL-330). */
 export const SIZE_LABELS: Record<ComplexityBucket, string> = {
   trivial: 'XS',
   small: 'S',

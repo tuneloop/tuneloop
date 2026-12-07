@@ -51,6 +51,8 @@ export interface SessionListItem {
   nToolCalls: number | null
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
+  /** Attributed spend on `artifactId` when filtered by an artifact; null when link-only. */
+  artifactCostUsd?: number | null
   owner: SessionOwner | null
   /** Why it isn't developer work, as its client declared (docs/synthetic-traffic.md); null when it is. */
   synthetic: string | null
@@ -241,16 +243,37 @@ export async function listSessions(
       LIMIT ${limit}`,
     params,
   )
-  return rows.map(item)
+  const mapped = rows.map(item)
+  if (options.artifactId && mapped.length > 0) {
+    const ids = options.artifactSubtree ? artifactSubtreeSql('$1', '$2') : '$2'
+    const costRows = await db.all<{ sessionId: string; costUsd: number }>(
+      `SELECT d.session_id AS "sessionId", SUM(d.cost_usd) AS "costUsd"
+         FROM (
+           SELECT DISTINCT u.session_id, u.idx, u.cost_usd
+             FROM block_artifacts_resolved ba
+             JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
+             JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+            WHERE ba.org_id = $1 AND ba.session_id = ANY($3::text[]) AND ba.artifact_id IN (${ids})
+         ) d
+        GROUP BY d.session_id`,
+      [orgId, options.artifactId, mapped.map((s) => s.id)],
+    )
+    const bySession = new Map(costRows.map((r) => [r.sessionId, Number(r.costUsd)]))
+    for (const s of mapped) {
+      s.artifactCostUsd = bySession.get(s.id) ?? null
+    }
+  }
+  return mapped
 }
 
 /**
- * The drill-in's remainder: the sessions with blocks charged to an artifact
- * (or anything under it, with `subtree`) that a viewer may not open, and what
- * they spent on it -- the distinct usage rows of those blocks. With what the
- * viewer's own sessions spent, it adds up to the Artifacts tab's cost column
- * (docs/metrics.md §3), which leaves replays out, so this does too. The
- * caller checks the viewer's scope reaches the artifact (`artifactInReach`).
+ * The drill-in's remainder: the sessions with blocks charged (or linked, when
+ * `linked` is true) to an artifact (or anything under it, with `subtree`) that
+ * a viewer may not open, and what they spent on it -- the distinct usage rows
+ * of those blocks. With what the viewer's own sessions spent, it adds up to the
+ * Artifacts tab's cost column (docs/metrics.md §3), which leaves replays out,
+ * so this does too. The caller checks the viewer's scope reaches the artifact
+ * (`artifactInReach`).
  */
 export async function artifactSessionsHidden(
   db: DB,
@@ -258,6 +281,7 @@ export async function artifactSessionsHidden(
   artifactId: string,
   subtree: boolean,
   visible: SessionVisibility,
+  linked = false,
 ): Promise<{ sessions: number; costUsd: number }> {
   const params: unknown[] = [orgId]
   const bind = (value: unknown) => {
@@ -266,6 +290,21 @@ export async function artifactSessionsHidden(
   }
   const id = bind(artifactId)
   const ids = subtree ? artifactSubtreeSql('$1', id) : id
+  const hiddenPred = `NOT ${visibleSql(visible, bind)}`
+  const linkedCte = linked
+    ? `,
+       linked_hidden AS (
+         SELECT DISTINCT sa.session_id
+           FROM session_artifacts sa
+           JOIN sessions s ON s.org_id = sa.org_id AND s.session_id = sa.session_id
+           ${OWNER}
+          WHERE sa.org_id = $1 AND sa.artifact_id IN (${ids}) AND s.synthetic IS NULL
+            AND ${hiddenPred}
+       )`
+    : ''
+  const sessionsSelect = linked
+    ? `(SELECT COUNT(*)::int FROM (SELECT session_id FROM onit UNION SELECT session_id FROM linked_hidden) hs)`
+    : `(SELECT COUNT(DISTINCT session_id)::int FROM onit)`
   const row = await db.get<{ sessions: number; costUsd: number }>(
     `WITH onit AS (
        SELECT DISTINCT ba.session_id, ba.block_idx
@@ -273,9 +312,9 @@ export async function artifactSessionsHidden(
          JOIN sessions s ON s.org_id = ba.org_id AND s.session_id = ba.session_id
          ${OWNER}
         WHERE ba.org_id = $1 AND ba.artifact_id IN (${ids}) AND s.synthetic IS NULL
-          AND NOT ${visibleSql(visible, bind)}
-     )
-     SELECT (SELECT COUNT(DISTINCT session_id)::int FROM onit) AS sessions,
+          AND ${hiddenPred}
+     )${linkedCte}
+     SELECT ${sessionsSelect} AS sessions,
             (SELECT COALESCE(SUM(d.cost_usd), 0) FROM (
                SELECT DISTINCT u.session_id, u.idx, u.cost_usd
                  FROM onit o

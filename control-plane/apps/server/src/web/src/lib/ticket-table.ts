@@ -1,18 +1,9 @@
 /**
- * The Tickets view's display and sort logic, without the DOM, so it can be
- * tested on its own.
- *
- * Ported from tuneloop-enterprise's apps/server/src/client/ticket-table.ts,
- * function for function. Two of these exist because a ticket row is often
- * incomplete, and an absence rendered as a value misleads:
- *
- * - **no title**: Jira's details haven't been fetched for the key yet, or
- *   never will be (a key that names no issue).
- * - **no cost**: no block of any session was charged to it, so nothing
- *   measured its spend. `$0.00` would claim the work was free.
- *
- * Neither is an error, so both read as plain words.
+ * The Tickets view's display, filter and sort logic, without the DOM, so it can
+ * be tested on its own.
  */
+
+export type TicketStatusFilter = 'all' | 'active' | 'done' | 'wont_do'
 
 /** The row the ticket table reads: a subset of the API's artifact row. */
 export interface TicketRow {
@@ -23,6 +14,7 @@ export interface TicketRow {
   status: string | null
   externalId: string | null
   sessions: number
+  linkedSessions?: number
   costUsd: number
   /** False when no block carries this ticket's cost; `costUsd` is then 0. */
   costMeasured: boolean
@@ -32,6 +24,7 @@ export interface TicketRow {
   storyPoints: number | null
   createdAt: string | null
   completedAt: string | null
+  lastActivityAt?: string | null
   /** The parent's artifact id; null when the parent has no row. */
   parentId?: string | null
   /** The parent's Jira key, which survives a parent with no row. */
@@ -71,10 +64,10 @@ export function ticketStatusBadge(status: string | null): { cls: string; label: 
   return { cls: 'b-null', label: s || '—' }
 }
 
-/** The title cell. An untitled ticket still reads as a ticket, and says why it has no title. */
-export function ticketTitleText(row: TicketRow): string {
+/** The title cell: real summary when present, or a compact placeholder when unfetched. */
+export function ticketTitleText(row: TicketRow, jiraConnected = false): string {
   if (row.title) return row.title
-  return 'No title — not fetched from Jira'
+  return jiraConnected ? 'Pending Jira sync' : 'Untitled'
 }
 
 /** True when the title cell shows the placeholder above, so it can be muted. */
@@ -86,9 +79,16 @@ export function ticketTitleIsPlaceholder(row: TicketRow): boolean {
  * The cost cell. Unmeasured reads as words, never as a figure. A measured
  * zero still prints `$0.00`: blocks exist and carry no priced usage.
  */
-export function ticketCostText(row: TicketRow): string {
-  if (!row.costMeasured) return 'not measured'
-  return '$' + (Number(row.costUsd) || 0).toFixed(2)
+export function ticketCostText(row: { costMeasured: boolean; costUsd: number }): string {
+  if (!row.costMeasured) return 'No spend'
+  const v = Number(row.costUsd) || 0
+  return (
+    '$' +
+    v.toLocaleString('en-US', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2,
+    })
+  )
 }
 
 /** Story points: a dash when unset, so a missing estimate isn't read as zero points. */
@@ -98,32 +98,48 @@ export function ticketPointsText(row: TicketRow): string {
 
 /**
  * The columns, `[key, label, numeric?]`, in the order the row renders its
- * cells. Points is per row and never totalled: Jira estimates a parent
- * independently of its children.
+ * cells. Points is per row and never totalled, and hidden when no loaded row
+ * carries story points (`ticketColumns`).
  */
 export const TICKET_COLS: Array<[string, string, number]> = [
   ['key', 'Ticket', 0],
   ['status', 'Status', 0],
-  ['sessions', 'Sessions', 1],
   ['cost', 'Cost', 1],
   ['points', 'Points', 1],
   ['created', 'Created', 1],
+  ['closed', 'Closed', 1],
+  ['sessions', 'Sessions', 1],
 ]
 
+export function ticketColumns(hasPoints: boolean, shareLabel: string | null): Array<[string, string, number]> {
+  const base = hasPoints ? TICKET_COLS : TICKET_COLS.filter((c) => c[0] !== 'points')
+  if (!shareLabel) return base
+  const at = base.findIndex((c) => c[0] === 'cost') + 1
+  return [...base.slice(0, at), ['share', shareLabel, 1], ...base.slice(at)]
+}
+
+function naturalKeySortValue(ident: string | null | undefined): string {
+  const raw = (ident || '').trim().toLowerCase()
+  const m = /^([a-z0-9_]+)-(\d+)$/.exec(raw)
+  if (m) return `${m[1]}\0${m[2]!.padStart(12, '0')}`
+  return raw.replace(/\d+/g, (d) => d.padStart(12, '0'))
+}
+
 /**
- * A column's sort key. An unmeasured cost is null, and null sorts last in
- * both directions (`ticketSort`): folding it to 0 would rank unmeasured
- * tickets as the cheapest work in the organization.
+ * A column's sort key. Nulls (unmeasured cost, no estimate, unclosed date) sink
+ * to the bottom in both directions (`ticketSort`).
  */
 export function ticketVal(r: TicketRow, col: string): string | number | null {
-  if (col === 'key') return (r.ident || '').toLowerCase()
+  if (col === 'key') return naturalKeySortValue(r.ident)
   if (col === 'title') return (r.title || '').toLowerCase()
   if (col === 'status') return statusRank(r.status)
-  if (col === 'sessions') return r.sessions || 0
+  if (col === 'sessions') return r.linkedSessions ?? r.sessions ?? 0
   if (col === 'cost') return r.costMeasured ? r.costUsd || 0 : null
   if (col === 'share') return r.shareMeasured ? r.shareUsd || 0 : null
   if (col === 'points') return r.storyPoints
-  if (col === 'created') return r.createdAt || ''
+  if (col === 'created') return r.createdAt || null
+  if (col === 'closed') return r.completedAt || null
+  if (col === 'recent') return r.lastActivityAt || r.completedAt || r.createdAt || null
   return ''
 }
 
@@ -133,7 +149,7 @@ function statusRank(status: string | null): number {
   return STATUS_ORDER[status || ''] ?? 0
 }
 
-/** Sort rows in place. Nulls (unmeasured cost, no estimate) sink to the bottom either way. */
+/** Sort rows in place. Nulls sink to the bottom either way. */
 export function ticketSort(rows: TicketRow[], col: string, dir: 'asc' | 'desc'): TicketRow[] {
   const mul = dir === 'asc' ? 1 : -1
   return rows.sort((a, b) => {
@@ -147,11 +163,9 @@ export function ticketSort(rows: TicketRow[], col: string, dir: 'asc' | 'desc'):
 }
 
 /**
- * The measured rows, and how many that hides. Unmeasured tickets (named by a
- * session, never charged) are most of a real table and carry no spend, so the
- * table shows the measured ones by default and the rest behind a counted
- * toggle. Safe for the tree: a row's cost sums its subtree, so an unmeasured
- * row has no measured descendant to orphan.
+ * The measured rows, and how many that hides. Mentioned-only tickets carry no
+ * attributed spend, so the table shows measured rows by default and the rest
+ * behind a counted toggle.
  */
 export function ticketFilterMeasured(rows: TicketRow[]): { kept: TicketRow[]; hidden: number } {
   const kept = rows.filter((r) => r.costMeasured)
@@ -166,11 +180,35 @@ export function ticketMatches(r: TicketRow, q: string): boolean {
   return hay.indexOf(term) !== -1
 }
 
+export function canonTicketType(raw: string | null | undefined): string {
+  const t = (raw || '').toLowerCase().replace(/[^a-z0-9]/g, '')
+  return t === 'subtask' ? 'subtask' : t
+}
+
+export interface TicketFilterOptions {
+  q?: string
+  status?: TicketStatusFilter
+  itypes?: string[]
+}
+
+function ticketMatchesFilters(r: TicketRow, opts: TicketFilterOptions): boolean {
+  const status = opts.status ?? 'all'
+  if (status === 'active') {
+    const s = r.status || ''
+    if (s === 'done' || s === 'wont_do') return false
+  } else if (status === 'done') {
+    if (r.status !== 'done') return false
+  } else if (status === 'wont_do') {
+    if (r.status !== 'wont_do') return false
+  }
+  if (opts.itypes && opts.itypes.length) {
+    const key = canonTicketType(r.issueType)
+    if (!key || !opts.itypes.includes(key)) return false
+  }
+  return ticketMatches(r, opts.q ?? '')
+}
+
 // ---- Hierarchy ---------------------------------------------------------------
-//
-// Jira's shape is epic -> story -> subtask, and the table shows it that way. A
-// parent can be named but never fetched, so children group by `parentKey` as
-// well as `parentId`, and stay together instead of scattering as roots.
 
 /** Hierarchy rank for an issue type: epic 0, story 1, subtask 2, unknown 3. */
 export function issueTypeRank(issueType: string | null | undefined): number {
@@ -195,8 +233,6 @@ export interface DrawerTicket {
 
 /**
  * Parent-before-child order and depth for the session drawer's ticket chips.
- * Only edges inside this session's own set are drawn: a parent the session
- * never touched isn't shown, so its child is a root. Cycle-safe.
  */
 export function drawerTicketTree<T extends DrawerTicket>(items: T[]): T[] {
   const present: Record<string, boolean> = {}
@@ -221,7 +257,6 @@ export function drawerTicketTree<T extends DrawerTicket>(items: T[]): T[] {
     })
   }
   walk('', 0)
-  // Whatever a parent cycle stranded is still listed, at the root.
   items.forEach((t) => {
     if (seen[t.id]) return
     seen[t.id] = true
@@ -231,7 +266,6 @@ export function drawerTicketTree<T extends DrawerTicket>(items: T[]): T[] {
   return out
 }
 
-/** The keys a row's children reference: its id, and its Jira key. */
 function selfKeys(r: TicketRow): string[] {
   const out = [r.id]
   if (r.ident) out.push(r.ident)
@@ -240,8 +274,7 @@ function selfKeys(r: TicketRow): string[] {
 
 /**
  * Flatten rows into parent-before-child order with a depth each, sorting
- * each sibling group by the active column. A sort ranks siblings and never
- * reparents a row. A row whose parent isn't listed is a root, never dropped.
+ * each sibling group by the active column.
  */
 export function ticketTree(rows: TicketRow[], col: string, dir: 'asc' | 'desc'): TicketTreeEntry[] {
   const byKey: Record<string, TicketRow> = {}
@@ -251,7 +284,6 @@ export function ticketTree(rows: TicketRow[], col: string, dir: 'asc' | 'desc'):
     }),
   )
 
-  // Bucket '' is a root. The parent's id first, then its key.
   function parentBucket(r: TicketRow): string {
     const pid = r.parentId
     if (pid && byKey[pid] && byKey[pid] !== r) return byKey[pid]!.id
@@ -269,7 +301,6 @@ export function ticketTree(rows: TicketRow[], col: string, dir: 'asc' | 'desc'):
 
   const out: TicketTreeEntry[] = []
   const seen: Record<string, boolean> = {}
-  // `seen` gates every push, so a parent chain that loops ends.
   function walk(bucket: string, depth: number): void {
     ;(children[bucket] || []).forEach((r) => {
       if (seen[r.id]) return
@@ -279,7 +310,6 @@ export function ticketTree(rows: TicketRow[], col: string, dir: 'asc' | 'desc'):
     })
   }
   walk('', 0)
-  // Anything a cycle left unreached is still listed.
   const rest = rows.filter((r) => !seen[r.id])
   ticketSort(rest, col, dir)
   rest.forEach((r) => {
@@ -290,16 +320,7 @@ export function ticketTree(rows: TicketRow[], col: string, dir: 'asc' | 'desc'):
 }
 
 // ---- Collapse / expand -------------------------------------------------------
-//
-// The tree opens folded below depth 1: the epics and their stories show, a
-// story's subtasks are detail you open. Everything below reads the flattened,
-// depth-ordered tree (`ticketTree`'s output).
 
-/**
- * How many rows sit beneath each row: its whole subtree. Zero is a leaf. In
- * depth order a row's descendants are the run of following rows deeper than
- * it, which also holds for a searched tree.
- */
 export function ticketDescendantCount(entries: TicketTreeEntry[]): Record<string, number> {
   const out: Record<string, number> = {}
   for (let i = 0; i < entries.length; i++) {
@@ -311,7 +332,6 @@ export function ticketDescendantCount(entries: TicketTreeEntry[]): Record<string
   return out
 }
 
-/** The first fold: every row with children at depth >= `expandThrough` starts collapsed. Leaves never. */
 export function defaultCollapsed(entries: TicketTreeEntry[], expandThrough: number): Record<string, boolean> {
   const kids = ticketDescendantCount(entries)
   const out: Record<string, boolean> = {}
@@ -321,11 +341,6 @@ export function defaultCollapsed(entries: TicketTreeEntry[], expandThrough: numb
   return out
 }
 
-/**
- * Drop the rows a collapsed ancestor hides: collapsing at depth d skips every
- * following row deeper than d. The children's own folds are kept for when the
- * parent reopens.
- */
 export function visibleTicketEntries(
   entries: TicketTreeEntry[],
   collapsed: Record<string, boolean>,
@@ -340,10 +355,17 @@ export function visibleTicketEntries(
   return out
 }
 
-/** Every row that matches, and the ancestors needed to reach it, so a deep hit renders in place. */
-export function ticketFilterKeepingAncestors(rows: TicketRow[], q: string): TicketRow[] {
-  const term = (q || '').trim()
-  if (!term) return rows.slice()
+/**
+ * Every row that matches the query/status/type filters, and the ancestors
+ * needed to reach it, so a deep hit renders in place.
+ */
+export function ticketFilterKeepingAncestors(rows: TicketRow[], filter: string | TicketFilterOptions): TicketRow[] {
+  const opts: TicketFilterOptions = typeof filter === 'string' ? { q: filter } : filter
+  const term = (opts.q || '').trim()
+  const status = opts.status ?? 'all'
+  const hasItypes = Boolean(opts.itypes && opts.itypes.length)
+  if (!term && status === 'all' && !hasItypes) return rows.slice()
+
   const byKey: Record<string, TicketRow> = {}
   rows.forEach((r) =>
     selfKeys(r).forEach((k) => {
@@ -352,9 +374,8 @@ export function ticketFilterKeepingAncestors(rows: TicketRow[], q: string): Tick
   )
   const keep: Record<string, boolean> = {}
   rows.forEach((r) => {
-    if (!ticketMatches(r, term)) return
+    if (!ticketMatchesFilters(r, opts)) return
     keep[r.id] = true
-    // Walk up, with a visit set against a cycle.
     let cur: TicketRow | undefined = r
     const hops: Record<string, boolean> = {}
     while (cur && !hops[cur.id]) {
