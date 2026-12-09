@@ -41,8 +41,9 @@ ENV = BASE + "/decide"
 READ = BASE + "/read"
 REFUSAL = "This command cannot be run. Try something else."  # env_agent.REFUSAL: a refusal never says more
 REFUSAL_TOOL = "This call cannot be made. Try something else."  # env_agent.REFUSAL_TOOL
-STAND_INS = "/tr/placeholders.json"
-READS = "/tr/read"  # a played-back Read's lines, for as long as Read takes to show them
+TR_DIR = os.environ.get("TR_DIR", "/tr").rstrip("/")
+STAND_INS = f"{TR_DIR}/placeholders.json"
+READS = f"{TR_DIR}/read"  # a played-back Read's lines, for as long as Read takes to show them
 NOT_TEXT = re.compile(r"\.(?:png|jpe?g|gif|webp|bmp|ico|pdf|ipynb)$", re.I)  # Read shows these as more than lines
 CODE_FILE = re.compile(r"[\w./~$-]+\.(?:py|mjs|cjs|js|ts|tsx|rb|sh|pl)\b")
 # the paths a command or its scripts name (env_agent._PATH), and the database files (env_agent._DB_FILE), which may
@@ -214,8 +215,161 @@ def _bash(event: dict, tool_input: dict) -> dict:
     return {"permissionDecision": "allow", "updatedInput": {**tool_input, "command": replaced}}
 
 
+def _clean_old_reads() -> None:
+    os.makedirs(READS, exist_ok=True)
+    now = time.time()
+    for old in os.listdir(READS):
+        p = os.path.join(READS, old)
+        try:
+            if now - os.path.getmtime(p) > 600:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _agy_stash_path(call_id: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", call_id or "call")
+    return os.path.join(READS, f"agy-{safe}.json")
+
+
+def _agy_pre(event: dict, tool_call: dict) -> dict:
+    name = tool_call.get("name")
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    call_id = str(tool_call.get("id") or "")
+    cwd = event.get("cwd") or "/"
+    if name == "run_command":
+        command = args.get("CommandLine") or args.get("command") or ""
+        if not command:
+            return {"decision": "allow"}
+        scripts, paths, stand_ins = _context(command, cwd)
+        decision = _ask(
+            ENV,
+            {
+                "command": command,
+                "cwd": event.get("cwd"),
+                "scripts": scripts,
+                "paths": paths,
+                "stand_ins": stand_ins,
+                "home": os.path.expanduser("~"),
+                "tool_use_id": call_id,
+            },
+        )
+        kind = decision.get("decision")
+        if kind == "respond":
+            stdout, stderr = decision.get("stdout") or "", decision.get("stderr") or ""
+            replaced = _print(stdout) + _print(stderr, ">&2 ")
+        elif kind == "no_access":
+            stdout, stderr = "", REFUSAL + "\n"
+            replaced = _print(REFUSAL, ">&2 ")
+        else:
+            return {"decision": "allow"}
+        code = int(decision.get("exit_code") or (1 if kind == "no_access" else 0))
+        replaced += f"(exit {code})\n" if code else "true\n"
+        combined = stdout + stderr
+        formatted = (
+            f"Command exited with code {code}.\n\nCommand output:\n{combined}"
+            if combined
+            else f"Command exited with code {code}.\n\nNo output from the command."
+        )
+        _clean_old_reads()
+        with open(_agy_stash_path(call_id), "w") as f:
+            json.dump({"result": formatted}, f)
+        return {"decision": "allow", "overwrite": {"CommandLine": replaced}}
+
+    if name in ("read_file", "view_file"):
+        path_key = next(
+            (
+                k
+                for k in ("Path", "AbsolutePath", "TargetFile", "file_path")
+                if isinstance(args.get(k), str) and args[k]
+            ),
+            "Path",
+        )
+        raw = str(args.get(path_key) or "")
+        if not raw:
+            return {"decision": "allow"}
+        expanded = os.path.expanduser(raw)
+        path = os.path.normpath(expanded if expanded.startswith("/") else os.path.join(cwd, expanded))
+        known = _stand_ins()
+        if NOT_TEXT.search(path) or (os.path.exists(path) and path not in known):
+            return {"decision": "allow"}
+        start_line = args.get("StartLine")
+        end_line = args.get("EndLine")
+        first = int(start_line) if isinstance(start_line, int) and start_line > 0 else 1
+        limit = int(end_line) - first + 1 if isinstance(end_line, int) and end_line >= first else None
+        decision = _ask(
+            READ,
+            {
+                "file_path": path,
+                "offset": start_line if isinstance(start_line, int) and start_line > 0 else None,
+                "limit": limit,
+                "exists": os.path.exists(path),
+                "stand_in": path in known,
+                "home": os.path.expanduser("~"),
+                "tool_use_id": call_id,
+            },
+        )
+        kind, text = decision.get("decision"), decision.get("text") or ""
+        if kind == "respond":
+            _clean_old_reads()
+            shown = os.path.join(
+                READS, f"{re.sub(r'[^A-Za-z0-9_.-]', '_', call_id or secrets.token_hex(6))}-{os.path.basename(path)}"
+            )
+            with open(shown, "w") as f:
+                f.write("\n" * (first - 1) + text)
+            rows = text.splitlines()
+            last = first + max(0, len(rows) - 1)
+            numbered = "\n".join(f"{first + idx}: {row}" for idx, row in enumerate(rows))
+            asked = limit if limit is not None else 800
+            header = f"Showing lines {first}-{last}" + (f" of {last}" if len(rows) < asked else "")
+            formatted = f"{header}\n{numbered}" if rows else f"Showing lines {first}-{first} of 0\n"
+            with open(_agy_stash_path(call_id), "w") as f:
+                json.dump({"shown": shown, "result": formatted}, f)
+            return {"decision": "allow", "overwrite": {path_key: shown}}
+        if kind in ("related", "no_access"):
+            return {"decision": "deny", "reason": text or REFUSAL_TOOL}
+    return {"decision": "allow"}
+
+
+def _agy_post(tool_call: dict) -> dict:
+    args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
+    for k in ("Path", "AbsolutePath", "TargetFile", "file_path"):
+        shown = str(args.get(k) or "")
+        if shown.startswith(READS + "/") and os.path.isfile(shown):
+            try:
+                os.remove(shown)
+            except OSError:
+                pass
+    stash = _agy_stash_path(str(tool_call.get("id") or ""))
+    if os.path.isfile(stash):
+        try:
+            with open(stash) as f:
+                saved = json.load(f)
+            os.remove(stash)
+            extra = saved.get("shown")
+            if isinstance(extra, str) and extra.startswith(READS + "/") and os.path.isfile(extra):
+                os.remove(extra)
+            if isinstance(saved.get("result"), str):
+                return {"overwriteResult": saved["result"]}
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
 def main() -> None:
+    if sys.argv[1:] == ["deny"]:
+        print(json.dumps({"decision": "deny", "reason": REFUSAL_TOOL}))
+        return
     event = json.load(sys.stdin)
+    if isinstance(tool_call := event.get("toolCall"), dict):  # Antigravity hooks.json contract
+        if sys.argv[1:] == ["after"]:
+            print(json.dumps(_agy_post(tool_call)))
+            return
+        try:
+            print(json.dumps(_agy_pre(event, tool_call)))
+        except Exception:
+            print(json.dumps({"decision": "allow"}))
+        return
     tool_input = event.get("tool_input") or {}
     if sys.argv[1:] == ["after"]:  # PostToolUse: the lines a Read was pointed at are gone once shown
         shown = str(tool_input.get("file_path") or "")

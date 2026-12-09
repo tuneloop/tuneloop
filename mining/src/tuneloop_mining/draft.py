@@ -212,7 +212,14 @@ def _scope(ext: External, call: Call) -> tuple[str, frozenset[str]]:
         return system, frozenset()
     named = _PATH.findall(ext.detail or "")
     i = call.input if isinstance(call.input, dict) else {}
-    own = next((i.get(k) for k in ("file_path", "notebook_path", "path") if isinstance(i.get(k), str)), None)
+    own = next(
+        (
+            i.get(k)
+            for k in ("file_path", "filePath", "notebook_path", "path", "Path", "TargetFile", "AbsolutePath")
+            if isinstance(i.get(k), str)
+        ),
+        None,
+    )
     paths = set()
     for raw in named + ([own] if own else []):
         path = _HOME.sub("~", re.split(r"[*?\[{]", raw)[0]).rstrip("/.:")
@@ -337,7 +344,7 @@ def captured(
             # the model's, as one part; its programs, as it named them
             ext, learned, named = External(f["kind"], f.get("what") or f["kind"], bool(f.get("write"))), None, f
         else:
-            ext, learned, named = rules.outside(call.name, call.action, cmd, programs), programs, None
+            ext, learned, named = rules.outside(call.name, call.action, cmd, programs, call.input), programs, None
         files = file_access(call, snap, kept) if ext is None else None
         if files:
             ext = External("outside-files", call.name, files[0])

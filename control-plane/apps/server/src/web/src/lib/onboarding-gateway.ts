@@ -1,11 +1,12 @@
 import type { Draft, Vocabulary } from './api'
 import { isReady, typeOf } from './providers'
 
-export type GatewayHarness = 'claude-code' | 'codex' | 'opencode' | 'pi'
+export type GatewayHarness = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'antigravity'
 
 export interface HarnessBlock {
   label: string
   text: string
+  collapsible?: boolean
 }
 
 export interface HarnessConfig {
@@ -267,6 +268,56 @@ export function buildHarnessConfig(
           text: `export TUNELOOP_API_KEY=${key}\nopencode`,
         },
       ],
+    }
+  }
+
+  if (harness === 'antigravity') {
+    const modelsCsv = resolved.exampleModels.join(',')
+    const lines = [
+      `export AGY_LLM_GATEWAY_URL=${origin}`,
+      `export AGY_LLM_GATEWAY_API_KEY="${key}"`,
+      'export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai',
+      `export AGY_LLM_GATEWAY_MODELS="${modelsCsv}"`,
+      `export AGY_LLM_GATEWAY_TIER_PRO=${resolved.defaultModel}`,
+      `export AGY_LLM_GATEWAY_TIER_FLASH=${resolved.smallModel}`,
+      `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${resolved.smallModel}`,
+      'export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"',
+      '',
+      `agy --model ${resolved.defaultModel}`,
+    ]
+    const adminSettings = JSON.stringify(
+      {
+        gateway: {
+          url: origin,
+          apiKey: key,
+          wireProtocol: 'genai',
+          models: resolved.exampleModels,
+          tiers: {
+            pro: resolved.defaultModel,
+            flash: resolved.smallModel,
+            flashLite: resolved.smallModel,
+          },
+        },
+      },
+      null,
+      2,
+    )
+    return {
+      harness,
+      blocks: [
+        {
+          label: 'Run in your terminal for agy CLI & Antigravity IDE (or add exports to ~/.zshrc)',
+          text: lines.join('\n'),
+        },
+        {
+          label:
+            'Antigravity 2.0 desktop app — admin_settings.json (macOS: ~/Library/Application Support/Antigravity/admin_settings.json)',
+          text: adminSettings,
+          collapsible: true,
+        },
+      ],
+      footnote:
+        'Antigravity requires https:// for non-loopback gateway URLs (plain http:// is accepted only for localhost / 127.0.0.1).',
     }
   }
 

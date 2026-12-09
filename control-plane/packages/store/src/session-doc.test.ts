@@ -597,4 +597,96 @@ describe('edits', () => {
     )
     expect(edits.map((e) => e.userTurn)).toEqual([1])
   })
+
+  it('renders Antigravity edit_file, multi-edit Edits[], write_file Content, update_steps, and <SYSTEM_MESSAGE> wakeups', () => {
+    const agySingleEdit = call(
+      'c_1',
+      'edit_file',
+      'file_write',
+      { Path: 'src/lib.rs', Target: 'fn old() {}', Replacement: 'fn next() {}' },
+      { ok: true, isError: false, raw: 'Edited' },
+      { paths: ['src/lib.rs'] },
+    )
+    const agyMultiEdit = call(
+      'c_2',
+      'edit_file',
+      'file_write',
+      {
+        Path: 'src/main.rs',
+        Edits: [
+          { Target: 'a = 1', Replacement: 'a = 2' },
+          { Target: 'b = 3', Replacement: 'b = 4' },
+        ],
+      },
+      { ok: true, isError: false, raw: 'Edited 2' },
+      { paths: ['src/main.rs'] },
+    )
+    const agyWrite = call(
+      'c_3',
+      'write_file',
+      'file_write',
+      { Path: 'src/new.rs', Content: 'pub mod x;\n' },
+      { ok: true, isError: false, raw: 'Created' },
+      { paths: ['src/new.rs'] },
+    )
+    const agySteps = call(
+      'c_4',
+      'update_steps',
+      'todo',
+      {
+        steps: [
+          { title: 'Read docs', status: 'done' },
+          { title: 'Write code', status: 'in_progress' },
+          { title: 'Open PR', status: 'pending' },
+        ],
+      },
+      { ok: true, isError: false, raw: 'OK' },
+      {},
+    )
+    const sysWakeup =
+      'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T08:55:02Z sender=conv-1/task-5 priority=MESSAGE_PRIORITY_HIGH content=Task id "conv-1/task-5" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>'
+
+    const session = doc(
+      [
+        user('implement feature', 0),
+        assistant(
+          [
+            { type: 'tool_use', id: 'c_4', name: 'update_steps', input: agySteps.input },
+            { type: 'tool_use', id: 'c_1', name: 'edit_file', input: agySingleEdit.input },
+          ],
+          1,
+        ),
+        user(sysWakeup, 2),
+        assistant(
+          [
+            { type: 'tool_use', id: 'c_2', name: 'edit_file', input: agyMultiEdit.input },
+            { type: 'tool_use', id: 'c_3', name: 'write_file', input: agyWrite.input },
+          ],
+          3,
+        ),
+      ],
+      [agySteps, agySingleEdit, agyMultiEdit, agyWrite],
+    )
+
+    const t = buildTranscript(session)
+    expect(t.turns[1]!.tools[0]!.command).toBe('✓ Read docs\n▶ Write code\n○ Open PR')
+    expect(t.turns[1]!.tools[1]!.hunks).toEqual([{ del: 'fn old() {}', ins: 'fn next() {}' }])
+    expect(t.turns[2]).toMatchObject({
+      role: 'system',
+      mark: 'background_task',
+    })
+    expect(t.turns[2]!.text).toContain('Task id "conv-1/task-5" finished')
+    expect(t.turns[3]!.tools[0]!.hunks).toEqual([
+      { del: 'a = 1', ins: 'a = 2' },
+      { del: 'b = 3', ins: 'b = 4' },
+    ])
+    expect(t.turns[3]!.tools[1]!.hunks).toEqual([{ del: '', ins: 'pub mod x;\n' }])
+
+    const changes = fileChanges(session)
+    expect(changes.map((c) => [c.path, c.op, c.userTurn])).toEqual([
+      ['src/lib.rs', 'edit', 0],
+      ['src/main.rs', 'multiedit', 0],
+      ['src/new.rs', 'write', 0],
+    ])
+  })
 })

@@ -184,8 +184,8 @@ export function ImportSessions({ onImported }: { onImported?: () => void } = {})
     <div className="flex flex-col gap-4">
       <p className="text-[13.5px] leading-relaxed text-muted-fg">
         {localDocker
-          ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repositories on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
-          : `Reads Claude Code, Codex, opencode, and pi transcripts and git repositories on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
+          ? 'Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repositories on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
+          : `Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repositories on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
       </p>
 
       {clientError ? (
@@ -259,7 +259,7 @@ export function ImportSessions({ onImported }: { onImported?: () => void } = {})
               <p className="leading-relaxed">
                 Narrow with <code className="font-mono text-fg">--since 14</code> (days),{' '}
                 <code className="font-mono text-fg">--dir ~/work/repo</code>,{' '}
-                <code className="font-mono text-fg">--harness claude-code,codex</code>,{' '}
+                <code className="font-mono text-fg">--harness claude-code,codex,antigravity</code>,{' '}
                 <code className="font-mono text-fg">--limit 20</code>, or{' '}
                 <code className="font-mono text-fg">--no-repos</code> (transcripts only, without git history for
                 replay).

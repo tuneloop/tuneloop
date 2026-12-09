@@ -131,8 +131,8 @@ export function ImportStep({
         </h1>
         <p className="max-w-[680px] text-[14px] leading-relaxed text-muted-fg">
           {localDocker
-            ? 'Reads Claude Code, Codex, opencode, and pi transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
-            : `Reads Claude Code, Codex, opencode, and pi transcripts and git repos on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
+            ? 'Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.'
+            : `Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repos on your machine and uploads them to this Tuneloop instance (${window.location.origin}).`}
         </p>
       </div>
 

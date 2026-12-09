@@ -234,15 +234,43 @@ fn presented_key(parts: &Parts) -> Option<Presented> {
             dedicated_header: false,
         });
     }
-    parts
+    if let Some(value) = parts
+        .headers
+        .get("x-goog-api-key")
+        .and_then(|v| v.to_str().ok())
+    {
+        return Some(Presented {
+            key: value.trim().to_string(),
+            dedicated_header: false,
+        });
+    }
+    if let Some(value) = parts
         .headers
         .get(http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|token| Presented {
-            key: token.trim().to_string(),
+    {
+        return Some(Presented {
+            key: value.trim().to_string(),
             dedicated_header: false,
-        })
+        });
+    }
+    if parts.uri.path().starts_with("/v1beta/") {
+        if let Some(query) = parts.uri.query() {
+            for pair in query.split('&') {
+                if let Some(raw_val) = pair.strip_prefix("key=") {
+                    let trimmed = raw_val.trim();
+                    if !trimmed.is_empty() {
+                        return Some(Presented {
+                            key: trimmed.to_string(),
+                            dedicated_header: false,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 impl<S> FromRequestParts<S> for ApiKey
@@ -261,7 +289,7 @@ where
         let Some(presented) = presented_key(parts) else {
             return Err(unauthorized(
                 "missing credential: send the gateway key as `x-tuneloop-key`, `x-api-key`, \
-                 or `Authorization: Bearer`",
+                 `x-goog-api-key`, or `Authorization: Bearer`",
             ));
         };
 
@@ -538,6 +566,7 @@ mod tests {
         for (name, value) in [
             ("x-tuneloop-key", "tl_sk_one"),
             ("x-api-key", "tl_sk_one"),
+            ("x-goog-api-key", "tl_sk_one"),
             ("authorization", "Bearer tl_sk_one"),
         ] {
             let found = presented_key(&parts_with(&[(name, value)])).expect(name);

@@ -115,3 +115,18 @@ def test_a_task_prepped_before_has_none_and_keeps_claude_codes_own_memory_folder
     task = task_mod.ReplayTask("tr-x", {"cwd": "/Users/dev/p/app"}, {})
     assert instructions.placed(task, lambda sha: None, "/Users/dev") == {}
     assert instructions.memory(task) is None
+
+
+def test_antigravity_user_rules_place_global_into_effective_home_gemini_md_and_tag_named_rules_always_on():
+    task, read = kept(
+        ("/root/.gemini/GEMINI.md", "antigravity_user", "Always use worktrees.\n"),
+        ("/root/.gemini/config/rules/style.md", "antigravity_user", "Prefer terse diffs.\n"),
+    )
+    assert instructions.placed(task, read, "/Users/dev") == {
+        "/Users/dev/.gemini/GEMINI.md": "Always use worktrees.\n",
+        "/Users/dev/.gemini/config/rules/style.md": "---\ntrigger: always_on\n---\n\nPrefer terse diffs.\n",
+    }
+    assert instructions.placed(task, read, None) == {
+        "/root/.gemini/GEMINI.md": "Always use worktrees.\n",
+        "/root/.gemini/config/rules/style.md": "---\ntrigger: always_on\n---\n\nPrefer terse diffs.\n",
+    }

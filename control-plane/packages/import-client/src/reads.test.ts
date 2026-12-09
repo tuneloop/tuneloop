@@ -104,6 +104,41 @@ describe('the paths a session’s tool calls name', () => {
     expect(readsOf('opencode-raw', [content])).toEqual([`${home}/projects/oc/a.ts`])
   })
 
+  it('in Antigravity, are its PLANNER_RESPONSE tool_calls double-encoded Path and CommandLine arguments', () => {
+    const content = lines(
+      {
+        step_index: 0,
+        type: 'USER_INPUT',
+        content: `<USER_REQUEST>\ncheck ${home}/projects/prompt-only/a.ts\n</USER_REQUEST>`,
+      },
+      {
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        tool_calls: [
+          { name: 'read_file', args: { Path: JSON.stringify(`${home}/projects/agy-repo/src/lib.rs`) } },
+          { name: 'grep_search', args: { SearchPath: JSON.stringify('~/projects/agy-other') } },
+          {
+            name: 'run_command',
+            args: { CommandLine: JSON.stringify(`cargo test --manifest-path ${home}/projects/agy-cmd/Cargo.toml`) },
+          },
+        ],
+      },
+      {
+        step_index: 2,
+        type: 'GENERIC',
+        content: `Created At: 2026-12-07T00:00:00Z\nCompleted At: 2026-12-07T00:00:01Z\n${home}/projects/result-only/x.rs`,
+      },
+    )
+    expect(readsOf('antigravity-jsonl', [content]).sort()).toEqual(
+      [
+        `${home}/projects/agy-cmd/Cargo.toml`,
+        `${home}/projects/agy-other`,
+        `${home}/projects/agy-repo/src/lib.rs`,
+      ].sort(),
+    )
+  })
+
   it('are under this machine’s home folder alone', () => {
     const content = lines({
       type: 'assistant',

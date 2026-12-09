@@ -12,6 +12,7 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { buildAntigravity } from './antigravity'
 import { build } from './build'
 import type { Document } from './document'
 import { parseBundle, type SessionBundle } from './enterprise/adapters/bundle'
@@ -25,7 +26,7 @@ export { parseBundle, type SessionBundle }
  * The import's version: what the parse loop compares each stored upload against. Bump it with any change to what a
  * transcript becomes, and every upload is parsed again.
  */
-export const IMPORT_VERSION = 4 // 2: `git.start` from the transcript; 3: priced at the gateway's table; 4: repo/branch/cwd on the row
+export const IMPORT_VERSION = 4 // 2: `git.start` from the transcript; 3: priced at the gateway's table; 4: repo/branch/cwd on the row and Antigravity transcripts
 
 /** The formats an upload may name, and the harness each one is. */
 export const FORMATS = {
@@ -33,6 +34,7 @@ export const FORMATS = {
   'codex-jsonl': 'codex',
   'pi-jsonl': 'pi',
   'opencode-raw': 'opencode',
+  'antigravity-jsonl': 'antigravity',
 } as const
 
 export type Format = keyof typeof FORMATS
@@ -44,6 +46,7 @@ export function isFormat(format: string): format is Format {
 
 /** The documents a transcript bundle makes: usually one; a pi file with branches makes one per branch. */
 export async function documentsOf(format: FileFormat, bundle: SessionBundle): Promise<Document[]> {
+  if (format === 'antigravity-jsonl') return buildAntigravity(bundle)
   const dir = await mkdtemp(join(tmpdir(), 'cp-import-'))
   try {
     const paths: string[] = []

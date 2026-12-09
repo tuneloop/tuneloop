@@ -307,6 +307,21 @@ impl Demands {
     /// over; this is the fourth reader, not a fifth parse.
     pub fn of(body: &Value) -> Self {
         let output_config = body.get("output_config");
+        let gen_config = body
+            .get("generationConfig")
+            .or_else(|| body.get("generation_config"));
+        let gemini_structured = gen_config.is_some_and(|gc| {
+            gc.get("responseSchema").is_some()
+                || gc.get("response_schema").is_some()
+                || gc.get("responseJsonSchema").is_some()
+                || gc.get("response_json_schema").is_some()
+                || gc
+                    .get("responseMimeType")
+                    .or_else(|| gc.get("response_mime_type"))
+                    .and_then(Value::as_str)
+                    == Some("application/json")
+        });
+        let gemini_effort = crate::gemini::effort_from_gemini(body);
         Demands {
             adaptive_thinking: body
                 .get("thinking")
@@ -316,15 +331,21 @@ impl Demands {
             effort: output_config
                 .and_then(|config| config.get("effort"))
                 .and_then(Value::as_str)
-                .and_then(Effort::from_label),
+                .and_then(Effort::from_label)
+                .or(gemini_effort),
             structured_output: output_config
                 .and_then(|config| config.get("format"))
-                .is_some(),
+                .is_some()
+                || gemini_structured,
             mid_conversation_system: mid_conversation_system(body),
             hosted_search: body
                 .get("tools")
                 .and_then(Value::as_array)
-                .is_some_and(|tools| tools.iter().any(is_hosted_search)),
+                .is_some_and(|tools| {
+                    tools
+                        .iter()
+                        .any(|t| is_hosted_search(t) || crate::gemini::tool_has_google_search(t))
+                }),
             web_search_max_uses: body
                 .get("tools")
                 .and_then(Value::as_array)
@@ -333,9 +354,15 @@ impl Demands {
                         .iter()
                         .any(|tool| is_hosted_search(tool) && tool.get("max_uses").is_some())
                 }),
-            image_input: carries_an_image(body),
+            image_input: carries_an_image(body) || crate::gemini::contents_carry_image(body),
             system_splits_a_tool_pair: system_splits_a_tool_pair(body),
-            max_tokens: body.get("max_tokens").and_then(Value::as_u64),
+            max_tokens: body.get("max_tokens").and_then(Value::as_u64).or_else(|| {
+                gen_config.and_then(|gc| {
+                    gc.get("maxOutputTokens")
+                        .or_else(|| gc.get("max_output_tokens"))
+                        .and_then(Value::as_u64)
+                })
+            }),
             // Not in the body. See the field.
             context_tokens: 0,
         }
@@ -574,10 +601,14 @@ impl Capabilities {
         (declines(self.supports_adaptive_thinking)
             && memchr::memmem::find(body, b"\"adaptive\"").is_some())
             || ((declines(self.supports_effort) || self.reasoning_effort_levels.is_some())
-                && memchr::memmem::find(body, b"\"effort\"").is_some())
+                && (memchr::memmem::find(body, b"\"effort\"").is_some()
+                    || memchr::memmem::find(body, b"thinkingLevel").is_some()
+                    || memchr::memmem::find(body, b"thinking_level").is_some()))
             || (declines(self.supports_mid_conversation_system) && has_system_value(body))
             || (declines(self.supports_hosted_search)
-                && memchr::memmem::find(body, b"web_search").is_some())
+                && (memchr::memmem::find(body, b"web_search").is_some()
+                    || memchr::memmem::find(body, b"googleSearch").is_some()
+                    || memchr::memmem::find(body, b"google_search").is_some()))
             || (declines(self.supports_web_search_max_uses)
                 && memchr::memmem::find(body, b"\"max_uses\"").is_some())
     }
@@ -600,7 +631,7 @@ impl Capabilities {
         let slot = match wire {
             Wire::OpenaiChatCompletions => body.get_mut("reasoning_effort")?,
             Wire::OpenaiResponses => body.get_mut("reasoning")?.get_mut("effort")?,
-            Wire::AnthropicMessages => return None,
+            Wire::AnthropicMessages | Wire::GeminiGenerateContent => return None,
         };
         let wanted = Effort::from_label(slot.as_str()?)?;
         if levels.contains(&wanted) {
@@ -609,6 +640,87 @@ impl Capabilities {
         let label = self.rung_for(wanted)?.as_str();
         *slot = Value::String(label.to_string());
         Some(format!("clamp_effort:{label}"))
+    }
+
+    /// Move a Gemini `generationConfig.thinkingConfig.thinkingLevel` to a rung
+    /// this model declares, and strip `googleSearch` if hosted search is
+    /// declined.
+    pub fn remedy_gemini(&self, body: &mut Value) -> Vec<String> {
+        let mut applied = Vec::new();
+        if self.supports_hosted_search == Some(false) {
+            if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+                let before = tools.len();
+                tools.retain(|tool| {
+                    if let Some(obj) = tool.as_object() {
+                        let only_search = crate::gemini::tool_has_google_search(tool)
+                            && obj.get("functionDeclarations").is_none()
+                            && obj.get("function_declarations").is_none();
+                        !only_search
+                    } else {
+                        true
+                    }
+                });
+                for tool in tools.iter_mut() {
+                    if let Some(obj) = tool.as_object_mut() {
+                        for key in [
+                            "googleSearch",
+                            "google_search",
+                            "googleSearchRetrieval",
+                            "google_search_retrieval",
+                        ] {
+                            if obj.remove(key).is_some()
+                                && !applied.iter().any(|a| a == "drop_hosted_search")
+                            {
+                                applied.push("drop_hosted_search".to_string());
+                            }
+                        }
+                    }
+                }
+                if tools.len() < before && !applied.iter().any(|a| a == "drop_hosted_search") {
+                    applied.push("drop_hosted_search".to_string());
+                }
+            }
+        }
+        if let Some(levels) = &self.reasoning_effort_levels {
+            let gc_key = if body.get("generationConfig").is_some() {
+                "generationConfig"
+            } else {
+                "generation_config"
+            };
+            let tc = body.get_mut(gc_key).and_then(|gc| {
+                let tc_key = if gc.get("thinkingConfig").is_some() {
+                    "thinkingConfig"
+                } else {
+                    "thinking_config"
+                };
+                gc.get_mut(tc_key)
+            });
+            if let Some(tc) = tc {
+                let key = if tc.get("thinkingLevel").is_some() {
+                    Some("thinkingLevel")
+                } else if tc.get("thinking_level").is_some() {
+                    Some("thinking_level")
+                } else {
+                    None
+                };
+                if let Some(key) = key {
+                    if let Some(wanted) = tc
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .and_then(crate::gemini::effort_from_thinking_level)
+                    {
+                        if !levels.contains(&wanted) {
+                            if let Some(rung) = self.rung_for(wanted) {
+                                tc[key] =
+                                    Value::String(crate::gemini::thinking_level_for(rung).into());
+                                applied.push(format!("clamp_effort:{}", rung.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        applied
     }
 
     /// Whether [`LONG_CONTEXT_BETA`] must come off before this model sees it.
@@ -1974,5 +2086,53 @@ mod tests {
 
         assert!(capabilities.serves(&small));
         assert!(capabilities.declines_long_context());
+    }
+
+    #[test]
+    fn gemini_demands_and_remedies_cover_thinking_level_google_search_and_images() {
+        let req = json!({
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    {"text": "search and inspect"},
+                    {"inlineData": {"mimeType": "image/jpeg", "data": "/9j/4AAQ"}}
+                ]
+            }],
+            "tools": [
+                {"functionDeclarations": [{"name": "read_file"}]},
+                {"googleSearch": {}}
+            ],
+            "generationConfig": {
+                "maxOutputTokens": 16000,
+                "thinkingConfig": {"thinkingLevel": "XHIGH", "includeThoughts": true}
+            }
+        });
+        let demands = Demands::of(&req);
+        assert_eq!(demands.effort, Some(Effort::XHigh));
+        assert!(demands.hosted_search);
+        assert!(demands.image_input);
+        assert_eq!(demands.max_tokens, Some(16000));
+
+        let caps = Capabilities {
+            supports_hosted_search: Some(false),
+            reasoning_effort_levels: Some(vec![Effort::Low, Effort::Medium, Effort::High]),
+            ..Capabilities::default()
+        };
+        assert!(caps.may_need_remedy(&serde_json::to_vec(&req).unwrap()));
+        let mut reshaped = req.clone();
+        let applied = caps.remedy_gemini(&mut reshaped);
+        assert!(
+            applied.contains(&"drop_hosted_search".to_string()),
+            "{applied:?}"
+        );
+        assert!(
+            applied.contains(&"clamp_effort:high".to_string()),
+            "{applied:?}"
+        );
+        assert_eq!(
+            reshaped["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            json!("HIGH")
+        );
+        assert_eq!(reshaped["tools"].as_array().unwrap().len(), 1);
     }
 }

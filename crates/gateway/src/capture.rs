@@ -352,6 +352,38 @@ impl InFlight {
         partition(&self.org_id, &self.lineage, self.routing_draft.is_some())
     }
 
+    /// Derive Antigravity harness identity and lineage (`session_id`,
+    /// `agent_id`) from a parsed Gemini `GenerateContentRequest` body when the
+    /// inbound headers did not already supply them.
+    pub fn enrich_from_gemini_value(&mut self, value: &serde_json::Value) {
+        if self.wire != Wire::GeminiGenerateContent {
+            return;
+        }
+        if tuneloop_core::gemini::is_antigravity_body(value)
+            && self
+                .harness
+                .as_deref()
+                .is_none_or(|h| tuneloop_core::session::source_of(Some(h)) != "antigravity")
+        {
+            self.harness = Some("antigravity".to_string());
+        }
+        if self.lineage.is_anonymous() {
+            if let Some(mut derived) = Lineage::from_gemini_body(value) {
+                subagent_parents().resolve(&self.org_id, &mut derived);
+                self.lineage = derived;
+            }
+        }
+    }
+
+    pub fn enrich_from_gemini_bytes(&mut self) {
+        if self.wire != Wire::GeminiGenerateContent {
+            return;
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&self.request_body) {
+            self.enrich_from_gemini_value(&value);
+        }
+    }
+
     pub fn begin(
         org_id: &str,
         key_id: &str,
@@ -739,7 +771,8 @@ async fn run(
     // request path because the body is already parsed here for `Shape`, so it
     // costs a live request nothing. See `crate::shadow`.
     let shadow = crate::shadow::RoutingShadow::new(prefix_table, pin_table);
-    while let Some(captured) = rx.recv().await {
+    while let Some(mut captured) = rx.recv().await {
+        captured.in_flight.enrich_from_gemini_bytes();
         let mut record = build_record(&captured);
         mark_health(
             // Off the record, not off a gateway key: this runs detached, after
@@ -932,6 +965,8 @@ fn summarize(in_flight: &InFlight, body: &[u8]) -> StreamSummary {
         (Wire::OpenaiChatCompletions, true) => openai::summarize_chat_sse(body),
         (Wire::OpenaiResponses, false) => openai::summarize_responses_json(body),
         (Wire::OpenaiChatCompletions, false) => openai::summarize_chat_json(body),
+        (Wire::GeminiGenerateContent, true) => tuneloop_core::gemini::summarize_gemini_sse(body),
+        (Wire::GeminiGenerateContent, false) => tuneloop_core::gemini::summarize_gemini_json(body),
         (Wire::AnthropicMessages, false) => {
             let parsed: Option<serde_json::Value> = serde_json::from_slice(body).ok();
             StreamSummary {
@@ -976,6 +1011,36 @@ fn really_aborted(captured: &Captured, stop_reason: &Option<String>) -> bool {
 /// that will eventually not. Both assemblers leave these `None` — which is not
 /// a derivation and so cannot drift — and the single derivation lives at the
 /// one call site both shapes pass through.
+fn subagent_parents() -> &'static tuneloop_core::lineage::SubagentParents {
+    static PARENTS: std::sync::OnceLock<tuneloop_core::lineage::SubagentParents> =
+        std::sync::OnceLock::new();
+    PARENTS.get_or_init(tuneloop_core::lineage::SubagentParents::new)
+}
+
+#[cfg(test)]
+pub(crate) fn build_record_for_test(captured: &Captured) -> CaptureRecord {
+    let mut enriched = Captured {
+        in_flight: captured.in_flight.clone(),
+        status: captured.status,
+        error_kind: captured.error_kind.clone(),
+        stream_failure_status: captured.stream_failure_status,
+        upstream_request_id: captured.upstream_request_id.clone(),
+        response_body: captured.response_body.clone(),
+        response_headers: captured.response_headers.clone(),
+        response_truncated: captured.response_truncated,
+        ttft_ms: captured.ttft_ms,
+        duration_ms: captured.duration_ms,
+        dispatch_ms: captured.dispatch_ms,
+        upstream_ttft_ms: captured.upstream_ttft_ms,
+        classifier_ms: captured.classifier_ms,
+        failover_ms: captured.failover_ms,
+        first_byte_at_ms: captured.first_byte_at_ms,
+        client_aborted: captured.client_aborted,
+    };
+    enriched.in_flight.enrich_from_gemini_bytes();
+    build_record(&enriched)
+}
+
 fn build_record(captured: &Captured) -> CaptureRecord {
     let mut record = assemble(captured);
     let in_flight = &captured.in_flight;

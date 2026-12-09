@@ -15,7 +15,7 @@
 
 use serde_json::Value;
 
-use super::{messages, responses, Item, RebuildError, Turn};
+use super::{gemini, messages, responses, Item, RebuildError, Turn};
 use crate::config::Wire;
 use crate::eventstream::{transcode, EventStreamDecoder};
 use crate::translate::{self, Encoder, Translation, Upstream};
@@ -38,10 +38,15 @@ pub fn reply(turn: &Turn) -> Result<Option<Reply>, RebuildError> {
         wire: turn.wire.clone(),
         transport: turn.transport.clone(),
     };
-    // Messages and Responses: the formats the gateway takes requests in.
+    // Messages, Responses, and Gemini v1beta: the formats the gateway takes requests in.
     let client = turn
         .client()
-        .filter(|wire| *wire != Wire::OpenaiChatCompletions)
+        .filter(|wire| {
+            matches!(
+                wire,
+                Wire::AnthropicMessages | Wire::OpenaiResponses | Wire::GeminiGenerateContent
+            )
+        })
         .ok_or_else(unsupported)?;
     if !matches!(turn.transport.as_str(), "http" | "bedrock") {
         return Err(unsupported());
@@ -71,6 +76,9 @@ pub fn reply(turn: &Turn) -> Result<Option<Reply>, RebuildError> {
     if client == Wire::OpenaiResponses {
         return Ok(responses_reply(&body));
     }
+    if client == Wire::GeminiGenerateContent {
+        return Ok(gemini_reply(turn, &body));
+    }
     let Some(message) = anthropic_message(&body) else {
         return Ok(None);
     };
@@ -99,9 +107,35 @@ fn responses_reply(body: &[u8]) -> Option<Reply> {
     })
 }
 
+fn gemini_reply(turn: &Turn, body: &[u8]) -> Option<Reply> {
+    let trimmed = body.trim_ascii_start();
+    let response = if trimmed.starts_with(b"event:") || trimmed.starts_with(b"data:") {
+        crate::fold::gemini_response(trimmed)?
+    } else {
+        serde_json::from_slice::<Value>(trimmed).ok()?
+    };
+    let turn_idx = gemini::request_contents_len(&turn.request_body);
+    let item = gemini::reply_item(&response, turn_idx)?;
+    let model = response
+        .get("modelVersion")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| (!turn.model_upstream.is_empty()).then(|| turn.model_upstream.clone()));
+    let id = response
+        .get("responseId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(Reply { item, id, model })
+}
+
 /// The format a stored body is in, read from its first event.
 fn wire_of(body: &[u8]) -> Option<Wire> {
     let first = payloads(body).next()?;
+    if first.get("candidates").is_some() || first.get("usageMetadata").is_some() {
+        return Some(Wire::GeminiGenerateContent);
+    }
     if first.get("choices").is_some() {
         return Some(Wire::OpenaiChatCompletions);
     }

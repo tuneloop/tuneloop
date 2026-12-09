@@ -20,12 +20,14 @@
 //! Formats sit below the layers ([`messages`]), so the reader and the decoder
 //! for one format share one conversion.
 
+pub mod antigravity;
 mod assemble;
 mod attachment;
 pub mod claude_code;
 pub mod codex;
 mod decode;
 mod exec;
+mod gemini;
 pub mod git;
 pub mod imported;
 mod messages;
@@ -98,7 +100,7 @@ impl Turn {
                 .as_deref()
                 .and_then(HarnessPrompt::parse)
                 .is_none_or(HarnessPrompt::is_side_call);
-        !side_call && !self.path.ends_with("/count_tokens")
+        !side_call && !self.path.ends_with("/count_tokens") && !self.path.ends_with(":countTokens")
     }
 
     /// The format the client sent, from the path the gateway routed it on.
@@ -108,6 +110,9 @@ impl Turn {
         match self.path.as_str() {
             "/v1/messages" => Some(Wire::AnthropicMessages),
             "/v1/responses" => Some(Wire::OpenaiResponses),
+            path if crate::gemini::parse_model_action(path).is_some() => {
+                Some(Wire::GeminiGenerateContent)
+            }
             _ => wire_named(&self.inbound_protocol),
         }
     }
@@ -168,6 +173,7 @@ fn wire_named(name: &str) -> Option<Wire> {
         "anthropic" | "anthropic_messages" => Some(Wire::AnthropicMessages),
         "openai_responses" => Some(Wire::OpenaiResponses),
         "openai_chat_completions" => Some(Wire::OpenaiChatCompletions),
+        "gemini_generate_content" => Some(Wire::GeminiGenerateContent),
         _ => None,
     }
 }
@@ -182,6 +188,14 @@ pub fn source_of(harness: Option<&str>) -> String {
         Some("claude-cli") => "claude-code".to_string(),
         // `codex-tui`, `codex_exec`: every Codex front end, one transcript shape.
         Some(name) if name.starts_with("codex") => "codex".to_string(),
+        Some(name)
+            if name.eq_ignore_ascii_case("antigravity")
+                || name.eq_ignore_ascii_case("agy")
+                || name.to_ascii_lowercase().starts_with("antigravity-")
+                || name.to_ascii_lowercase().starts_with("agy-") =>
+        {
+            "antigravity".to_string()
+        }
         Some(name) => name.to_string(),
         None => "unknown".to_string(),
     }

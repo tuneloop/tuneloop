@@ -365,6 +365,7 @@ fn extract_with<'a>(
         Wire::AnthropicMessages => pieces_anthropic(body),
         Wire::OpenaiResponses => pieces_responses(body),
         Wire::OpenaiChatCompletions => pieces_chat(body),
+        Wire::GeminiGenerateContent => pieces_gemini(body),
     };
 
     let mut turns = fold(pieces);
@@ -644,6 +645,84 @@ fn pieces_chat(body: &Value) -> Vec<Piece> {
             }
             Some("tool") => pieces.push(Piece::Result(result_text(message.get("content")))),
             _ => {}
+        }
+    }
+    pieces
+}
+
+/// The `gemini_generate_content` body (`contents` with `user` and `model` roles).
+fn pieces_gemini(body: &Value) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let Some(contents) = body.get("contents").and_then(Value::as_array) else {
+        return pieces;
+    };
+    let conv_id = crate::gemini::antigravity_conversation_id(body);
+    let is_subagent =
+        crate::gemini::antigravity_subagent_parent_id(body, conv_id.as_deref()).is_some();
+    for (turn_idx, turn) in contents.iter().enumerate() {
+        let role = turn.get("role").and_then(Value::as_str).unwrap_or("user");
+        let Some(parts) = turn.get("parts").and_then(Value::as_array) else {
+            continue;
+        };
+        if role == "model" {
+            let mut said = String::new();
+            for part in parts {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if !said.is_empty() && !text.is_empty() {
+                        said.push('\n');
+                    }
+                    said.push_str(text);
+                }
+                if let Some(call) = part
+                    .get("functionCall")
+                    .or_else(|| part.get("function_call"))
+                {
+                    if let Some(name) = call.get("name").and_then(Value::as_str) {
+                        pieces.push(Piece::Tool {
+                            name: name.to_string(),
+                            input: input_text(call.get("args")),
+                        });
+                    }
+                }
+            }
+            if !said.is_empty() {
+                pieces.push(Piece::Assistant(said));
+            }
+        } else {
+            let mut ask_texts = Vec::new();
+            for part in parts {
+                if let Some(resp) = part
+                    .get("functionResponse")
+                    .or_else(|| part.get("function_response"))
+                {
+                    pieces.push(Piece::Result(result_text(resp.get("response"))));
+                } else if let Some(text) = part.get("text").and_then(Value::as_str) {
+                    if let Some(unwrapped) = crate::gemini::unwrap_user_request(text) {
+                        if !unwrapped.trim().is_empty() {
+                            ask_texts.push(unwrapped);
+                        }
+                    } else if turn_idx == 0 && is_subagent {
+                        if let Some(briefing) = crate::gemini::unwrap_subagent_briefing(text) {
+                            if !briefing.trim().is_empty() {
+                                ask_texts.push(briefing);
+                            }
+                        }
+                    } else if !text.contains("<SYSTEM_MESSAGE>")
+                        && !text.trim_start().starts_with("<CONTEXT_SUMMARY>")
+                    {
+                        let cleaned = strip_reminders(text);
+                        if !cleaned.trim().is_empty() {
+                            ask_texts.push(cleaned);
+                        }
+                    }
+                }
+            }
+            if !ask_texts.is_empty() {
+                pieces.push(Piece::Ask(ask_texts.join("\n")));
+            }
         }
     }
     pieces
@@ -1685,6 +1764,12 @@ impl Endpoint {
                     Protocol::Chat,
                     format!("{base}{}", strip_prefix(resolved, "/v1/chat/completions")),
                 ),
+                (_, Wire::GeminiGenerateContent) => {
+                    return Err(unsupported(
+                        "classifier calls do not run over gemini_generate_content; use a model \
+                         served over anthropic_messages, openai_responses, or openai_chat_completions",
+                    ))
+                }
             },
         };
 
@@ -3767,5 +3852,24 @@ mod tests {
         let names: Vec<&str> = call.headers.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["content-type", "x-api-key", "anthropic-version"]);
         assert_eq!(call.secret_header, None);
+    }
+
+    #[test]
+    fn antigravity_subagent_opening_briefing_is_extracted_as_an_ask() {
+        let body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{"text": "<user_information>\nConversation ID: sub-1\n</user_information>"}]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Audit the payment migrations\n</SYSTEM_MESSAGE>"
+                }]
+            }]
+        });
+        let extracted = extract_so_far(Wire::GeminiGenerateContent, |_| None, &body)
+            .expect("subagent opening briefing extracts as an ask");
+        assert_eq!(extracted.turns.len(), 1);
+        assert_eq!(extracted.turns[0].user_text, "Audit the payment migrations");
     }
 }

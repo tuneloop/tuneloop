@@ -1014,7 +1014,7 @@ export const artifacts = {
 // What a study's runs share with the server's `packages/store/src/replay.ts`
 // and the mining service's `replay/cell.py`.
 
-export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi'
+export type Harness = 'claude-code' | 'codex' | 'opencode' | 'pi' | 'antigravity'
 export type Effort = 'low' | 'medium' | 'high'
 
 /** A published signal a study's rule can match: an `llm` one with its declared values. */

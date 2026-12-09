@@ -141,16 +141,20 @@ pub enum Wire {
     /// conversion to or from it exists — Codex dropped support for it in
     /// v0.153.4, so nothing we serve needs one yet.
     OpenaiChatCompletions,
+    /// Google's native Gemini `v1beta` (`generateContent` /
+    /// `streamGenerateContent`) API. What Antigravity sends.
+    GeminiGenerateContent,
 }
 
 impl Wire {
     /// Every format this gateway understands, for the control plane's provider
     /// form. A dropdown built from a list in the other language is a list that
     /// silently misses the next format added here.
-    pub const ALL: [Wire; 3] = [
+    pub const ALL: [Wire; 4] = [
         Wire::AnthropicMessages,
         Wire::OpenaiResponses,
         Wire::OpenaiChatCompletions,
+        Wire::GeminiGenerateContent,
     ];
 
     /// Which vendor's price list a provider serving this format bills against.
@@ -163,6 +167,7 @@ impl Wire {
         match self {
             Wire::AnthropicMessages => "anthropic",
             Wire::OpenaiResponses | Wire::OpenaiChatCompletions => "openai",
+            Wire::GeminiGenerateContent => "gemini",
         }
     }
 
@@ -177,11 +182,15 @@ impl Wire {
     /// `None` for the catch-all, where we forwarded something without knowing
     /// its shape and still do not.
     pub fn of_path(path: &str) -> Option<Wire> {
-        match path.split('?').next().unwrap_or(path).trim_end_matches('/') {
+        let stripped = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+        match stripped {
             // `count_tokens` carries the same body shape as the call it prices.
             "/v1/messages" | "/v1/messages/count_tokens" => Some(Wire::AnthropicMessages),
             "/v1/responses" => Some(Wire::OpenaiResponses),
             "/v1/chat/completions" => Some(Wire::OpenaiChatCompletions),
+            _ if crate::gemini::parse_model_action(stripped).is_some() => {
+                Some(Wire::GeminiGenerateContent)
+            }
             _ => None,
         }
     }
@@ -192,6 +201,7 @@ impl Wire {
             Wire::AnthropicMessages => "anthropic_messages",
             Wire::OpenaiResponses => "openai_responses",
             Wire::OpenaiChatCompletions => "openai_chat_completions",
+            Wire::GeminiGenerateContent => "gemini_generate_content",
         }
     }
 }

@@ -128,7 +128,7 @@ pub enum Anchoring {
 pub fn anchoring(wire: Wire) -> Anchoring {
     match wire {
         Wire::AnthropicMessages => Anchoring::Declared,
-        Wire::OpenaiResponses => Anchoring::Implicit,
+        Wire::OpenaiResponses | Wire::GeminiGenerateContent => Anchoring::Implicit,
         // Relayed and recorded, never routed: nothing we serve sends one.
         Wire::OpenaiChatCompletions => Anchoring::Declared,
     }
@@ -954,6 +954,7 @@ fn segments(value: &serde_json::Value, wire: Wire) -> Vec<Block<'_>> {
     let (system_key, conversation_key) = match wire {
         Wire::AnthropicMessages => ("system", "messages"),
         Wire::OpenaiResponses => ("instructions", "input"),
+        Wire::GeminiGenerateContent => ("systemInstruction", "contents"),
         // Relayed and recorded, never routed: nothing we serve sends one.
         Wire::OpenaiChatCompletions => return Vec::new(),
     };

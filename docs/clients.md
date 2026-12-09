@@ -3,9 +3,10 @@
 Which coding agents the gateway serves, what each sends, and what the gateway
 does with it. Configuration is in [deploy/CONNECT.md](../deploy/CONNECT.md).
 
-Supported: Claude Code, Codex, opencode and pi, on the Anthropic Messages and
-OpenAI Responses APIs. Chat completions from a client is not supported, and
-Hermes is not yet (TBD.md, Clients).
+Supported: Claude Code, Codex, opencode, pi, and Google Antigravity (`agy` CLI,
+Antigravity IDE, and Antigravity 2.0), on the Anthropic Messages, OpenAI
+Responses, and Google GenAI (`v1beta`) APIs. Chat completions from a client is
+not supported, and Hermes is not yet (TBD.md, Clients).
 
 ## 1. Formats
 
@@ -15,14 +16,17 @@ Hermes is not yet (TBD.md, Clients).
 | Codex | OpenAI Responses | fixed (`wire_api = "responses"` is the only value) |
 | opencode | Messages with `@ai-sdk/anthropic` (recommended), Responses with `@ai-sdk/openai` | the provider's `npm` package |
 | pi | Messages with `api: "anthropic-messages"` (recommended), Responses with `openai-responses` | `api` per provider |
+| Antigravity | Google GenAI `v1beta` (`AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`) | `AGY_LLM_GATEWAY_*` or `admin_settings.json` |
 
-Each model has one upstream format, and the gateway converts between them
-(`translate::adapter_exists`):
+Each model has one upstream format (plus `other_wires` where a host serves two
+natively, such as Gemini's native `v1beta` alongside `/v1beta/openai`), and the
+gateway converts between them (`translate::adapter_exists`):
 
-| Client sends ↓ / model takes → | Anthropic | Responses | Chat completions |
-|---|---|---|---|
-| Anthropic Messages | relayed | converted | converted |
-| OpenAI Responses | converted | relayed | converted |
+| Client sends ↓ / model takes → | Anthropic | Responses | Chat completions | Gemini `v1beta` (`other_wires`) |
+|---|---|---|---|---|
+| Anthropic Messages | relayed | converted | converted | converted via Chat completions |
+| OpenAI Responses | converted | relayed | converted | converted via Chat completions |
+| Gemini `v1beta` (`genai`) | converted | converted | converted | relayed |
 
 So both client formats reach every model. Messages is recommended for opencode
 and pi because it is the format turn detection, remedies and prompt caching are
@@ -53,6 +57,7 @@ has to name its session. `lineage.rs` reads:
 | Codex | `session_id` in `x-codex-turn-metadata` | `thread_id` in the same, for a subagent |
 | opencode | `x-session-id` / `x-session-affinity` (`ses_…`) | none: a Task subagent is its own session |
 | pi | `x-session-affinity` on Messages (needs `sendSessionAffinityHeaders`), `session_id` on Responses | none: pi has no subagents |
+| Antigravity | `x-aicode-trajectory-id`, or `Conversation ID` in `<user_information>` (linked to parent `sender=` for subagents) | subagent's own `Conversation ID` when `contents[0]` is a `<SYSTEM_MESSAGE>` from a parent conversation |
 
 Each id is stable across the client's resume and distinct per session. A request
 that names no session has no pin at all ([auto-routing.md](auto-routing.md),
@@ -74,6 +79,10 @@ instructions and tools into it, which is the same value for every session.
 | Codex | a subagent's result returned to the waiting parent (`<subagent_notification>`) | continuation of the parent's turn |
 | opencode | title, sent to `small_model` | `conversation_title` |
 | pi | compaction: history summary and split-turn summary | `conversation_summary` |
+| Antigravity | `PolicyGuardian` command safety / destruction auditor | `security_monitor` |
+| Antigravity | conversation title / summary generation | `conversation_title` |
+| Antigravity | context compaction (`<CONTEXT_SUMMARY>`) | `conversation_summary` |
+| Antigravity | background command, timer, or subagent `<SYSTEM_MESSAGE>` wakeup | `background_event`, which serves on the turn's model as a continuation does |
 
 pi's compaction calls drop the session header, so they route on their own by
 rule, with no pin read or written.

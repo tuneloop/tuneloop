@@ -307,4 +307,38 @@ describe('buildHarnessConfig', () => {
     expect(sub.footnote).toContain('~/.claude/settings.json')
     expect(sub.footnote).toContain('Claude Pro/Max')
   })
+
+  it('builds Antigravity AGY_LLM_GATEWAY_* shell exports and collapsible admin_settings.json desktop snippet', () => {
+    const draft = makeDraft(
+      [
+        makeProvider({
+          id: 'p1',
+          providerType: 'anthropic-platform',
+          providerKey: 'anthropic',
+          credentialSet: true,
+          models: modelRows(['claude-sonnet-5', 'claude-haiku-4-5']),
+        }),
+      ],
+      true,
+    )
+    const agy = buildHarnessConfig('antigravity', {
+      gatewayOrigin: 'https://gateway.tuneloop.io/',
+      apiKey: 'tl_sk_agy',
+      draft,
+      vocabulary: VOCAB,
+    })
+    expect(agy.blocks).toHaveLength(2)
+    expect(agy.blocks[0]!.collapsible).toBeFalsy()
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_URL=https://gateway.tuneloop.io')
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_API_KEY="tl_sk_agy"')
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai')
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto')
+    expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"')
+
+    expect(agy.blocks[1]!.collapsible).toBe(true)
+    expect(agy.blocks[1]!.label).toContain('admin_settings.json')
+    const adminJson = JSON.parse(agy.blocks[1]!.text) as { gateway: Record<string, unknown> }
+    expect(adminJson.gateway.url).toBe('https://gateway.tuneloop.io')
+    expect(adminJson.gateway.wireProtocol).toBe('genai')
+  })
 })

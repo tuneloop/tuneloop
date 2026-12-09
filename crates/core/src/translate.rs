@@ -80,6 +80,9 @@ pub fn adapter_exists(from: Wire, to: Wire) -> bool {
             | (Wire::AnthropicMessages, Wire::OpenaiResponses)
             | (Wire::AnthropicMessages, Wire::OpenaiChatCompletions)
             | (Wire::OpenaiResponses, Wire::OpenaiChatCompletions)
+            | (Wire::GeminiGenerateContent, Wire::AnthropicMessages)
+            | (Wire::GeminiGenerateContent, Wire::OpenaiResponses)
+            | (Wire::GeminiGenerateContent, Wire::OpenaiChatCompletions)
     )
 }
 
@@ -106,6 +109,15 @@ pub fn request(
         (Wire::OpenaiResponses, Wire::OpenaiChatCompletions) => {
             responses_to_chat_completions(body, &upstream.model)
         }
+        (Wire::GeminiGenerateContent, Wire::AnthropicMessages) => {
+            crate::translate_gemini::gemini_to_anthropic(body, upstream)
+        }
+        (Wire::GeminiGenerateContent, Wire::OpenaiResponses) => {
+            crate::translate_gemini::gemini_to_responses(body, upstream)
+        }
+        (Wire::GeminiGenerateContent, Wire::OpenaiChatCompletions) => {
+            crate::translate_gemini::gemini_to_chat_completions(body, &upstream.model)
+        }
         (from, to) => Err(TranslateError::Unsupported { from, to }),
     }
 }
@@ -116,12 +128,13 @@ pub fn upstream_path(to: Wire) -> &'static str {
         Wire::AnthropicMessages => "/v1/messages",
         Wire::OpenaiResponses => "/v1/responses",
         Wire::OpenaiChatCompletions => "/v1/chat/completions",
+        Wire::GeminiGenerateContent => "/v1beta/models",
     }
 }
 
 /// Anthropic requires `max_tokens`; the Responses API has no equivalent field
 /// and Codex sends none. Generous enough not to truncate a real coding turn.
-const DEFAULT_MAX_TOKENS: u64 = 32000;
+pub(crate) const DEFAULT_MAX_TOKENS: u64 = 32000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TranslateError {
@@ -689,7 +702,7 @@ fn found_tool_names(tools: Option<&Value>) -> Vec<&str> {
 /// cannot drift apart.
 pub(crate) const CUSTOM_TOOL_FIELD: &str = "input";
 
-fn note_once(field: &str, dropped: &mut Vec<String>) {
+pub(crate) fn note_once(field: &str, dropped: &mut Vec<String>) {
     if !dropped.iter().any(|seen| seen == field) {
         dropped.push(field.to_string());
     }
@@ -814,7 +827,7 @@ const ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
 /// conversation so far, which is the prefix the *next* turn will replay.
 /// Client-set breakpoints are counted first and never rewritten -- only spare
 /// capacity is used, because exceeding four is a 400 rather than a degradation.
-fn mark_anthropic_cache_points(out: &mut Map<String, Value>) {
+pub(crate) fn mark_anthropic_cache_points(out: &mut Map<String, Value>) {
     let mut spare = ANTHROPIC_CACHE_BREAKPOINTS.saturating_sub(anthropic_breakpoints(out));
     if spare == 0 {
         return;
@@ -1545,6 +1558,7 @@ pub enum Encoder {
     ToAnthropic(Box<AnthropicEncoder>),
     ChatToAnthropic(Box<ChatEncoder>),
     ChatToResponses(Box<ResponsesEncoder>),
+    ToGemini(Box<crate::translate_gemini::GeminiEncoder>),
 }
 
 impl Encoder {
@@ -1595,6 +1609,19 @@ impl Encoder {
                     client_tools,
                 ))))
             }
+            // A Gemini `v1beta` client reading an Anthropic, Responses, or Chat upstream.
+            (
+                Wire::GeminiGenerateContent,
+                to
+                @ (Wire::AnthropicMessages | Wire::OpenaiResponses | Wire::OpenaiChatCompletions),
+            ) => Some(Encoder::ToGemini(Box::new(
+                crate::translate_gemini::GeminiEncoder::new(
+                    to,
+                    model,
+                    format!("resp_{id}"),
+                    upstream.clone(),
+                ),
+            ))),
             _ => None,
         }
     }
@@ -1605,6 +1632,7 @@ impl Encoder {
             Encoder::ToAnthropic(e) => e.push(event),
             Encoder::ChatToAnthropic(e) => e.push(event),
             Encoder::ChatToResponses(e) => e.push_chat(event),
+            Encoder::ToGemini(e) => e.push(event),
         }
     }
 
@@ -1614,6 +1642,7 @@ impl Encoder {
             Encoder::ToAnthropic(e) => e.finish(),
             Encoder::ChatToAnthropic(e) => e.finish(),
             Encoder::ChatToResponses(e) => e.finish(),
+            Encoder::ToGemini(e) => e.finish(),
         }
     }
 
@@ -1623,6 +1652,7 @@ impl Encoder {
             Encoder::ToResponses(e) | Encoder::ChatToResponses(e) => e.failure(),
             Encoder::ToAnthropic(e) => e.failure(),
             Encoder::ChatToAnthropic(e) => e.failure(),
+            Encoder::ToGemini(e) => e.failure(),
         }
     }
 }
@@ -1647,7 +1677,7 @@ const GEMINI_UNSIGNED: &str = "skip_thought_signature_validator";
 /// it is talking to, because the thought-signature contract is Gemini's alone
 /// and an `extra_content` sent to another host is an unknown field it may
 /// refuse.
-fn is_gemini(upstream_model: &str) -> bool {
+pub(crate) fn is_gemini(upstream_model: &str) -> bool {
     upstream_model
         .rsplit('/')
         .next()
@@ -1663,7 +1693,7 @@ fn is_gemini(upstream_model: &str) -> bool {
 /// kept it (see [`ChatEncoder`]); a step that never had one, because another
 /// model produced it or a client dropped the block, gets
 /// [`GEMINI_UNSIGNED`] on its first call. Earlier turns are not checked.
-fn sign_gemini_turn(messages: &mut [Value]) {
+pub(crate) fn sign_gemini_turn(messages: &mut [Value]) {
     let turn_start = messages
         .iter()
         .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
@@ -7205,6 +7235,232 @@ mod tests {
             codex.dropped
         );
     }
+
+    #[test]
+    fn gemini_converts_requests_and_encodes_streams_across_all_three_target_wires() {
+        assert!(adapter_exists(
+            Wire::GeminiGenerateContent,
+            Wire::AnthropicMessages
+        ));
+        assert!(adapter_exists(
+            Wire::GeminiGenerateContent,
+            Wire::OpenaiResponses
+        ));
+        assert!(adapter_exists(
+            Wire::GeminiGenerateContent,
+            Wire::OpenaiChatCompletions
+        ));
+
+        let gemini_req = json!({
+            "systemInstruction": {
+                "parts": [{"text": "You are Antigravity.\n<user_information>\nConversation ID: c1\n</user_information>"}]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": "Read /a.png"},
+                        {"inlineData": {"mimeType": "image/png", "data": "iVBORw=="}}
+                    ]
+                },
+                {
+                    "role": "model",
+                    "parts": [
+                        {"thought": true, "text": "Reading file."},
+                        {"functionCall": {"name": "read_file", "args": {"Path": "/a.png"}}}
+                    ]
+                },
+                {
+                    "role": "user",
+                    "parts": [
+                        {"functionResponse": {"name": "read_file", "response": {"output": "ok"}}}
+                    ]
+                }
+            ],
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "read_file",
+                    "description": "Read a file",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {"Path": {"type": "STRING"}},
+                        "required": ["Path"]
+                    }
+                }]
+            }],
+            "generationConfig": {
+                "maxOutputTokens": 4096,
+                "thinkingConfig": {"thinkingLevel": "HIGH", "includeThoughts": true}
+            }
+        });
+        let raw = serde_json::to_vec(&gemini_req).unwrap();
+        let claude_up = Upstream::new("bedrock", "us.anthropic.claude-opus-5-5");
+
+        // 1. Gemini -> Anthropic Messages
+        let to_anth = request(
+            &raw,
+            Translation::new(Wire::GeminiGenerateContent, Wire::AnthropicMessages),
+            &claude_up,
+        )
+        .expect("gemini -> anthropic");
+        let anth_body: Value = serde_json::from_slice(&to_anth.body).unwrap();
+        assert_eq!(anth_body["model"], json!("us.anthropic.claude-opus-5-5"));
+        assert_eq!(anth_body["stream"], json!(true));
+        assert_eq!(anth_body["thinking"]["type"], json!("adaptive"));
+        assert_eq!(anth_body["output_config"]["effort"], json!("high"));
+        assert_eq!(
+            anth_body["tools"][0]["input_schema"]["type"],
+            json!("object")
+        );
+        assert_eq!(
+            anth_body["tools"][0]["input_schema"]["properties"]["Path"]["type"],
+            json!("string")
+        );
+        let minted_id = anth_body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["type"] == "tool_use")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!minted_id.is_empty());
+        assert_eq!(
+            anth_body["messages"][2]["content"][0]["tool_use_id"],
+            json!(minted_id)
+        );
+
+        // Anthropic SSE -> Gemini SSE
+        let mut enc_anth = Encoder::for_conversion(
+            Translation::new(Wire::GeminiGenerateContent, Wire::AnthropicMessages),
+            "bedrock/claude-opus-5-5",
+            "1".into(),
+            0,
+            &to_anth.client_tools,
+            &claude_up,
+        )
+        .expect("encoder gemini <- anthropic");
+        let mut sse_out = Vec::new();
+        for ev in [
+            json!({"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":50,"cache_read_input_tokens":150,"cache_creation_input_tokens":20,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Checking..."}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"anth_sig_1"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"Path\":\"/b\"}"}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}),
+            json!({"type":"message_stop"}),
+        ] {
+            sse_out.extend(enc_anth.push(&ev));
+        }
+        sse_out.extend(enc_anth.finish());
+        let folded_anth = crate::fold::gemini_response(&sse_out).expect("folds gemini sse");
+        assert_eq!(
+            folded_anth["usageMetadata"]["promptTokenCount"],
+            json!(220),
+            "disjoint 50+150+20 becomes inclusive 220 for Antigravity"
+        );
+        assert_eq!(
+            folded_anth["usageMetadata"]["cachedContentTokenCount"],
+            json!(150)
+        );
+        assert_eq!(
+            folded_anth["candidates"][0]["content"]["parts"][1]["functionCall"]["name"],
+            json!("read_file")
+        );
+
+        // 2. Gemini -> OpenAI Responses & Responses SSE -> Gemini SSE
+        let oai_up = Upstream::new("openai-platform", "gpt-6-sol");
+        let to_resp = request(
+            &raw,
+            Translation::new(Wire::GeminiGenerateContent, Wire::OpenaiResponses),
+            &oai_up,
+        )
+        .expect("gemini -> responses");
+        let resp_body: Value = serde_json::from_slice(&to_resp.body).unwrap();
+        assert_eq!(resp_body["reasoning"]["effort"], json!("high"));
+        assert_eq!(resp_body["tools"][0]["parameters"]["type"], json!("object"));
+
+        let mut enc_resp = Encoder::for_conversion(
+            Translation::new(Wire::GeminiGenerateContent, Wire::OpenaiResponses),
+            "openai-platform/gpt-6-sol",
+            "2".into(),
+            0,
+            &to_resp.client_tools,
+            &oai_up,
+        )
+        .expect("encoder gemini <- responses");
+        let mut resp_sse = Vec::new();
+        for ev in [
+            json!({"type":"response.created","response":{"id":"resp_2","model":"gpt-6-sol"}}),
+            json!({"type":"response.output_text.delta","delta":"Hello from GPT"}),
+            json!({"type":"response.completed","response":{"status":"completed","output":[],"usage":{"input_tokens":300,"input_tokens_details":{"cached_tokens":200},"output_tokens":45,"output_tokens_details":{"reasoning_tokens":15}}}}),
+        ] {
+            resp_sse.extend(enc_resp.push(&ev));
+        }
+        resp_sse.extend(enc_resp.finish());
+        let folded_resp = crate::fold::gemini_response(&resp_sse).expect("folds responses->gemini");
+        assert_eq!(
+            folded_resp["candidates"][0]["content"]["parts"][0]["text"],
+            json!("Hello from GPT")
+        );
+        assert_eq!(folded_resp["usageMetadata"]["promptTokenCount"], json!(300));
+        assert_eq!(
+            folded_resp["usageMetadata"]["cachedContentTokenCount"],
+            json!(200)
+        );
+        assert_eq!(
+            folded_resp["usageMetadata"]["thoughtsTokenCount"],
+            json!(15)
+        );
+
+        // 3. Gemini -> OpenAI Chat Completions & Chat SSE -> Gemini SSE
+        let chat_up = Upstream::new("deepseek", "deepseek-flash");
+        let to_chat = request(
+            &raw,
+            Translation::new(Wire::GeminiGenerateContent, Wire::OpenaiChatCompletions),
+            &chat_up,
+        )
+        .expect("gemini -> chat");
+        let chat_body: Value = serde_json::from_slice(&to_chat.body).unwrap();
+        assert_eq!(chat_body["messages"][0]["role"], json!("system"));
+        assert_eq!(
+            chat_body["messages"][2]["reasoning_content"],
+            json!("Reading file.")
+        );
+        assert_eq!(chat_body["reasoning_effort"], json!("high"));
+
+        let mut enc_chat = Encoder::for_conversion(
+            Translation::new(Wire::GeminiGenerateContent, Wire::OpenaiChatCompletions),
+            "deepseek/deepseek-flash",
+            "3".into(),
+            0,
+            &to_chat.client_tools,
+            &chat_up,
+        )
+        .expect("encoder gemini <- chat");
+        let mut chat_sse = Vec::new();
+        for ev in [
+            json!({"id":"chat_3","choices":[{"index":0,"delta":{"reasoning_content":"Thinking..."}}]}),
+            json!({"id":"chat_3","choices":[{"index":0,"delta":{"content":"Done!"}}]}),
+            json!({"id":"chat_3","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":80,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":12},"total_tokens":100}}),
+        ] {
+            chat_sse.extend(enc_chat.push(&ev));
+        }
+        chat_sse.extend(enc_chat.finish());
+        let folded_chat = crate::fold::gemini_response(&chat_sse).expect("folds chat->gemini");
+        assert_eq!(
+            folded_chat["candidates"][0]["content"]["parts"][0],
+            json!({"thought": true, "text": "Thinking..."})
+        );
+        assert_eq!(
+            folded_chat["candidates"][0]["content"]["parts"][1],
+            json!({"text": "Done!"})
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8018,7 +8274,7 @@ fn document_name(block: &Value) -> &str {
 /// whole request over Claude Code's Artifact tool, whose paths match
 /// `^[^\0]*$`. `\x00` is the same character in every dialect, so this changes
 /// no pattern's meaning, only its spelling.
-fn portable_patterns(schema: Value) -> Value {
+pub(crate) fn portable_patterns(schema: Value) -> Value {
     match schema {
         Value::Object(map) => Value::Object(
             map.into_iter()
@@ -8187,7 +8443,7 @@ fn functions_block(lines: &mut Vec<String>) -> String {
 }
 
 /// The name a provider-run search goes by on both wires.
-const WEB_SEARCH: &str = "web_search";
+pub(crate) const WEB_SEARCH: &str = "web_search";
 
 /// Anthropic's basic web search server tool: the version Claude Code sends,
 /// and the one every Anthropic-format host that searches at all accepts.
@@ -8258,7 +8514,7 @@ fn names_hosted_search(choice: &Value, tools: Option<&Value>) -> bool {
 /// The marker on a thinking block that carries a Responses upstream's
 /// reasoning item rather than reasoning. See [`AnthropicEncoder`] and
 /// [`crate::peek::GATEWAY_SIGNATURE_PREFIX`], which it extends.
-const REASONING_SIGNATURE_PREFIX: &str = "tuneloop:responses:";
+pub(crate) const REASONING_SIGNATURE_PREFIX: &str = "tuneloop:responses:";
 
 /// A reasoning item's readable text: its summary parts, then any raw
 /// reasoning text, a paragraph each. What the streamed deltas add up to.

@@ -1,3 +1,4 @@
+export { buildAntigravity, normalizeAntigravityModel } from './antigravity'
 export { build, buildOpencode } from './build'
 export { conform } from './conform'
 export type * from './document'

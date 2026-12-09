@@ -130,6 +130,11 @@ fn router_inner(state: AppState, reconcile: Option<crate::reconcile::ReconcileTr
         // arrives here exactly as written.
         .route("/v1/responses", post(responses))
         .route("/v1/models", get(models))
+        .route("/v1beta/models", get(gemini_models))
+        .route(
+            "/v1beta/models/{*target}",
+            get(gemini_get_model).post(gemini_post_model),
+        )
         .route("/v1/route", get(route))
         // The control plane's calls. Not part of the data plane: they
         // carry no organization, touch no store, and answer from the document
@@ -721,6 +726,212 @@ async fn models(key: ApiKey) -> Response {
     .into_response()
 }
 
+fn gemini_model_entry(registry: &Registry, id: &str, context_1m: bool) -> serde_json::Value {
+    let caps = registry.capabilities(id);
+    let default_window = if context_1m { 1_000_000 } else { 200_000 };
+    let input_limit = caps.max_input_tokens.unwrap_or(default_window);
+    serde_json::json!({
+        "name": format!("models/{id}"),
+        "baseModelId": id,
+        "version": "001",
+        "displayName": id,
+        "description": format!("{id} via Tuneloop Router"),
+        "inputTokenLimit": input_limit,
+        "outputTokenLimit": 65_535_u64,
+        "thinking": true,
+        "supportedGenerationMethods": [
+            "generateContent",
+            "streamGenerateContent",
+            "countTokens",
+        ],
+    })
+}
+
+/// `GET /v1beta/models`, served from our registry in Google GenAI (`v1beta`)
+/// `Model` shape so Antigravity and `google-genai` clients discover every
+/// catalog and routed model the gateway serves.
+async fn gemini_models(key: ApiKey) -> Response {
+    let registry = &key.org.registry;
+    let drafts = key.org.draft_ids_for(&key.key_id).map(str::to_string);
+    let mut ordered: Vec<String> = Vec::new();
+    let mut is_1m: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
+    for advertised in registry.advertised_models().into_iter().chain(drafts) {
+        let (base, has_1m) = match advertised.strip_suffix("[1m]") {
+            Some(stripped) => (stripped.to_string(), true),
+            None => (advertised, false),
+        };
+        match is_1m.get_mut(&base) {
+            Some(flag) => *flag |= has_1m,
+            None => {
+                is_1m.insert(base.clone(), has_1m);
+                ordered.push(base);
+            }
+        }
+    }
+    let models: Vec<_> = ordered
+        .into_iter()
+        .map(|id| {
+            let c1m = is_1m.get(&id).copied().unwrap_or(false);
+            gemini_model_entry(registry, &id, c1m)
+        })
+        .collect();
+
+    axum::Json(serde_json::json!({
+        "models": models,
+    }))
+    .into_response()
+}
+
+async fn gemini_get_model(key: ApiKey, OriginalUri(uri): OriginalUri) -> Response {
+    let Some(raw_id) = uri
+        .path()
+        .strip_prefix("/v1beta/models/")
+        .filter(|s| !s.is_empty())
+    else {
+        return not_found("missing model name");
+    };
+    let decoded = tuneloop_core::gemini::decode_model_id(raw_id);
+    let id = decoded.as_ref();
+    let c1m = key
+        .org
+        .registry
+        .advertised_models()
+        .iter()
+        .any(|m| m.strip_suffix("[1m]") == Some(id));
+    if key.org.routing_for(&key.key_id, id).is_some()
+        || key
+            .org
+            .registry
+            .resolve(id, Wire::GeminiGenerateContent)
+            .is_ok()
+    {
+        return axum::Json(gemini_model_entry(&key.org.registry, id, c1m)).into_response();
+    }
+    match key.org.registry.resolve(id, Wire::GeminiGenerateContent) {
+        Ok(_) => axum::Json(gemini_model_entry(&key.org.registry, id, c1m)).into_response(),
+        Err(error) => not_found(&error.to_string()),
+    }
+}
+
+async fn gemini_post_model(
+    State(state): State<AppState>,
+    key: ApiKey,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let timings = Timings::start();
+    let Some((model, action)) = tuneloop_core::gemini::parse_model_action(uri.path()) else {
+        return catch_all(State(state), key, Method::POST, OriginalUri(uri)).await;
+    };
+    let model = model.into_owned();
+    match action {
+        tuneloop_core::gemini::GeminiAction::CountTokens => {
+            gemini_count_tokens(state, key, uri, headers, body, model, timings).await
+        }
+        tuneloop_core::gemini::GeminiAction::GenerateContent
+        | tuneloop_core::gemini::GeminiAction::StreamGenerateContent => {
+            proxy(
+                state,
+                key,
+                Method::POST,
+                &uri,
+                headers,
+                body,
+                Wire::GeminiGenerateContent,
+                Some(model),
+                timings,
+            )
+            .await
+        }
+    }
+}
+
+async fn gemini_count_tokens(
+    state: AppState,
+    key: ApiKey,
+    uri: http::Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    model: String,
+    timings: Timings,
+) -> Response {
+    if model.contains('*') {
+        return bad_request(&format!(
+            "`{model}` is a routing pattern, not a model. Pick a concrete model \
+             (see GET /v1beta/models)."
+        ));
+    }
+
+    let mut in_flight = InFlight::begin(
+        &key.org_id,
+        &key.key_id,
+        &key.prefix,
+        Method::POST.as_str(),
+        uri.path(),
+        &headers,
+    );
+    in_flight.wire = Wire::GeminiGenerateContent;
+    in_flight.model_requested = Some(model.clone());
+    in_flight.health_cooldown_ms = key.org.health_cooldown_ms();
+    in_flight.config_version = key.org.version;
+
+    let route = match key.org.routing_for(&key.key_id, &model) {
+        Some(Routed { routing, draft }) => {
+            in_flight.routing_draft = draft.map(str::to_string);
+            if in_flight.lineage.is_anonymous() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    in_flight.enrich_from_gemini_value(&value);
+                }
+            }
+            let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
+            let models = RegistryModels::new(
+                &key.org.registry,
+                &key.org_id,
+                Wire::GeminiGenerateContent,
+                state.health.as_ref(),
+                caller_of(&key),
+            );
+            let mut demands = Demands::default();
+            demands.sized_at_least(tokens_from_bytes(body.len()));
+            if let Some(tokens) = sized {
+                demands.sized_at_least(tokens);
+            }
+            Some(routing.resolve(Basis::Inherited(pin), &models, &demands))
+        }
+        _ => None,
+    };
+    let serving = route.as_ref().map_or(model.as_str(), |r| r.model.as_str());
+
+    let resolved = match key
+        .org
+        .registry
+        .resolve(serving, Wire::GeminiGenerateContent)
+    {
+        Ok(resolved) => resolved,
+        Err(error) => return not_found(&error.to_string()),
+    };
+    in_flight.record_route(route);
+
+    let attempt = relay(
+        &state,
+        &resolved,
+        in_flight,
+        key.client_credential,
+        key.org.version,
+        &Method::POST,
+        &uri,
+        &headers,
+        body,
+        timings,
+    )
+    .await;
+    match attempt {
+        Attempt::Done(response) => response,
+        Attempt::Refused(refused) => refused_upstream(state.capture.as_ref(), *refused),
+    }
+}
+
 /// What the statusline asks about: one lineage, named by the caller.
 #[derive(serde::Deserialize)]
 struct RouteQuery {
@@ -858,6 +1069,7 @@ async fn messages(
         headers,
         body,
         Wire::AnthropicMessages,
+        None,
         Timings::start(),
     )
     .await
@@ -929,6 +1141,11 @@ async fn count_tokens(
     let route = match key.org.routing_for(&key.key_id, &model) {
         Some(Routed { routing, draft }) => {
             in_flight.routing_draft = draft.map(str::to_string);
+            if in_flight.lineage.is_anonymous() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    in_flight.enrich_from_gemini_value(&value);
+                }
+            }
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
@@ -1282,6 +1499,7 @@ async fn responses(
         headers,
         body,
         Wire::OpenaiResponses,
+        None,
         Timings::start(),
     )
     .await
@@ -1328,6 +1546,7 @@ async fn proxy(
     headers: HeaderMap,
     body: Bytes,
     wire: Wire,
+    path_model: Option<String>,
     // Started by the handler, before any of this gateway's own work. It used to
     // start inside `relay`, after the model was resolved -- which was fine
     // while resolution was the only thing that happened first, and stops being
@@ -1357,7 +1576,7 @@ async fn proxy(
     // only the per-model half of the scope varies.
     let caller = caller_of(&key);
 
-    let Some(model) = requested_model(&body) else {
+    let Some(model) = path_model.or_else(|| requested_model(&body)) else {
         return bad_request("request body is not a JSON object with a top-level `model` string");
     };
 
@@ -1908,6 +2127,9 @@ async fn route_auto(
     // classifier's extractor needs it, and so do the anchors the probe walks.
     // §4's accepted cost is one parse per routed request, not one per reader.
     let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    if let Some(value) = parsed.as_ref() {
+        in_flight.enrich_from_gemini_value(value);
+    }
     let turn = match &parsed {
         Some(value) => tuneloop_core::turn::read_of(wire, header, value).turn,
         // Not the same as a continuation, and the distinction is the whole
@@ -2200,6 +2422,9 @@ fn reshape(capabilities: &Capabilities, wire: Wire, body: Bytes) -> (Bytes, Vec<
     // ladder here, as a translated one does in `reshape_translated`. On
     // Anthropic's wire this does nothing.
     applied.extend(capabilities.clamp_openai_effort(&mut parsed, wire));
+    if wire == Wire::GeminiGenerateContent {
+        applied.extend(capabilities.remedy_gemini(&mut parsed));
+    }
     match serde_json::to_vec(&parsed) {
         Ok(rewritten) if !applied.is_empty() => (Bytes::from(rewritten), applied),
         _ => (body, Vec::new()),
@@ -3115,33 +3340,52 @@ fn outbound_for(
                 // calls `relay` directly -- would go out as a full, billed
                 // generation, and the client would be handed a message where it
                 // reads a count. There is no equivalent to convert it into.
-                if inbound.uri.path() != translate::upstream_path(conversion.from) {
-                    return Err(Refusal::new(
-                        not_implemented(&format!(
-                            "`{}` has no equivalent for this model, which is served over {}",
-                            inbound.uri.path(),
-                            conversion.to,
-                        )),
-                        "translation_needs_generation",
-                    ));
-                }
-                // Only a stream is read back. An Anthropic client that asked
-                // for one JSON body -- Claude Code's fallback after a stream
-                // fails -- gets the stream folded into a message, which is why
-                // the converter asks the upstream to stream regardless. Codex
-                // always streams and there is no fold into a Responses body, so
-                // refusing it plainly beats handing it an Anthropic one.
-                if !translated.stream {
-                    if conversion.from != Wire::AnthropicMessages {
+                if conversion.from == Wire::GeminiGenerateContent {
+                    let Some((_, action)) =
+                        tuneloop_core::gemini::parse_model_action(inbound.uri.path())
+                            .filter(|(_, action)| action.is_generation())
+                    else {
                         return Err(Refusal::new(
-                            not_implemented(
-                                "this gateway can only translate streaming requests between \
-                                 protocols; send `stream: true`",
-                            ),
-                            "translation_needs_stream",
+                            not_implemented(&format!(
+                                "`{}` has no equivalent for this model, which is served over {}",
+                                inbound.uri.path(),
+                                conversion.to,
+                            )),
+                            "translation_needs_generation",
+                        ));
+                    };
+                    if !action.is_stream() {
+                        in_flight.fold_stream = true;
+                    }
+                } else {
+                    if inbound.uri.path() != translate::upstream_path(conversion.from) {
+                        return Err(Refusal::new(
+                            not_implemented(&format!(
+                                "`{}` has no equivalent for this model, which is served over {}",
+                                inbound.uri.path(),
+                                conversion.to,
+                            )),
+                            "translation_needs_generation",
                         ));
                     }
-                    in_flight.fold_stream = true;
+                    // Only a stream is read back. An Anthropic client that asked
+                    // for one JSON body -- Claude Code's fallback after a stream
+                    // fails -- gets the stream folded into a message, which is why
+                    // the converter asks the upstream to stream regardless. Codex
+                    // always streams and there is no fold into a Responses body, so
+                    // refusing it plainly beats handing it an Anthropic one.
+                    if !translated.stream {
+                        if conversion.from != Wire::AnthropicMessages {
+                            return Err(Refusal::new(
+                                not_implemented(
+                                    "this gateway can only translate streaming requests between \
+                                     protocols; send `stream: true`",
+                                ),
+                                "translation_needs_stream",
+                            ));
+                        }
+                        in_flight.fold_stream = true;
+                    }
                 }
                 in_flight.response_wire = Some(conversion.to);
                 in_flight.client_tools = translated.client_tools;
@@ -3219,6 +3463,30 @@ fn outbound_for(
                 ))
             }
         }
+    } else if resolved.wire == Wire::GeminiGenerateContent {
+        let Some((_, action)) = tuneloop_core::gemini::parse_model_action(inbound.uri.path())
+        else {
+            return Err(Refusal::new(
+                not_found("unrecognized Gemini v1beta action"),
+                "bad_gemini_path",
+            ));
+        };
+        let mut upstream_path = format!(
+            "/v1beta/models/{}:{}",
+            resolved.upstream_model,
+            action.as_str(),
+        );
+        if let Some(query) = inbound.uri.query() {
+            let filtered: Vec<&str> = query
+                .split('&')
+                .filter(|pair| !pair.is_empty() && !pair.starts_with("key="))
+                .collect();
+            if !filtered.is_empty() {
+                upstream_path.push('?');
+                upstream_path.push_str(&filtered.join("&"));
+            }
+        }
+        (upstream_path, client_body.clone(), action.is_stream())
     } else {
         // A same-wire HTTP relay forwards the client's bytes, so a provider
         // that renames a model needs its own name written into the body --
@@ -3239,10 +3507,14 @@ fn outbound_for(
     // not, and on a generation alone: a count of tokens is not a request its
     // gateway pins a host for.
     let caller_wire = resolved.translate.map_or(resolved.wire, |c| c.from);
+    let is_generation_path = if caller_wire == Wire::GeminiGenerateContent {
+        tuneloop_core::gemini::parse_model_action(inbound.uri.path())
+            .is_some_and(|(_, action)| action.is_generation())
+    } else {
+        inbound.uri.path() == translate::upstream_path(caller_wire)
+    };
     let body = match &resolved.custom.body {
-        Some(fields) if inbound.uri.path() == translate::upstream_path(caller_wire) => {
-            with_fields(&body, fields).unwrap_or(body)
-        }
+        Some(fields) if is_generation_path => with_fields(&body, fields).unwrap_or(body),
         _ => body,
     };
     let uri = match Outbound::uri_for(&resolved.base_url, &path_and_query) {
@@ -3560,7 +3832,25 @@ async fn relay(
                 first_byte_at_ms: None,
                 client_aborted: false,
             };
-            let response = build_response(status, &headers, axum::body::Body::from(body), &served);
+            let reshape_gemini_err = captured.in_flight.wire == Wire::GeminiGenerateContent
+                && captured.in_flight.response_wire.is_some();
+            let client_body = if reshape_gemini_err {
+                crate::translate::normalize_gemini_upstream_error(status.as_u16(), &body)
+            } else {
+                body
+            };
+            let mut response = build_response(
+                status,
+                &headers,
+                axum::body::Body::from(client_body),
+                &served,
+            );
+            if reshape_gemini_err {
+                response.headers_mut().remove(http::header::CONTENT_LENGTH);
+                response
+                    .headers_mut()
+                    .remove(http::header::CONTENT_ENCODING);
+            }
             // This arm is the only one that *can* be retried, and only for the
             // statuses §3.6 names. `Relay::Failed` has already drained the body
             // whole, so nothing is committed to the client and there is a real
@@ -5967,6 +6257,583 @@ providers:
             body.contains("`POST /v1/chat/completions` is not a route this gateway serves"),
             "{body}"
         );
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_models_discovery_lists_catalog_models_and_authenticates_with_x_goog_api_key(
+    ) {
+        use tower::ServiceExt;
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers:\n  - id: gemini\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:1/v1beta/openai\n    models: [{id: gemini-4-carbon, upstream_id: gemini-4-carbon, max_input_tokens: 1000000}]\naliases: []\n",
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let list_req = http::Request::builder()
+            .method("GET")
+            .uri("/v1beta/models")
+            .header("x-goog-api-key", TEST_KEY)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(list_req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let models = body["models"].as_array().expect("models array");
+        let entry = models
+            .iter()
+            .find(|m| m["name"] == "models/gemini/gemini-4-carbon")
+            .expect("namespaced model listed");
+        assert_eq!(entry["inputTokenLimit"], 1_000_000);
+        assert!(entry["supportedGenerationMethods"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("streamGenerateContent")));
+
+        let get_req = http::Request::builder()
+            .method("GET")
+            .uri("/v1beta/models/gemini/gemini-4-carbon")
+            .header("x-goog-api-key", TEST_KEY)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let get_resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+
+        let missing_req = http::Request::builder()
+            .method("GET")
+            .uri("/v1beta/models/gemini/nonesuch")
+            .header("x-goog-api-key", TEST_KEY)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let missing_resp = app.oneshot(missing_req).await.unwrap();
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_native_relay_rewrites_path_sends_x_goog_api_key_and_records_disjoint_usage(
+    ) {
+        use tower::ServiceExt;
+
+        type SeenCall = (String, Option<String>);
+        let seen: Arc<std::sync::Mutex<Vec<SeenCall>>> = Arc::default();
+        let seen_up = seen.clone();
+        let stub = Router::new().fallback(move |uri: http::Uri, headers: HeaderMap| {
+            let seen_up = seen_up.clone();
+            async move {
+                seen_up.lock().unwrap().push((
+                    uri.path_and_query()
+                        .map(|pq| pq.as_str().to_string())
+                        .unwrap_or_default(),
+                    headers
+                        .get("x-goog-api-key")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string),
+                ));
+                if uri.path().ends_with(":countTokens") {
+                    return (
+                        [(http::header::CONTENT_TYPE, "application/json")],
+                        "{\"totalTokens\":42}",
+                    );
+                }
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"native hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":750,\"candidatesTokenCount\":40,\"thoughtsTokenCount\":60,\"totalTokenCount\":1100}}\r\n\r\n",
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: gemini\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}/v1beta/openai\n    strip_path_prefix: /v1\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models:\n      - id: gemini-4-carbon\n        upstream_id: gemini-4-carbon\n        other_wires:\n          - {{wire: gemini_generate_content, base_url: \"http://127.0.0.1:{port}\"}}\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("provider-gemini-key".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()["x-tuneloop-route-model"],
+            "gemini/gemini-4-carbon"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("native hi"));
+
+        let count_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:countTokens")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .unwrap();
+        let count_resp = app.oneshot(count_req).await.unwrap();
+        assert_eq!(count_resp.status(), StatusCode::OK);
+
+        {
+            let calls = seen.lock().unwrap();
+            assert_eq!(
+                calls[0],
+                (
+                    "/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse".to_string(),
+                    Some("provider-gemini-key".to_string())
+                )
+            );
+            assert_eq!(
+                calls[1].0,
+                "/v1beta/models/gemini-4-carbon:countTokens".to_string()
+            );
+        }
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let record = crate::capture::build_record_for_test(&recorded);
+        assert_eq!(record.usage.input_tokens, 250);
+        assert_eq!(record.usage.cache_read_tokens, 750);
+        assert_eq!(record.usage.output_tokens, 100);
+        assert!(record
+            .request_headers
+            .get("x-goog-api-key")
+            .is_some_and(|v| v.contains("redacted")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_translates_streaming_and_folded_requests_to_anthropic_and_refuses_translated_count_tokens(
+    ) {
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":40,\"cache_read_input_tokens\":60,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello from Claude\"}}\n\n",
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":12}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: anthropic\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:{port}\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models: [{{id: claude-sonnet-5, upstream_id: claude-sonnet-5}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("anth-key".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        // 1. Streaming `:streamGenerateContent`
+        let stream_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/anthropic/claude-sonnet-5:streamGenerateContent?alt=sse")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .unwrap();
+        let stream_resp = app.clone().oneshot(stream_req).await.unwrap();
+        assert_eq!(stream_resp.status(), StatusCode::OK);
+        let stream_bytes = axum::body::to_bytes(stream_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let folded = tuneloop_core::fold::gemini_response(&stream_bytes).expect("valid gemini sse");
+        assert_eq!(
+            folded["candidates"][0]["content"]["parts"][0]["text"],
+            "Hello from Claude"
+        );
+
+        // 2. Non-streaming `:generateContent` folded into single JSON response
+        let json_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/anthropic/claude-sonnet-5:generateContent")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .unwrap();
+        let json_resp = app.clone().oneshot(json_req).await.unwrap();
+        assert_eq!(json_resp.status(), StatusCode::OK);
+        assert_eq!(
+            json_resp.headers()[http::header::CONTENT_TYPE],
+            "application/json"
+        );
+        let json_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(json_resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_body["candidates"][0]["content"]["parts"][0]["text"],
+            "Hello from Claude"
+        );
+        assert_eq!(json_body["usageMetadata"]["promptTokenCount"], 100);
+
+        // 3. Translated `:countTokens` returns 501 Not Implemented
+        let count_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/anthropic/claude-sonnet-5:countTokens")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+            ))
+            .unwrap();
+        let count_resp = app.oneshot(count_req).await.unwrap();
+        assert_eq!(count_resp.status(), StatusCode::NOT_IMPLEMENTED);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_translates_to_openai_responses_and_chat_completions_with_tools_and_thinking(
+    ) {
+        use tower::ServiceExt;
+
+        let seen: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>> = Arc::default();
+        let seen_resp = seen.clone();
+        let seen_chat = seen.clone();
+        let stub = Router::new()
+            .route(
+                "/v1/responses",
+                post(move |body: Bytes| {
+                    let seen_resp = seen_resp.clone();
+                    async move {
+                        seen_resp.lock().unwrap().push((
+                            "/v1/responses".into(),
+                            serde_json::from_slice(&body).unwrap_or_default(),
+                        ));
+                        (
+                            [(http::header::CONTENT_TYPE, "text/event-stream")],
+                            concat!(
+                                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\",\"status\":\"in_progress\"}}\n\n",
+                                "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\"}}\n\n",
+                                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"Let me check\"}\n\n",
+                                "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc_123\"}}\n\n",
+                                "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read_file\"}}\n\n",
+                                "data: {\"type\":\"response.function_call_arguments.delta\",\"output_index\":1,\"delta\":\"{\\\"Path\\\":\\\"/tmp/a\\\"}\"}\n\n",
+                                "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read_file\",\"arguments\":\"{\\\"Path\\\":\\\"/tmp/a\\\"}\"}}\n\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":40},\"output_tokens\":25,\"output_tokens_details\":{\"reasoning_tokens\":10}}}}\n\n",
+                                "data: [DONE]\n\n",
+                            ),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let seen_chat = seen_chat.clone();
+                    async move {
+                        seen_chat.lock().unwrap().push((
+                            "/v1/chat/completions".into(),
+                            serde_json::from_slice(&body).unwrap_or_default(),
+                        ));
+                        (
+                            [(http::header::CONTENT_TYPE, "text/event-stream")],
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"Thinking...\"}}]}\n\n",
+                                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_chat_1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"Path\\\":\\\"/tmp/b\\\"}\"}}]}}]}\n\n",
+                                "data: {\"choices\":[{\"finish_reason\":\"tool_calls\",\"delta\":{}}]}\n\n",
+                                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":80,\"completion_tokens\":15,\"completion_tokens_details\":{\"reasoning_tokens\":5}}}\n\n",
+                                "data: [DONE]\n\n",
+                            ),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: openai\n    wire: openai_responses\n    base_url: http://127.0.0.1:{port}\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models: [{{id: gpt-5, upstream_id: gpt-5, reasoning_effort_levels: [low, medium, high]}}]\n  - id: together\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models: [{{id: qwen3-coder, upstream_id: qwen3-coder}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("oa-key".to_string()))
+            .unwrap();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let gemini_req_body = serde_json::json!({
+            "systemInstruction": {"parts": [{"text": "You are helpful."}]},
+            "contents": [{"role": "user", "parts": [{"text": "Read the file"}]}],
+            "tools": [{
+                "functionDeclarations": [{
+                    "name": "read_file",
+                    "description": "Read file",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {"Path": {"type": "STRING"}},
+                        "required": ["Path"]
+                    }
+                }]
+            }],
+            "generationConfig": {
+                "thinkingConfig": {"thinkingLevel": "MAX", "includeThoughts": true}
+            }
+        });
+
+        // 1. OpenAI Responses translation + effort remedy ("MAX" clamped to "high")
+        let resp_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/openai/gpt-5:streamGenerateContent?alt=sse")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(gemini_req_body.to_string()))
+            .unwrap();
+        let resp_out = app.clone().oneshot(resp_req).await.unwrap();
+        assert_eq!(resp_out.status(), StatusCode::OK);
+        let resp_bytes = axum::body::to_bytes(resp_out.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let folded_resp =
+            tuneloop_core::fold::gemini_response(&resp_bytes).expect("valid gemini sse");
+        let parts = folded_resp["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(parts[0]["thought"], true);
+        assert_eq!(parts[0]["text"], "Let me check");
+        assert!(parts
+            .iter()
+            .any(|p| p["functionCall"]["name"] == "read_file"
+                && p["functionCall"]["args"]["Path"] == "/tmp/a"));
+        assert_eq!(folded_resp["usageMetadata"]["promptTokenCount"], 120);
+        assert_eq!(folded_resp["usageMetadata"]["cachedContentTokenCount"], 40);
+
+        // 2. OpenAI Chat Completions translation (folded `:generateContent`)
+        let chat_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/together/qwen3-coder:generateContent")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(gemini_req_body.to_string()))
+            .unwrap();
+        let chat_out = app.oneshot(chat_req).await.unwrap();
+        assert_eq!(chat_out.status(), StatusCode::OK);
+        let chat_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(chat_out.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let chat_parts = chat_json["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap();
+        assert_eq!(chat_parts[0]["thought"], true);
+        assert_eq!(chat_parts[0]["text"], "Thinking...");
+        assert_eq!(chat_parts[1]["functionCall"]["name"], "read_file");
+        assert_eq!(chat_parts[1]["functionCall"]["args"]["Path"], "/tmp/b");
+
+        let recorded_up = seen.lock().unwrap();
+        assert_eq!(recorded_up[0].0, "/v1/responses");
+        assert_eq!(
+            recorded_up[0].1["tools"][0]["parameters"]["type"], "object",
+            "Gemini uppercase schema normalized to lowercase JSON Schema"
+        );
+        assert_eq!(
+            recorded_up[0].1["reasoning"]["effort"], "high",
+            "MAX clamped to high by gpt-5 reasoning_effort_levels"
+        );
+        assert_eq!(recorded_up[1].0, "/v1/chat/completions");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_gemini_requests_extract_harness_session_and_subagent_lineage() {
+        use tower::ServiceExt;
+
+        let stub = Router::new().fallback(|| async {
+            (
+                [(http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: gemini\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}/v1beta/openai\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models:\n      - id: gemini-4-carbon\n        upstream_id: gemini-4-carbon\n        other_wires:\n          - wire: gemini_generate_content\n            base_url: http://127.0.0.1:{port}\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("gem-key".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let root_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("user-agent", "google-genai-sdk/1.10.0 gl-go/go1.24")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "systemInstruction": {
+                        "parts": [{"text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: agy-root-1\n</user_information>"}]
+                    },
+                    "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}]}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(root_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let root_captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let root_rec = crate::capture::build_record_for_test(&root_captured);
+        assert_eq!(root_rec.harness.as_deref(), Some("antigravity"));
+        assert_eq!(root_rec.session_id.as_deref(), Some("agy-root-1"));
+        assert_eq!(root_rec.agent_id, None);
+
+        let sub_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("user-agent", "google-genai-sdk/1.10.0 gl-go/go1.24")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "systemInstruction": {
+                        "parts": [{"text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: agy-sub-1\n</user_information>"}]
+                    },
+                    "contents": [{"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=agy-root-1 priority=MESSAGE_PRIORITY_HIGH content=Research\n</SYSTEM_MESSAGE>"}]}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let sub_resp = app.oneshot(sub_req).await.unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(sub_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let sub_captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let sub_rec = crate::capture::build_record_for_test(&sub_captured);
+        assert_eq!(sub_rec.harness.as_deref(), Some("antigravity"));
+        assert_eq!(sub_rec.session_id.as_deref(), Some("agy-root-1"));
+        assert_eq!(sub_rec.agent_id.as_deref(), Some("agy-sub-1"));
+
+        server.abort();
     }
 
     /// The incident as Fireworks actually sent it, over the Responses wire:
