@@ -193,8 +193,11 @@ export function buildTranscript(session: SessionDoc): Transcript {
  */
 function editTexts(e: Record<string, unknown>, max: number): { del: string; ins: string } {
   return {
-    del: clip(String(e.old_string ?? e.old_str ?? e.oldString ?? e.oldText ?? ''), max),
-    ins: clip(String(e.new_string ?? e.new_str ?? e.newString ?? e.newText ?? ''), max),
+    del: clip(String(e.old_string ?? e.old_str ?? e.oldString ?? e.oldText ?? e.Target ?? e.TargetContent ?? ''), max),
+    ins: clip(
+      String(e.new_string ?? e.new_str ?? e.newString ?? e.newText ?? e.Replacement ?? e.ReplacementContent ?? ''),
+      max,
+    ),
   }
 }
 
@@ -218,13 +221,21 @@ export function fileChanges(session: SessionDoc): FileEdit[] {
     const input = (tc.input ?? {}) as Record<string, unknown>
     let op: FileEdit['op']
     let hunks: Array<{ del: string; ins: string }>
+    const editsList = Array.isArray(input.edits)
+      ? input.edits
+      : Array.isArray(input.Edits)
+        ? input.Edits
+        : Array.isArray(input.ReplacementChunks)
+          ? input.ReplacementChunks
+          : null
+    const writtenContent = input.content ?? input.Content ?? input.CodeContent
     // By the input's shape, not the tool's name, which each harness spells its own way.
-    if (Array.isArray(input.edits)) {
+    if (editsList) {
       op = 'multiedit'
-      hunks = (input.edits as Array<Record<string, unknown>>).map((e) => editTexts(e, 4000))
-    } else if (input.content != null) {
+      hunks = (editsList as Array<Record<string, unknown>>).map((e) => editTexts(e, 4000))
+    } else if (writtenContent != null) {
       op = 'write'
-      hunks = [{ del: '', ins: clip(String(input.content ?? ''), 16000) }]
+      hunks = [{ del: '', ins: clip(String(writtenContent ?? ''), 16000) }]
     } else {
       op = 'edit'
       hunks = [editTexts(input, 4000)]
@@ -335,13 +346,14 @@ function buildTranscriptCore(session: SessionDoc): {
               }
             } else if (tc?.action === 'file_write' && fileInput && typeof fileInput === 'object') {
               const fi = fileInput as Record<string, unknown>
-              if (Array.isArray(fi.edits)) {
-                tool.hunks = (fi.edits as Array<Record<string, unknown>>).map((e) => editTexts(e, 2000))
+              const editsList = Array.isArray(fi.edits) ? fi.edits : Array.isArray(fi.Edits) ? fi.Edits : null
+              if (editsList) {
+                tool.hunks = (editsList as Array<Record<string, unknown>>).map((e) => editTexts(e, 2000))
               } else {
                 const { del: oldS, ins: newS } = editTexts(fi, 2000)
                 if (oldS || newS) tool.hunks = [{ del: oldS, ins: newS }]
                 else {
-                  const content = clip(String(fi.content ?? ''), 2000)
+                  const content = clip(String(fi.content ?? fi.Content ?? ''), 2000)
                   if (content) tool.hunks = [{ del: '', ins: content }]
                 }
               }
@@ -424,7 +436,7 @@ const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>/gi
 // the wire carries the same event as a reminder (crates/core/src/turn.rs,
 // `BackgroundEvent`).
 const SYNTHETIC_USER_RE =
-  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\.|^<task-notification>/i
+  /^Caveat: The messages below|^Base directory for this skill:|^\[Request interrupted|^<\/?(local-)?command-[a-z]+>|^The user doesn't want to proceed with this tool use|^<environment_context>|^Tool loaded\.$|^\[Image: original \d+x\d+, displayed at \d+x\d+\.|^<task-notification>|^<SYSTEM_MESSAGE>|^The following is a <SYSTEM_MESSAGE>/i
 
 /**
  * Whether a text block of a user message is the developer's: something is left
@@ -450,8 +462,15 @@ export function hasPrompt(ev: Extract<SessionEvent, { kind: 'user' }>): boolean 
 
 /** What a background task's event reported (its `<summary>`, '' without one); null when `text` is not one. */
 function backgroundTask(text: string): string | null {
-  if (!text.startsWith('<task-notification>')) return null
-  return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() ?? ''
+  if (text.startsWith('<task-notification>')) {
+    return /<summary>([\s\S]*?)<\/summary>/.exec(text)?.[1]?.trim() ?? ''
+  }
+  if (text.startsWith('<SYSTEM_MESSAGE>') || text.startsWith('The following is a <SYSTEM_MESSAGE>')) {
+    const body = /<SYSTEM_MESSAGE>([\s\S]*?)<\/SYSTEM_MESSAGE>/.exec(text)?.[1]?.trim() ?? text
+    const contentMatch = /\bcontent=([\s\S]*)$/.exec(body)
+    return (contentMatch?.[1] ?? body).split('\n')[0]?.trim() ?? ''
+  }
+  return null
 }
 
 /** A tool's output as text, unwrapping a file read's content. */
@@ -477,13 +496,13 @@ function toolCommandText(tc: ToolCall | undefined, input: Record<string, unknown
     case 'shell':
       return clip(tc.target.command ?? '', 2000)
     case 'task_spawn':
-      return firstStringField(input, ['prompt'])
+      return firstStringField(input, ['prompt', 'Prompt', 'Role', 'Description'])
     case 'skill':
       return firstStringField(input, ['skill', 'name'])
     case 'web':
-      return firstStringField(input, ['url', 'query'])
+      return firstStringField(input, ['url', 'Url', 'query', 'Query'])
     case 'search':
-      return firstStringField(input, ['pattern', 'query', 'path'])
+      return firstStringField(input, ['pattern', 'Query', 'query', 'Pattern', 'path', 'SearchPath', 'DirectoryPath'])
     case 'todo':
       return renderTodos(input)
   }
@@ -510,13 +529,14 @@ function firstStringField(input: Record<string, unknown>, keys: string[]): strin
 }
 
 function renderTodos(input: Record<string, unknown>): string {
-  const todos = input.todos
-  if (!Array.isArray(todos) || !todos.length) return ''
+  const todos = Array.isArray(input.todos) ? input.todos : Array.isArray(input.steps) ? input.steps : null
+  if (!todos || !todos.length) return ''
   const lines = todos.map((t) => {
     const o = (t && typeof t === 'object' ? t : {}) as Record<string, unknown>
     const status = typeof o.status === 'string' ? o.status : ''
-    const mark = status === 'completed' ? '✓' : status === 'in_progress' ? '▶' : '○'
-    return `${mark} ${typeof o.content === 'string' ? o.content : ''}`
+    const mark = status === 'completed' || status === 'done' ? '✓' : status === 'in_progress' ? '▶' : '○'
+    const label = typeof o.content === 'string' ? o.content : typeof o.title === 'string' ? o.title : ''
+    return `${mark} ${label}`
   })
   return clip(lines.join('\n'), 2000)
 }

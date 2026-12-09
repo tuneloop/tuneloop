@@ -203,6 +203,79 @@ impl Lineage {
     pub fn is_main_thread(&self) -> bool {
         self.agent_id.is_none()
     }
+
+    /// Derive Antigravity lineage from a parsed Gemini `GenerateContentRequest`.
+    pub fn from_gemini_body(body: &serde_json::Value) -> Option<Self> {
+        let conv_id = crate::gemini::antigravity_conversation_id(body)?;
+        if let Some(parent_id) =
+            crate::gemini::antigravity_subagent_parent_id(body, Some(conv_id.as_str()))
+        {
+            Some(Self {
+                session_id: Some(parent_id),
+                agent_id: Some(conv_id),
+            })
+        } else {
+            Some(Self {
+                session_id: Some(conv_id),
+                agent_id: None,
+            })
+        }
+    }
+}
+
+const MAX_PARENT_ENTRIES: usize = 4096;
+
+type ParentRing = (
+    std::collections::HashMap<(String, String), String>,
+    std::collections::VecDeque<(String, String)>,
+);
+
+/// Bounded map tracking `(org_id, agent_id) -> root_session_id` so nested
+/// subagents (`root -> subagent_A -> subagent_B`) fold into `root`'s session.
+pub struct SubagentParents {
+    inner: std::sync::Mutex<ParentRing>,
+}
+
+impl Default for SubagentParents {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubagentParents {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new((
+                std::collections::HashMap::new(),
+                std::collections::VecDeque::new(),
+            )),
+        }
+    }
+
+    pub fn resolve(&self, org_id: &str, lineage: &mut Lineage) {
+        let (Some(parent), Some(agent)) =
+            (lineage.session_id.as_deref(), lineage.agent_id.as_deref())
+        else {
+            return;
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (map, order) = &mut *guard;
+        let root = map
+            .get(&(org_id.to_string(), parent.to_string()))
+            .cloned()
+            .unwrap_or_else(|| parent.to_string());
+        let key = (org_id.to_string(), agent.to_string());
+        if !map.contains_key(&key) {
+            if map.len() >= MAX_PARENT_ENTRIES {
+                if let Some(oldest) = order.pop_front() {
+                    map.remove(&oldest);
+                }
+            }
+            order.push_back(key.clone());
+        }
+        map.insert(key, root.clone());
+        lineage.session_id = Some(root);
+    }
 }
 
 /// The session header every harness but Claude Code and Codex sends, when it
@@ -216,7 +289,8 @@ fn generic_session<'a>(header: &impl Fn(&str) -> Option<&'a str>) -> Option<Stri
 
 const CLAUDE_CODE_SESSION: &str = "x-claude-code-session-id";
 const CLAUDE_CODE_AGENT: &str = "x-claude-code-agent-id";
-const GENERIC_SESSION: [&str; 4] = [
+const GENERIC_SESSION: [&str; 5] = [
+    "x-aicode-trajectory-id",
     "x-session-id",
     "x-session-affinity",
     "session_id",
@@ -550,5 +624,65 @@ mod tests {
             r#"{"session_id":"s","thread_id":"s"}"#,
         )]);
         assert_eq!(a.key_part(), b.key_part());
+    }
+
+    #[test]
+    fn antigravity_extracts_root_and_subagent_lineage_and_resolves_nested_parents() {
+        let got_hdr = lineage(&[("x-aicode-trajectory-id", "traj-123")]);
+        assert_eq!(got_hdr.session_id.as_deref(), Some("traj-123"));
+
+        let root_body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{
+                    "text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: root-uuid\n</user_information>"
+                }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "<USER_REQUEST>\nhello\n</USER_REQUEST>"}]
+            }]
+        });
+        let root_lin = Lineage::from_gemini_body(&root_body).expect("root lineage");
+        assert_eq!(root_lin.session_id.as_deref(), Some("root-uuid"));
+        assert_eq!(root_lin.agent_id, None);
+
+        let sub_a_body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{
+                    "text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: sub-a-uuid\n</user_information>"
+                }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=root-uuid priority=MESSAGE_PRIORITY_HIGH content=Audit repo\n</SYSTEM_MESSAGE>"}]
+            }]
+        });
+        let mut sub_a = Lineage::from_gemini_body(&sub_a_body).expect("subagent A lineage");
+        assert_eq!(sub_a.session_id.as_deref(), Some("root-uuid"));
+        assert_eq!(sub_a.agent_id.as_deref(), Some("sub-a-uuid"));
+
+        let parents = SubagentParents::new();
+        parents.resolve("org_1", &mut sub_a);
+        assert_eq!(sub_a.session_id.as_deref(), Some("root-uuid"));
+
+        let sub_b_body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{
+                    "text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: sub-b-uuid\n</user_information>"
+                }]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{"text": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:58:10Z sender=sub-a-uuid priority=MESSAGE_PRIORITY_HIGH content=Sub-task\n</SYSTEM_MESSAGE>"}]
+            }]
+        });
+        let mut sub_b = Lineage::from_gemini_body(&sub_b_body).expect("subagent B lineage");
+        parents.resolve("org_1", &mut sub_b);
+        assert_eq!(
+            sub_b.session_id.as_deref(),
+            Some("root-uuid"),
+            "nested subagent resolves transitively to root session"
+        );
+        assert_eq!(sub_b.agent_id.as_deref(), Some("sub-b-uuid"));
     }
 }

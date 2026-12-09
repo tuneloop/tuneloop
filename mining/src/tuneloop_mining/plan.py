@@ -131,7 +131,15 @@ def _workdir(call: Call) -> str | None:
 
 def _path(call: Call) -> str | None:
     i = call.input if isinstance(call.input, dict) else {}
-    raw = i.get("file_path") or i.get("filePath") or i.get("path") or i.get("notebook_path")
+    raw = (
+        i.get("file_path")
+        or i.get("filePath")
+        or i.get("path")
+        or i.get("notebook_path")
+        or i.get("Path")
+        or i.get("TargetFile")
+        or i.get("AbsolutePath")
+    )
     return raw if isinstance(raw, str) else None
 
 
@@ -286,11 +294,15 @@ def _edit(call: Call, ctx: Context) -> dict:
     path = _abs(raw, ctx, call)
     if isinstance(i.get("content"), str):
         return {"kind": "write", "path": path, "content": i["content"]}
+    if isinstance(i.get("Content"), str) and not i.get("Append"):
+        return {"kind": "write", "path": path, "content": i["Content"]}
+    if isinstance(i.get("CodeContent"), str):
+        return {"kind": "write", "path": path, "content": i["CodeContent"]}
 
     pairs = edit_pairs(i)
     if pairs is None:
         return {"kind": "skip", "why": f"an edit the replay can't read ({call.name})"}
-    if isinstance(i.get("edits"), list):
+    if isinstance(i.get("edits") or i.get("Edits") or i.get("ReplacementChunks"), list):
         return {"kind": "edit", "path": path, "edits": [dict(zip(("old", "new", "replace_all"), p)) for p in pairs]}
     ((old, new, every),) = pairs
     return {"kind": "edit", "path": path, "old": old, "new": new, "replace_all": every}

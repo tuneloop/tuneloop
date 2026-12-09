@@ -656,7 +656,10 @@ fn pieces_gemini(body: &Value) -> Vec<Piece> {
     let Some(contents) = body.get("contents").and_then(Value::as_array) else {
         return pieces;
     };
-    for turn in contents {
+    let conv_id = crate::gemini::antigravity_conversation_id(body);
+    let is_subagent =
+        crate::gemini::antigravity_subagent_parent_id(body, conv_id.as_deref()).is_some();
+    for (turn_idx, turn) in contents.iter().enumerate() {
         let role = turn.get("role").and_then(Value::as_str).unwrap_or("user");
         let Some(parts) = turn.get("parts").and_then(Value::as_array) else {
             continue;
@@ -697,9 +700,23 @@ fn pieces_gemini(body: &Value) -> Vec<Piece> {
                 {
                     pieces.push(Piece::Result(result_text(resp.get("response"))));
                 } else if let Some(text) = part.get("text").and_then(Value::as_str) {
-                    let cleaned = strip_reminders(text);
-                    if !cleaned.trim().is_empty() {
-                        ask_texts.push(cleaned);
+                    if let Some(unwrapped) = crate::gemini::unwrap_user_request(text) {
+                        if !unwrapped.trim().is_empty() {
+                            ask_texts.push(unwrapped);
+                        }
+                    } else if turn_idx == 0 && is_subagent {
+                        if let Some(briefing) = crate::gemini::unwrap_subagent_briefing(text) {
+                            if !briefing.trim().is_empty() {
+                                ask_texts.push(briefing);
+                            }
+                        }
+                    } else if !text.contains("<SYSTEM_MESSAGE>")
+                        && !text.trim_start().starts_with("<CONTEXT_SUMMARY>")
+                    {
+                        let cleaned = strip_reminders(text);
+                        if !cleaned.trim().is_empty() {
+                            ask_texts.push(cleaned);
+                        }
                     }
                 }
             }
@@ -3835,5 +3852,24 @@ mod tests {
         let names: Vec<&str> = call.headers.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["content-type", "x-api-key", "anthropic-version"]);
         assert_eq!(call.secret_header, None);
+    }
+
+    #[test]
+    fn antigravity_subagent_opening_briefing_is_extracted_as_an_ask() {
+        let body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{"text": "<user_information>\nConversation ID: sub-1\n</user_information>"}]
+            },
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH content=Audit the payment migrations\n</SYSTEM_MESSAGE>"
+                }]
+            }]
+        });
+        let extracted = extract_so_far(Wire::GeminiGenerateContent, |_| None, &body)
+            .expect("subagent opening briefing extracts as an ask");
+        assert_eq!(extracted.turns.len(), 1);
+        assert_eq!(extracted.turns[0].user_text, "Audit the payment migrations");
     }
 }

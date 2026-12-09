@@ -11,6 +11,7 @@ export const HARNESS_LABEL: Record<string, string> = {
   codex: 'Codex',
   opencode: 'opencode',
   pi: 'pi',
+  antigravity: 'Antigravity',
 }
 
 export function sideParts(key: string): { harness: Harness; model: string } {

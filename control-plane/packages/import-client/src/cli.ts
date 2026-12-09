@@ -13,9 +13,9 @@ import { CLIENT_NAME, CLIENT_VERSION } from './version'
 
 const USAGE = `${CLIENT_NAME} ${CLIENT_VERSION}
 
-  Upload the sessions Claude Code, Codex, pi and OpenCode have kept on this
-  machine to a Tuneloop control plane, so studies can re-run them, and the
-  git history of the repos they ran in or read from, so each session can
+  Upload the sessions Claude Code, Codex, pi, OpenCode and Antigravity have kept
+  on this machine to a Tuneloop control plane, so studies can re-run them, and
+  the git history of the repos they ran in or read from, so each session can
   start where it did: the branches in use while they ran, read from this
   machine's clones.
 

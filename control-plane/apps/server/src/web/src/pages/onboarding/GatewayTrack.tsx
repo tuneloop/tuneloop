@@ -48,6 +48,7 @@ const HARNESS_TABS: ReadonlyArray<SegOption<GatewayHarness>> = [
   { value: 'codex', label: 'Codex' },
   { value: 'opencode', label: 'opencode' },
   { value: 'pi', label: 'pi' },
+  { value: 'antigravity', label: 'Antigravity' },
 ]
 
 export function GatewayTrack({
@@ -297,9 +298,20 @@ export function GatewayTrack({
           </div>
 
           <div className="flex flex-col gap-3">
-            {snippet.blocks.map((block) => (
-              <CommandBlock key={block.label} label={block.label} text={block.text} />
-            ))}
+            {snippet.blocks.map((block) =>
+              block.collapsible ? (
+                <details key={block.label} className="group rounded-control border border-border bg-surface/40">
+                  <summary className="cursor-pointer select-none px-3.5 py-2.5 text-[12.5px] font-medium text-muted-fg hover:text-fg">
+                    {block.label}
+                  </summary>
+                  <div className="px-3.5 pb-3.5">
+                    <CommandBlock text={block.text} />
+                  </div>
+                </details>
+              ) : (
+                <CommandBlock key={block.label} label={block.label} text={block.text} />
+              ),
+            )}
           </div>
 
           {snippet.footnote && <p className="text-[12.5px] text-muted-fg">{snippet.footnote}</p>}

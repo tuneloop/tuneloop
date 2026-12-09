@@ -20,12 +20,14 @@
 //! Formats sit below the layers ([`messages`]), so the reader and the decoder
 //! for one format share one conversion.
 
+pub mod antigravity;
 mod assemble;
 mod attachment;
 pub mod claude_code;
 pub mod codex;
 mod decode;
 mod exec;
+mod gemini;
 pub mod git;
 pub mod imported;
 mod messages;
@@ -186,6 +188,14 @@ pub fn source_of(harness: Option<&str>) -> String {
         Some("claude-cli") => "claude-code".to_string(),
         // `codex-tui`, `codex_exec`: every Codex front end, one transcript shape.
         Some(name) if name.starts_with("codex") => "codex".to_string(),
+        Some(name)
+            if name.eq_ignore_ascii_case("antigravity")
+                || name.eq_ignore_ascii_case("agy")
+                || name.to_ascii_lowercase().starts_with("antigravity-")
+                || name.to_ascii_lowercase().starts_with("agy-") =>
+        {
+            "antigravity".to_string()
+        }
         Some(name) => name.to_string(),
         None => "unknown".to_string(),
     }

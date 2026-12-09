@@ -20,7 +20,7 @@ from .. import recipe
 from ..replay import db as replay_db
 
 # The harnesses a session can run in: replay's.
-HARNESSES = ["claude-code", "codex", "opencode", "pi"]
+HARNESSES = ["claude-code", "codex", "opencode", "pi", "antigravity"]
 PICK_ATTEMPTS = mining_db.MAX_ATTEMPTS
 PREP_ATTEMPTS = 3
 TITLE_ATTEMPTS = 3

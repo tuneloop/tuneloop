@@ -496,11 +496,10 @@ pub fn read_of<'a>(
     match wire {
         Wire::AnthropicMessages => read_anthropic(value),
         Wire::OpenaiResponses => read_responses(header, value),
+        Wire::GeminiGenerateContent => read_gemini(value),
         // Nothing we serve sends one, and guessing at a shape we have never
         // captured would be a decision made on no evidence.
-        Wire::OpenaiChatCompletions | Wire::GeminiGenerateContent => {
-            TurnRead::plain(Turn::Indeterminate)
-        }
+        Wire::OpenaiChatCompletions => TurnRead::plain(Turn::Indeterminate),
     }
 }
 
@@ -516,6 +515,146 @@ fn read_anthropic(value: &serde_json::Value) -> TurnRead {
         Some(prompt) => TurnRead::plain(Turn::Harness(prompt)),
         None => TurnRead::plain(Turn::User),
     }
+}
+
+/// Google GenAI `v1beta` (`gemini_generate_content`) body, including
+/// Antigravity (`agy` CLI, Antigravity IDE, Antigravity 2.0) prompts.
+fn read_gemini(value: &serde_json::Value) -> TurnRead {
+    let gen_config = value
+        .get("generationConfig")
+        .or_else(|| value.get("generation_config"));
+    if gen_config
+        .and_then(|gc| {
+            gc.get("maxOutputTokens")
+                .or_else(|| gc.get("max_output_tokens"))
+        })
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|max| max <= QUOTA_PROBE_MAX_TOKENS)
+    {
+        return TurnRead::plain(Turn::Harness(HarnessPrompt::QuotaProbe));
+    }
+
+    if gemini_requests_a_title(gen_config) {
+        return TurnRead::plain(Turn::Harness(HarnessPrompt::ConversationTitle));
+    }
+
+    for sys in crate::gemini::system_instruction_texts(value) {
+        let trimmed = sys.trim_start();
+        if (trimmed.contains("PolicyGuardian") && !trimmed.contains("<user_information>"))
+            || trimmed.starts_with(SECURITY_MONITOR_OPENING)
+        {
+            return TurnRead::plain(Turn::Harness(HarnessPrompt::SecurityMonitor));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.contains("context summarization assistant")
+            || lower.contains("summarize the conversation history")
+            || lower.contains("<context_summary>"))
+            && !trimmed.contains("<user_information>")
+        {
+            return TurnRead::plain(Turn::Harness(HarnessPrompt::ConversationSummary));
+        }
+        if (lower.starts_with("generate a concise title")
+            || lower.starts_with("generate a short title")
+            || lower.starts_with("summarize the conversation title")
+            || lower.contains("title for this conversation"))
+            && !trimmed.contains("<user_information>")
+        {
+            return TurnRead::plain(Turn::Harness(HarnessPrompt::ConversationTitle));
+        }
+    }
+
+    let Some(contents) = value.get("contents").and_then(serde_json::Value::as_array) else {
+        return TurnRead::plain(Turn::Indeterminate);
+    };
+    let Some(last) = contents.last() else {
+        return TurnRead::plain(Turn::Continuation);
+    };
+    if last
+        .get("role")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("user")
+        == "model"
+    {
+        return TurnRead::plain(Turn::Continuation);
+    }
+
+    let Some(parts) = last.get("parts").and_then(serde_json::Value::as_array) else {
+        return TurnRead::plain(Turn::Continuation);
+    };
+    let has_fn_response = parts
+        .iter()
+        .any(|p| p.get("functionResponse").is_some() || p.get("function_response").is_some());
+
+    let conv_id = crate::gemini::antigravity_conversation_id(value);
+    if !has_fn_response
+        && contents.len() == 1
+        && crate::gemini::antigravity_subagent_parent_id(value, conv_id.as_deref()).is_some()
+        && !parts.iter().any(|p| {
+            p.get("text")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|t| t.trim_start().starts_with("<CONTEXT_SUMMARY>"))
+        })
+    {
+        return TurnRead::plain(Turn::Subagent);
+    }
+
+    let mut has_user_request = false;
+    let mut has_system_message = false;
+    let mut has_real_text = false;
+    let mut has_media = false;
+    for part in parts {
+        if part.get("inlineData").is_some() || part.get("inline_data").is_some() {
+            has_media = true;
+        }
+        if let Some(text) = part.get("text").and_then(serde_json::Value::as_str) {
+            if let Some(unwrapped) = crate::gemini::unwrap_user_request(text) {
+                if !unwrapped.trim().is_empty() {
+                    has_user_request = true;
+                }
+            } else if text.contains("<SYSTEM_MESSAGE>") {
+                has_system_message = true;
+            } else if text.trim_start().starts_with("<CONTEXT_SUMMARY>") {
+                // Post-compaction summary context: not a new developer prompt.
+            } else {
+                let cleaned = strip_reminders(text);
+                if !cleaned.trim().is_empty() && !is_synthetic(&cleaned) {
+                    has_real_text = true;
+                }
+            }
+        }
+    }
+
+    if has_user_request {
+        return TurnRead::plain(Turn::User);
+    }
+    if has_fn_response {
+        return TurnRead::plain(Turn::Continuation);
+    }
+    if has_media || has_real_text {
+        TurnRead::plain(Turn::User)
+    } else if has_system_message {
+        TurnRead::plain(Turn::Harness(HarnessPrompt::BackgroundEvent))
+    } else {
+        TurnRead::plain(Turn::Continuation)
+    }
+}
+
+fn gemini_requests_a_title(gen_config: Option<&serde_json::Value>) -> bool {
+    let Some(gc) = gen_config else {
+        return false;
+    };
+    let Some(schema) = gc
+        .get("responseSchema")
+        .or_else(|| gc.get("response_schema"))
+        .or_else(|| gc.get("responseJsonSchema"))
+        .or_else(|| gc.get("response_json_schema"))
+    else {
+        return false;
+    };
+    schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|props| props.len() == 1 && props.contains_key("title"))
 }
 
 /// The developer-visible text of the last message, when this request starts a
@@ -2003,5 +2142,112 @@ mod tests {
     fn an_empty_conversation_is_not_a_turn_start() {
         assert_eq!(anthropic(r#"{"messages":[]}"#).turn, Turn::Continuation);
         assert_eq!(anthropic(r#"{"max_tokens":8}"#).turn, Turn::Continuation);
+    }
+
+    #[test]
+    fn antigravity_gemini_turns_distinguish_user_continuation_subagent_background_and_side_calls() {
+        let gemini =
+            |body: serde_json::Value| read_of(Wire::GeminiGenerateContent, none, &body).turn;
+        let sys = serde_json::json!({
+            "parts": [{"text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: conv-1\n</user_information>"}]
+        });
+
+        // 1. User request
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": "<USER_REQUEST>\nfix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"}]
+                }]
+            })),
+            Turn::User
+        );
+
+        // 2. Tool continuation (`functionResponse`)
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [
+                    {"role": "user", "parts": [{"text": "<USER_REQUEST>\nfix\n</USER_REQUEST>"}]},
+                    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "/a"}}}]},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {"output": "hi"}}}]}
+                ]
+            })),
+            Turn::Continuation
+        );
+
+        // 3. Subagent turn 0 (`contents[0]` is `<SYSTEM_MESSAGE>` from parent conversation)
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=parent-uuid priority=MESSAGE_PRIORITY_HIGH content=Research repo\n</SYSTEM_MESSAGE>"}]
+                }]
+            })),
+            Turn::Subagent
+        );
+
+        // 4. Mid-session background wakeup (`<SYSTEM_MESSAGE>` with `/task-1` or mid-conversation)
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [
+                    {"role": "user", "parts": [{"text": "<USER_REQUEST>\nrun tests\n</USER_REQUEST>"}]},
+                    {"role": "model", "parts": [{"text": "Running."}]},
+                    {"role": "user", "parts": [{"text": "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:58:00Z sender=conv-1/task-9 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>"}]}
+                ]
+            })),
+            Turn::Harness(HarnessPrompt::BackgroundEvent)
+        );
+
+        // 5. PolicyGuardian, Title, and Compaction side calls, plus post-compaction continuation
+        //    and mid-loop `<USER_REQUEST>` beside `functionResponse`
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": {"parts": [{"text": "You are the PolicyGuardian Destruction Auditor. Evaluate command safety."}]},
+                "contents": [{"role": "user", "parts": [{"text": "rm -rf /"}]}]
+            })),
+            Turn::Harness(HarnessPrompt::SecurityMonitor)
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [{
+                    "role": "user",
+                    "parts": [{"text": "<CONTEXT_SUMMARY>\n# Parent Agent Messages\n1. [Message] timestamp=2026-12-07T05:57:56Z sender=parent-uuid priority=MESSAGE_PRIORITY_HIGH content=Research\n</CONTEXT_SUMMARY>"}]
+                }]
+            })),
+            Turn::Continuation
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": sys,
+                "contents": [
+                    {"role": "user", "parts": [{"text": "<USER_REQUEST>\nfirst\n</USER_REQUEST>"}]},
+                    {"role": "model", "parts": [{"functionCall": {"name": "read_file", "args": {"Path": "/a"}}}]},
+                    {"role": "user", "parts": [
+                        {"functionResponse": {"name": "read_file", "response": {"output": "hi"}}},
+                        {"text": "<USER_REQUEST>\nstop and check b instead\n</USER_REQUEST>"}
+                    ]}
+                ]
+            })),
+            Turn::User
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": {"parts": [{"text": "Generate a concise title for this conversation."}]},
+                "contents": [{"role": "user", "parts": [{"text": "transcript"}]}]
+            })),
+            Turn::Harness(HarnessPrompt::ConversationTitle)
+        );
+        assert_eq!(
+            gemini(serde_json::json!({
+                "systemInstruction": {"parts": [{"text": "You are a context summarization assistant. Summarize the conversation history for <CONTEXT_SUMMARY>."}]},
+                "contents": [{"role": "user", "parts": [{"text": "transcript"}]}]
+            })),
+            Turn::Harness(HarnessPrompt::ConversationSummary)
+        );
     }
 }

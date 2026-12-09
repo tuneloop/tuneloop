@@ -56,6 +56,9 @@ def test_every_arg_the_dockerfile_declares_is_given_from_the_code():
         "OPENCODE_VERSION": harness.OPENCODE_VERSION,
         "RIPGREP_VERSION": harness.RIPGREP_VERSION,
         "PI_VERSION": harness.PI_VERSION,
+        "ANTIGRAVITY_RELEASE": harness.ANTIGRAVITY_RELEASE,
+        "ANTIGRAVITY_AMD64_SHA512": harness.ANTIGRAVITY_AMD64_SHA512,
+        "ANTIGRAVITY_ARM64_SHA512": harness.ANTIGRAVITY_ARM64_SHA512,
     }
 
 
@@ -70,6 +73,7 @@ def test_the_bundle_names_every_version_and_the_dockerfile_itself():
     """A new version, or a changed Dockerfile, is a new bundle, so a new image."""
     b = harness_image.bundle()
     for part in (
+        f"antigravity={harness.ANTIGRAVITY_VERSION}",
         f"claude-code={harness.CLAUDE_CODE_VERSION}",
         f"codex={harness.CODEX_VERSION}",
         f"opencode={harness.OPENCODE_VERSION}",
@@ -317,6 +321,7 @@ def test_the_image_builds_and_each_harness_runs_from_its_mount_on_a_real_daemon(
                 ("codex", harness.CODEX_VERSION),
                 ("opencode", harness.OPENCODE_VERSION),
                 ("pi", harness.PI_VERSION),
+                ("agy", harness.ANTIGRAVITY_VERSION),
                 ("rg", None),
             ):
                 got = sb.exec(f"{command} --version", timeout=120)

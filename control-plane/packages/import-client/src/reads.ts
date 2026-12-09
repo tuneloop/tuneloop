@@ -13,9 +13,21 @@ import { homedir } from 'node:os'
 import { normalize } from 'node:path'
 
 /** The fields a tool takes a path in (mining's `start.others`). */
-const PATH_KEYS = ['file_path', 'filePath', 'path', 'notebook_path', 'workdir']
+const PATH_KEYS = [
+  'file_path',
+  'filePath',
+  'path',
+  'notebook_path',
+  'workdir',
+  'Path',
+  'TargetFile',
+  'SearchPath',
+  'SearchDirectory',
+  'DirectoryPath',
+  'File',
+]
 /** The fields a tool takes a command in. */
-const COMMAND_KEYS = ['command', 'cmd', 'script']
+const COMMAND_KEYS = ['command', 'cmd', 'script', 'CommandLine']
 /** A path below a home folder that a command names (mining's `_HOME_PATH`). */
 const HOME_PATH =
   /(?<![\w.$}])((?:~|\$HOME|\$\{HOME\})\/[^\s'"`;|&)<>,*]*|\/(?:(?:Users|home)\/[^\s'"`;|&)<>,*/]+|root)\/[^\s'"`;|&)<>,*]+)/g
@@ -73,6 +85,18 @@ export function readsOf(format: Format, contents: string[]): string[] {
         else if (kind === 'custom_tool_call') fromText(at(p, 'input'))
         else if (kind === 'local_shell_call') {
           fromInput({ command: at(p, 'action', 'command'), workdir: at(p, 'action', 'working_directory') })
+        }
+      } else if (format === 'antigravity-jsonl' && type === 'PLANNER_RESPONSE') {
+        const calls = at(row, 'tool_calls')
+        for (const call of Array.isArray(calls) ? calls : []) {
+          const rawArgs = at(call, 'args')
+          if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+            const decoded: Record<string, unknown> = {}
+            for (const [k, v] of Object.entries(rawArgs as Record<string, unknown>)) {
+              decoded[k] = typeof v === 'string' && v.startsWith('"') ? (parse(v) ?? v) : v
+            }
+            fromInput(decoded)
+          }
         }
       }
     }

@@ -879,6 +879,11 @@ async fn gemini_count_tokens(
     let route = match key.org.routing_for(&key.key_id, &model) {
         Some(Routed { routing, draft }) => {
             in_flight.routing_draft = draft.map(str::to_string);
+            if in_flight.lineage.is_anonymous() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    in_flight.enrich_from_gemini_value(&value);
+                }
+            }
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
@@ -1136,6 +1141,11 @@ async fn count_tokens(
     let route = match key.org.routing_for(&key.key_id, &model) {
         Some(Routed { routing, draft }) => {
             in_flight.routing_draft = draft.map(str::to_string);
+            if in_flight.lineage.is_anonymous() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    in_flight.enrich_from_gemini_value(&value);
+                }
+            }
             let (pin, sized) = read_pin(&*state.pins, &mut in_flight).await;
             let models = RegistryModels::new(
                 &key.org.registry,
@@ -2117,6 +2127,9 @@ async fn route_auto(
     // classifier's extractor needs it, and so do the anchors the probe walks.
     // §4's accepted cost is one parse per routed request, not one per reader.
     let parsed = serde_json::from_slice::<serde_json::Value>(body).ok();
+    if let Some(value) = parsed.as_ref() {
+        in_flight.enrich_from_gemini_value(value);
+    }
     let turn = match &parsed {
         Some(value) => tuneloop_core::turn::read_of(wire, header, value).turn,
         // Not the same as a continuation, and the distinction is the whole
@@ -6716,6 +6729,109 @@ providers:
             "MAX clamped to high by gpt-5 reasoning_effort_levels"
         );
         assert_eq!(recorded_up[1].0, "/v1/chat/completions");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn antigravity_gemini_requests_extract_harness_session_and_subagent_lineage() {
+        use tower::ServiceExt;
+
+        let stub = Router::new().fallback(|| async {
+            (
+                [(http::header::CONTENT_TYPE, "text/event-stream")],
+                "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\r\n\r\n",
+            )
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: gemini\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}/v1beta/openai\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models:\n      - id: gemini-4-carbon\n        upstream_id: gemini-4-carbon\n        other_wires:\n          - wire: gemini_generate_content\n            base_url: http://127.0.0.1:{port}\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("gem-key".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let root_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("user-agent", "google-genai-sdk/1.10.0 gl-go/go1.24")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "systemInstruction": {
+                        "parts": [{"text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: agy-root-1\n</user_information>"}]
+                    },
+                    "contents": [{"role": "user", "parts": [{"text": "<USER_REQUEST>\nhi\n</USER_REQUEST>"}]}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(root_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let root_captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let root_rec = crate::capture::build_record_for_test(&root_captured);
+        assert_eq!(root_rec.harness.as_deref(), Some("antigravity"));
+        assert_eq!(root_rec.session_id.as_deref(), Some("agy-root-1"));
+        assert_eq!(root_rec.agent_id, None);
+
+        let sub_req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("user-agent", "google-genai-sdk/1.10.0 gl-go/go1.24")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                serde_json::json!({
+                    "systemInstruction": {
+                        "parts": [{"text": "<user_information>\nApp Data Directory: /Users/b/.gemini/antigravity-cli\nConversation ID: agy-sub-1\n</user_information>"}]
+                    },
+                    "contents": [{"role": "user", "parts": [{"text": "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:56Z sender=agy-root-1 priority=MESSAGE_PRIORITY_HIGH content=Research\n</SYSTEM_MESSAGE>"}]}]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let sub_resp = app.oneshot(sub_req).await.unwrap();
+        assert_eq!(sub_resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(sub_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let sub_captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let sub_rec = crate::capture::build_record_for_test(&sub_captured);
+        assert_eq!(sub_rec.harness.as_deref(), Some("antigravity"));
+        assert_eq!(sub_rec.session_id.as_deref(), Some("agy-root-1"));
+        assert_eq!(sub_rec.agent_id.as_deref(), Some("agy-sub-1"));
 
         server.abort();
     }

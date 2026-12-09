@@ -160,8 +160,79 @@ def test_what_cannot_be_read_is_left_out_never_raised():
         ("*** Begin Patch\n*** Delete File: old.py\n*** End Patch", "old.py"),
         ({"input": "*** Begin Patch\n*** Update File: x.py\n*** End Patch"}, "x.py"),  # apply_patch as a function
         ("raw text input", "raw text input"),
+        ({"Path": "/r/a.rs", "Target": "x"}, "/r/a.rs"),  # Antigravity
+        ({"CommandLine": "cargo test -p core\necho ok", "toolSummary": "Test"}, "cargo test -p core"),
+        ({"TypeName": "research", "Role": "Repo Auditor", "Prompt": "Audit"}, "Repo Auditor"),
         (None, None),
     ],
 )
 def test_a_tool_input_is_shown_by_what_names_its_target(given, shown):
     assert short_input(given) == shown
+
+
+GEMINI_SSE = b"".join(
+    f"data: {json.dumps(chunk)}\r\n\r\n".encode()
+    for chunk in (
+        {"candidates": [{"content": {"role": "model", "parts": [{"thought": True, "text": "hmm"}]}}]},
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "\nI'll fix "}]}}]},
+        {"candidates": [{"content": {"role": "model", "parts": [{"text": "the rule.\nThen test it."}]}}]},
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "role": "model",
+                        "parts": [
+                            {"functionCall": {"name": "edit_file", "args": {"Path": "/repo/mining/rules.py"}}},
+                            {
+                                "functionCall": {
+                                    "name": "run_command",
+                                    "args": {"CommandLine": "cargo test -p core\necho done"},
+                                }
+                            },
+                        ],
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 40, "thoughtsTokenCount": 47},
+        },
+    )
+)
+
+
+@pytest.mark.parametrize("size", [1, 7, 64, None])
+def test_a_gemini_stream_gives_its_tools_its_texts_first_line_and_its_output_tokens(size):
+    assert tapped(SSE, GEMINI_SSE, size) == {
+        "tools": [
+            {"name": "edit_file", "input": "/repo/mining/rules.py"},
+            {"name": "run_command", "input": "cargo test -p core"},
+        ],
+        "text": "I'll fix the rule.",
+        "output_tokens": 87,
+        "error": None,
+    }
+
+
+def test_a_gemini_whole_json_reply_and_error_are_read_too():
+    whole = {
+        "candidates": [
+            {
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {"text": "Checking files."},
+                        {"functionCall": {"name": "read_file", "args": {"Path": "/r/a.rs"}}},
+                    ],
+                }
+            }
+        ],
+        "usageMetadata": {"candidatesTokenCount": 15, "thoughtsTokenCount": 5},
+    }
+    assert tapped("application/json", json.dumps(whole).encode(), 11) == {
+        "tools": [{"name": "read_file", "input": "/r/a.rs"}],
+        "text": "Checking files.",
+        "output_tokens": 20,
+        "error": None,
+    }
+    err = {"error": {"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"}}
+    assert tapped("application/json", json.dumps(err).encode())["error"] == "Resource has been exhausted"

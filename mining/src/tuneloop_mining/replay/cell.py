@@ -232,7 +232,7 @@ class Progress:
     def snapshot(self) -> dict:
         calls = list(self._calls)
         at = [c["at"] for c in calls if c.get("at") is not None]
-        model = [c for c in calls if str(c.get("path") or "").split("?")[0] in relay.MODEL_PATHS]
+        model = [c for c in calls if relay.is_model_path(str(c.get("path") or ""))]
         return {
             **self._phase,
             "since": self._since,
