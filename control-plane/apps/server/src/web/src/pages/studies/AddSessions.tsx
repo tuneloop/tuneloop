@@ -1,23 +1,30 @@
 /**
  * `+ Add sessions` dialog on `StudyPage` (AL-286):
- * Defaults random session count to `0` from the start so hand-picking specific
- * sessions never queues unexpected extra random sessions.
+ * - Right-sized `max-w-[620px]` modal
+ * - Auto-opens `SessionChooser` immediately (disabling sessions already in
+ *   `study.sessions` as `In study`), with random session sampling tucked behind
+ *   `+ Sample random sessions` naming the study's actual range
+ * - Uses the single-line `StudyEstimateBar`
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type SessionListItem, type Study, type StudyAddOptions } from '@/lib/api'
+import { formatSessionSpend } from '@/lib/session-format'
 import { meanSessionCost, studyEstimate } from '@/lib/study-rule'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { Alert, Field, Label } from '@/components/ui/misc'
-import { money, plural } from '../benchmarks/parts'
+import { Alert, Label } from '@/components/ui/misc'
+import { money, rangeText } from '../benchmarks/parts'
 import { isSignalStudy } from './results'
 import { SessionChooser } from './SessionChooser'
-import { EstimateTiles } from './study-form'
+import { StudyEstimateBar } from './study-form'
+import { defaultRandomSampleCount } from './study-modal'
 
 export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose: () => void; onAdded: () => void }) {
   const bySignals = isSignalStudy(study)
   const [chosen, setChosen] = useState<SessionListItem[]>([])
+  const [chooserOpen, setChooserOpen] = useState(true)
+  const [randomOpen, setRandomOpen] = useState(false)
   const [sessions, setSessions] = useState('0')
   const [options, setOptions] = useState<StudyAddOptions | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
@@ -35,8 +42,13 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
     }
   }, [study.id])
 
+  const existingSessionIds = useMemo(() => new Set(study.sessions.map((s) => s.sessionId)), [study.sessions])
+  const windowClause = useMemo(() => rangeText(study.since, study.until).replace(/^Sessions /, ''), [study])
+  const noRandomLeft = options !== null && options.sessionsLeft <= 0
+
   const wanted = Math.round(Number(sessions))
   const random = wanted > 0 ? wanted : 0
+  const showRandom = randomOpen || random > 0
   const total = chosen.length + random
   const configs = study.configs.length
   const estimate =
@@ -63,11 +75,13 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
         ? options.unready
         : !(wanted >= 0)
           ? 'Random session count must be 0 or greater.'
-          : total < 1
-            ? 'Choose at least one session, or set random sessions above 0.'
-            : runs > options.limits.runs
-              ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
-              : null
+          : random > 0 && noRandomLeft
+            ? 'No unstudied sessions remain in this study’s range.'
+            : total < 1
+              ? 'Choose at least one session.'
+              : runs > options.limits.runs
+                ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
+                : null
 
   async function submit() {
     if (why) return
@@ -82,6 +96,24 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
     }
   }
 
+  function enableRandomSample() {
+    if (noRandomLeft) return
+    setRandomOpen(true)
+    if (!(Math.round(Number(sessions)) > 0)) {
+      setSessions(String(defaultRandomSampleCount(options?.sessionsLeft)))
+    }
+    if (chosen.length === 0) setChooserOpen(false)
+  }
+
+  function clearRandomSample() {
+    setSessions('0')
+    setRandomOpen(false)
+    if (chosen.length === 0) setChooserOpen(true)
+  }
+
+  const chosenKnownCosts = chosen.map((s) => s.costUsd).filter((c): c is number => c !== null)
+  const chosenKnownUsd = chosenKnownCosts.length ? chosenKnownCosts.reduce((a, b) => a + b, 0) : null
+
   const refused =
     error instanceof ApiError && Array.isArray(error.payload.errors)
       ? (error.payload.errors as Array<{ message?: string }>)
@@ -91,6 +123,7 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
     <Dialog
       title="Add sessions"
       onClose={onClose}
+      className="max-w-[620px]"
       footer={
         <>
           {why ? <span className="mr-auto text-[12.5px] text-muted-fg">{why}</span> : null}
@@ -98,12 +131,12 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
             Cancel
           </Button>
           <Button size="sm" onClick={() => void submit()} disabled={busy || Boolean(why)}>
-            {busy ? 'Adding…' : `Add · ${study.force ? '' : 'up to '}${plural(estimate?.runs ?? 0, 'run')}`}
+            {busy ? 'Adding…' : 'Add sessions'}
           </Button>
         </>
       }
     >
-      <div className="flex flex-col gap-5">
+      <div className="flex flex-col gap-4">
         {error ? (
           <Alert>
             {error.message}
@@ -117,44 +150,102 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
           </Alert>
         ) : null}
         {loadError ? <Alert>Could not load study options: {loadError.message}</Alert> : null}
+
         <p className="text-[13px] text-muted-fg">
           New sessions run across every {bySignals ? 'routing config' : 'model'} in this study (including the baseline),
-          then ratings update automatically.
+          then update ratings.
         </p>
 
-        <div className="flex flex-col gap-3 rounded-control border border-border p-3.5">
-          <div className="flex flex-col gap-1.5">
-            <Label>Sessions to add</Label>
-            <SessionChooser value={chosen} onChange={setChosen} />
+        <div className="flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Label>Sessions</Label>
+              {total > 0 ? (
+                <span className="text-[12px] text-muted-fg">
+                  {chosen.length > 0 && random > 0
+                    ? `${chosen.length} selected + ${random} random`
+                    : chosen.length > 0
+                      ? `${chosen.length} selected`
+                      : `${random} random`}
+                  {chosenKnownUsd !== null && chosen.length > 0 ? ` · ${formatSessionSpend(chosenKnownUsd)}` : ''}
+                </span>
+              ) : null}
+            </div>
+            {!showRandom ? (
+              noRandomLeft ? (
+                <span
+                  className="text-[12px] text-subtle"
+                  title="Every eligible session in this study's range is already included"
+                >
+                  0 random sessions remaining
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={enableRandomSample}
+                  className="text-[12.5px] font-medium text-primary hover:underline"
+                >
+                  + Sample random sessions
+                </button>
+              )
+            ) : null}
           </div>
-          <div className="border-t border-border pt-3">
-            <Field label={chosen.length ? 'Additional random sessions' : 'Random sessions'}>
-              <Input
-                type="number"
-                min={0}
-                className="w-[96px] font-mono"
-                value={sessions}
-                onChange={(e) => setSessions(e.target.value)}
-              />
-            </Field>
-          </div>
-          <div className="text-[12.5px] text-muted-fg">
-            {random === 0 ? (
-              '0 random sessions — only the sessions you pick above will be added.'
-            ) : options ? (
-              <>
-                <b className="font-mono text-fg">{options.sessionsLeft}</b>{' '}
-                {options.sessionsLeft === 1 ? 'session' : 'sessions'} remaining in this study&rsquo;s range
-                {options.sessions.meanCostUsd !== null ? <> · {money(options.sessions.meanCostUsd)} avg spend</> : null}
-                .
-              </>
-            ) : (
-              'Checking remaining sessions in range…'
-            )}
-          </div>
+
+          <SessionChooser
+            value={chosen}
+            onChange={setChosen}
+            open={chooserOpen}
+            onOpenChange={setChooserOpen}
+            excludedIds={existingSessionIds}
+          />
+
+          {showRandom ? (
+            <div className="flex flex-col gap-1.5 rounded-control border border-border bg-muted/25 px-3 py-2.5">
+              <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                <span className="text-muted-fg">Sample</span>
+                <Input
+                  aria-label="Random session count"
+                  type="number"
+                  min={1}
+                  max={options?.sessionsLeft || undefined}
+                  className="h-8 w-[76px] font-mono text-[13px]"
+                  value={sessions}
+                  onChange={(e) => setSessions(e.target.value)}
+                />
+                <span className="text-muted-fg">random sessions ({windowClause})</span>
+                <button
+                  type="button"
+                  onClick={clearRandomSample}
+                  className="ml-auto text-[12px] text-muted-fg hover:text-danger"
+                >
+                  Remove
+                </button>
+              </div>
+              <div className="text-[12px] text-muted-fg">
+                {options ? (
+                  <>
+                    <b className="font-mono text-fg">{options.sessionsLeft}</b> unstudied{' '}
+                    {options.sessionsLeft === 1 ? 'session' : 'sessions'} remaining in range
+                    {options.sessions.meanCostUsd !== null ? (
+                      <> · {money(options.sessions.meanCostUsd)} avg spend</>
+                    ) : null}
+                    {bySignals ? ' · keeps sessions re-routed by a candidate' : null}
+                  </>
+                ) : (
+                  'Checking remaining sessions…'
+                )}
+              </div>
+            </div>
+          ) : null}
         </div>
 
-        <EstimateTiles estimate={estimate} configs={configs} force={study.force} bySignals={bySignals} />
+        <StudyEstimateBar
+          estimate={estimate}
+          sessions={total}
+          configs={configs}
+          force={study.force}
+          bySignals={bySignals}
+        />
       </div>
     </Dialog>
   )

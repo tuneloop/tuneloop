@@ -61,25 +61,36 @@ export function useSessionRange(initial: Preset = '30'): SessionRange {
   }
 }
 
+export function SessionRangeControls({ state }: { state: SessionRange }) {
+  return (
+    <div className="flex flex-wrap items-center gap-2.5">
+      <Seg options={PRESETS} value={state.preset} onChange={state.setPreset} />
+      {state.preset === 'custom' ? (
+        <div className="flex items-center gap-1.5 text-[13px] text-muted-fg">
+          <Input
+            type="date"
+            className="h-8 w-[142px] text-[12.5px]"
+            value={state.from}
+            onChange={(e) => state.setFrom(e.target.value)}
+          />
+          →
+          <Input
+            type="date"
+            className="h-8 w-[142px] text-[12.5px]"
+            value={state.to}
+            onChange={(e) => state.setTo(e.target.value)}
+          />
+          {!state.to ? <span className="text-[12px]">(open-ended)</span> : null}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 export function SessionRangeField({ state, label = 'Time window' }: { state: SessionRange; label?: string }) {
   return (
     <Field label={label}>
-      <div className="flex flex-wrap items-center gap-2.5">
-        <Seg options={PRESETS} value={state.preset} onChange={state.setPreset} />
-        {state.preset === 'custom' ? (
-          <div className="flex items-center gap-1.5 text-[13px] text-muted-fg">
-            <Input
-              type="date"
-              className="w-[150px]"
-              value={state.from}
-              onChange={(e) => state.setFrom(e.target.value)}
-            />
-            →
-            <Input type="date" className="w-[150px]" value={state.to} onChange={(e) => state.setTo(e.target.value)} />
-            {!state.to ? <span className="text-[12px]">(open-ended)</span> : null}
-          </div>
-        ) : null}
-      </div>
+      <SessionRangeControls state={state} />
     </Field>
   )
 }
