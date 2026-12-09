@@ -48,6 +48,9 @@ def args() -> dict[str, str]:
         "OPENCODE_VERSION": harness.OPENCODE_VERSION,
         "RIPGREP_VERSION": harness.RIPGREP_VERSION,
         "PI_VERSION": harness.PI_VERSION,
+        "ANTIGRAVITY_RELEASE": harness.ANTIGRAVITY_RELEASE,
+        "ANTIGRAVITY_AMD64_SHA512": harness.ANTIGRAVITY_AMD64_SHA512,
+        "ANTIGRAVITY_ARM64_SHA512": harness.ANTIGRAVITY_ARM64_SHA512,
     }
 
 

@@ -41,13 +41,26 @@ KEYS = (
     "file_path",
     "filePath",
     "notebook_path",
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
     "command",
     "cmd",
+    "CommandLine",
     "pattern",
     "query",
+    "Query",
     "url",
+    "Url",
     "path",
+    "SearchPath",
+    "SearchDirectory",
+    "DirectoryPath",
+    "File",
     "description",
+    "Role",
+    "Description",
+    "toolSummary",
     "input",
 )
 _PATCHED = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
@@ -110,6 +123,8 @@ class Tap:
         self._rest, self._skip, self._event = bytearray(), False, None  # a line not yet ended
         self._body = bytearray()
         self._blocks: dict = {}  # a Messages block being streamed, by index: a tool's name and input, or text
+        self._gemini_text: list[str] = []
+        self._gemini_text_size = 0
         self.tools: list[dict] = []
         self.text: str | None = None
         self.output_tokens: int | None = None
@@ -133,6 +148,8 @@ class Tap:
                 self._whole(json.loads(bytes(self._body)))
             except Exception:
                 pass
+        if self._gemini_text and self.text is None:
+            self._said("".join(self._gemini_text))
         return {"tools": list(self.tools), "text": self.text, "output_tokens": self.output_tokens, "error": self.error}
 
     # -- a stream ---------------------------------------------------------------------
@@ -208,11 +225,13 @@ class Tap:
             self._usage(response.get("usage"))
             if kind == "response.failed":
                 self.error = (response.get("error") or {}).get("message") or "the response failed"
+        elif "candidates" in event or "usageMetadata" in event or isinstance(event.get("error"), dict):
+            self._gemini(event, streaming=True)
 
     # -- what either wire says ----------------------------------------------------------
 
     def _whole(self, body: dict) -> None:
-        """A reply sent whole: a Messages message, or a Responses response."""
+        """A reply sent whole: a Messages message, a Responses response, or a Gemini generateContent body."""
         for block in body.get("content") or []:
             if str(block.get("type", "")).endswith("tool_use"):
                 self._tool(block.get("name"), short_input(block.get("input")))
@@ -221,6 +240,34 @@ class Tap:
         for item in body.get("output") or []:
             self._item(item)
         self._usage(body.get("usage"))
+        if "candidates" in body or "usageMetadata" in body or isinstance(body.get("error"), dict):
+            self._gemini(body, streaming=False)
+
+    def _gemini(self, body: dict, *, streaming: bool) -> None:
+        if isinstance(err := body.get("error"), dict):
+            self.error = err.get("message") or err.get("status") or "error"
+        candidates = body.get("candidates")
+        first = candidates[0] if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict) else {}
+        content = first.get("content") if isinstance(first.get("content"), dict) else {}
+        for part in content.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            if isinstance(fc := part.get("functionCall"), dict):
+                self._tool(fc.get("name"), short_input(fc.get("args")))
+            elif isinstance(text := part.get("text"), str) and not part.get("thought"):
+                if streaming:
+                    if self._gemini_text_size < TEXT_CAP:
+                        self._gemini_text.append(text)
+                        self._gemini_text_size += len(text)
+                else:
+                    self._said(text)
+        if isinstance(meta := body.get("usageMetadata"), dict):
+            cand = meta.get("candidatesTokenCount")
+            thought = meta.get("thoughtsTokenCount")
+            if isinstance(cand, int) or isinstance(thought, int):
+                self.output_tokens = (cand if isinstance(cand, int) else 0) + (
+                    thought if isinstance(thought, int) else 0
+                )
 
     def _item(self, item: dict) -> None:
         """One of a Responses reply's output items: a message, or a call of a function or a custom tool."""

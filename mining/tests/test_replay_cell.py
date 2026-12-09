@@ -1311,11 +1311,15 @@ def test_a_run_whose_sandbox_the_daemon_will_not_start_is_handed_back_to_wait(co
     assert out.status == "waiting" and "did not answer the start" in out.error
 
 
-def test_every_harness_a_run_may_name_has_an_adapter():
-    (migration,) = (Path(__file__).parents[2] / "migrations").glob("*_studies.sql")
-    sql = migration.read_text()
-    allowed = re.search(r"harness\s+text\s+not null check \(harness in \(([^)]*)\)\)", sql).group(1)
-    assert {h.strip(" '") for h in allowed.split(",")} == set(harness.ADAPTERS)
+def test_every_harness_a_run_may_name_has_an_adapter(conn):
+    for table in ("study_runs", "replay_runs"):
+        (defn,) = conn.execute(
+            "select pg_get_constraintdef(c.oid) from pg_constraint c "
+            "where c.conrelid = %s::regclass and c.conname = %s",
+            (table, f"{table}_harness_check"),
+        ).fetchone()
+        allowed = set(re.findall(r"'([^']+)'::text", defn))
+        assert allowed == set(harness.ADAPTERS), (table, defn)
 
 
 def test_a_session_prepped_on_another_provider_is_an_error(conn):
