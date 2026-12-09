@@ -50,6 +50,32 @@ const MARK_LABEL: Record<string, string> = {
   background_task: 'Notification',
 }
 
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      // Fall through to execCommand fallback on permission or insecure-context rejection.
+    }
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.left = '-9999px'
+    ta.style.top = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand('copy')
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
+}
+
 // ---- Helpers ----------------------------------------------------------------
 
 function clipLine(s: string | null | undefined, n: number): string {
@@ -1307,12 +1333,17 @@ export function renderSession(opts: DrawerOptions): () => void {
   if (copyLinkBtn) {
     copyLinkBtn.onclick = () => {
       const url = `${window.location.origin}${window.location.pathname}?win=all&session=${encodeURIComponent(s.id)}`
-      void navigator.clipboard?.writeText(url)
-      copyLinkBtn.textContent = 'Copied ✓'
-      window.clearTimeout(copyTimer)
-      copyTimer = window.setTimeout(() => {
-        copyLinkBtn.textContent = 'Copy link'
-      }, 1600)
+      void copyTextToClipboard(url).then((ok) => {
+        if (ok) {
+          copyLinkBtn.textContent = 'Copied ✓'
+          window.clearTimeout(copyTimer)
+          copyTimer = window.setTimeout(() => {
+            copyLinkBtn.textContent = 'Copy link'
+          }, 1600)
+        } else {
+          window.prompt('Copy link to this session:', url)
+        }
+      })
     }
   }
   for (const b of $$('.dtab')) b.onclick = () => showTab(b.getAttribute('data-dtab') || 'transcript')
@@ -1423,6 +1454,12 @@ export function renderSession(opts: DrawerOptions): () => void {
       si.oninput = () => filterOutline(si.value)
       si.onkeydown = (e) => {
         if (e.key === 'Enter') $('.tx-ol-item:not(.tx-ol-hide)')?.click()
+        if (e.key === 'Escape') {
+          e.stopPropagation()
+          olPanel?.classList.remove('on')
+          olBtn?.classList.remove('on')
+          si.blur()
+        }
       }
     }
   }

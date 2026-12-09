@@ -773,6 +773,7 @@ export interface SessionListItem {
 export interface SessionCursor {
   beforeAt: string
   beforeId: string
+  beforeVal?: number
 }
 
 export interface TranscriptTool {
@@ -842,6 +843,7 @@ export type SessionSortDir = 'asc' | 'desc'
 export interface SessionListTotals {
   count: number
   costUsd: number
+  artifactCostUsd?: number
   hasAnySessions: boolean
   pendingCaptures: number
 }
@@ -888,6 +890,8 @@ export interface SessionQuery {
   artifact_linked?: '1'
   sort?: SessionSort
   dir?: SessionSortDir
+  /** `1`: include `totals` and `facets` on the first page (`Sessions` tab). */
+  meta?: '1'
   limit?: string
   offset?: string
 }
@@ -899,6 +903,7 @@ export const sessions = {
     if (cursor) {
       params.set('beforeAt', cursor.beforeAt)
       params.set('beforeId', cursor.beforeId)
+      if (cursor.beforeVal !== undefined) params.set('beforeVal', String(cursor.beforeVal))
     }
     return api.get<SessionListResponse>(`/api/sessions?${params}`)
   },

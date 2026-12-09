@@ -76,6 +76,8 @@ export type SessionSortDir = 'asc' | 'desc'
 export interface SessionListTotals {
   count: number
   costUsd: number
+  /** Total attributed spend across all matching sessions when `artifactId` is set. */
+  artifactCostUsd?: number
   hasAnySessions: boolean
   pendingCaptures: number
 }
@@ -131,8 +133,8 @@ export interface SessionListOptions {
   dir?: SessionSortDir
   limit?: number
   offset?: number
-  /** Keyset cursor: the `startedAt` and `id` of the last row already seen (used when `sort` is `'started'`). */
-  before?: { startedAt: Date; id: string }
+  /** Keyset cursor: the sort value (for `cost`/`tools`), `startedAt`, and `id` of the last row already seen. */
+  before?: { startedAt: Date; id: string; val?: number }
 }
 
 /** Whose sessions a viewer below admin may open: their own, and a team lead's team's. */
@@ -198,6 +200,7 @@ interface ListRow {
   ownerName: string | null
   ownerEmail: string | null
   synthetic: string | null
+  artifactCostUsd?: number | null
 }
 
 function item(row: ListRow): SessionListItem {
@@ -218,6 +221,9 @@ function item(row: ListRow): SessionListItem {
     runnable: Boolean(row.runnable),
     owner: row.ownerId && row.ownerEmail ? { id: row.ownerId, name: row.ownerName, email: row.ownerEmail } : null,
     synthetic: row.synthetic,
+    ...(row.artifactCostUsd !== undefined
+      ? { artifactCostUsd: row.artifactCostUsd == null ? null : Number(row.artifactCostUsd) }
+      : {}),
   }
 }
 
@@ -272,9 +278,9 @@ function appendFilterWhere(where: string[], bind: (v: unknown) => string, option
 }
 
 /**
- * An organization's rebuilt sessions, newest first by default. Keyset paginated on
- * `(started_at, session_id)` when sorted by `started` descending; supports
- * sorting by `cost` and `tools` with `offset` pagination.
+ * An organization's rebuilt sessions, newest first by default. Keyset paginated
+ * across `started`, `cost` (attributed spend on artifact drill-ins, else total
+ * `cost_usd`), and `tools`.
  */
 export async function listSessions(
   db: DB,
@@ -285,56 +291,70 @@ export async function listSessions(
   const sort: SessionSort = options.sort ?? 'started'
   const dir: SessionSortDir = options.dir ?? 'desc'
   const sqlDir = dir === 'asc' ? 'ASC' : 'DESC'
+  const op = dir === 'asc' ? '>' : '<'
   const params: unknown[] = [orgId]
   const where = ['s.org_id = $1', REBUILT]
   const bind = (value: unknown) => {
     params.push(value)
     return `$${params.length}`
   }
+
+  let artifactLateral = ''
+  let selectCols = COLUMNS
+  if (options.artifactId) {
+    const artParam = bind(options.artifactId)
+    const artIds = options.artifactSubtree ? artifactSubtreeSql('s.org_id', artParam) : artParam
+    artifactLateral = `LEFT JOIN LATERAL (
+      SELECT SUM(d.cost_usd) AS "artifactCostUsd"
+        FROM (
+          SELECT DISTINCT u.idx, u.cost_usd
+            FROM block_artifacts_resolved ba
+            JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
+            JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
+           WHERE ba.org_id = s.org_id AND ba.session_id = s.session_id AND ba.artifact_id IN (${artIds})
+        ) d
+    ) ac ON true`
+    selectCols = `${COLUMNS}, ac."artifactCostUsd"`
+  }
+
   appendScopeWhere(where, bind, options)
   appendFilterWhere(where, bind, options)
-  if (options.before && sort === 'started') {
-    const op = dir === 'asc' ? '>' : '<'
-    where.push(`(s.started_at, s.session_id) ${op} (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
-  }
-  const orderBy =
+
+  const tieAt = `COALESCE(s.started_at, 'epoch'::timestamptz)`
+  const valExpr =
     sort === 'cost'
-      ? `COALESCE(s.cost_usd, -1) ${sqlDir}, s.started_at DESC, s.session_id DESC`
-      : sort === 'tools'
-        ? `COALESCE(s.n_tool_calls, -1) ${sqlDir}, s.started_at DESC, s.session_id DESC`
-        : `s.started_at ${sqlDir}, s.session_id ${sqlDir}`
+      ? options.artifactId
+        ? `COALESCE(ac."artifactCostUsd", -1)`
+        : `COALESCE(s.cost_usd, -1)`
+      : `COALESCE(s.n_tool_calls, -1)`
+
+  if (options.before) {
+    if (sort === 'started') {
+      where.push(`(s.started_at, s.session_id) ${op} (${bind(options.before.startedAt)}, ${bind(options.before.id)})`)
+    } else if (options.before.val !== undefined) {
+      where.push(
+        `(${valExpr}, ${tieAt}, s.session_id) ${op} (${bind(options.before.val)}, ${bind(options.before.startedAt)}, ${bind(options.before.id)})`,
+      )
+    }
+  }
+
+  const orderBy =
+    sort === 'started'
+      ? `s.started_at ${sqlDir}, s.session_id ${sqlDir}`
+      : `${valExpr} ${sqlDir}, ${tieAt} ${sqlDir}, s.session_id ${sqlDir}`
   const offsetSql =
     !options.before && options.offset && options.offset > 0 ? ` OFFSET ${bind(Math.min(options.offset, 10_000))}` : ''
   const rows = await db.all<ListRow>(
-    `SELECT ${COLUMNS}
+    `SELECT ${selectCols}
        FROM sessions s
        ${OWNER}
+       ${artifactLateral}
       WHERE ${where.join(' AND ')}
       ORDER BY ${orderBy}
       LIMIT ${limit}${offsetSql}`,
     params,
   )
-  const mapped = rows.map(item)
-  if (options.artifactId && mapped.length > 0) {
-    const ids = options.artifactSubtree ? artifactSubtreeSql('$1', '$2') : '$2'
-    const costRows = await db.all<{ sessionId: string; costUsd: number }>(
-      `SELECT d.session_id AS "sessionId", SUM(d.cost_usd) AS "costUsd"
-         FROM (
-           SELECT DISTINCT u.session_id, u.idx, u.cost_usd
-             FROM block_artifacts_resolved ba
-             JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
-             JOIN usage_facts u ON u.org_id = bu.org_id AND u.session_id = bu.session_id AND u.idx = bu.usage_idx
-            WHERE ba.org_id = $1 AND ba.session_id = ANY($3::text[]) AND ba.artifact_id IN (${ids})
-         ) d
-        GROUP BY d.session_id`,
-      [orgId, options.artifactId, mapped.map((s) => s.id)],
-    )
-    const bySession = new Map(costRows.map((r) => [r.sessionId, Number(r.costUsd)]))
-    for (const s of mapped) {
-      s.artifactCostUsd = bySession.get(s.id) ?? null
-    }
-  }
-  return mapped
+  return rows.map(item)
 }
 
 /**
@@ -372,7 +392,7 @@ export async function sessionListMeta(
   if (!options.synthetic) orgWhere.push('s.synthetic IS NULL')
   if (options.visibleTo) orgWhere.push(visibleSql(options.visibleTo, bindOrg))
 
-  const [agg, facetRow, orgRow] = await Promise.all([
+  const [agg, artAgg, facetRow, hasAnyRow, pendingRow] = await Promise.all([
     db.get<{ count: number; costUsd: number }>(
       `SELECT COUNT(*)::int AS count, COALESCE(SUM(s.cost_usd), 0) AS "costUsd"
          FROM sessions s
@@ -380,6 +400,30 @@ export async function sessionListMeta(
         WHERE ${filterWhere.join(' AND ')}`,
       filterParams,
     ),
+    options.artifactId
+      ? (() => {
+          const artParams: unknown[] = [...filterParams]
+          const bindArt = (v: unknown) => {
+            artParams.push(v)
+            return `$${artParams.length}`
+          }
+          const artId = bindArt(options.artifactId)
+          const artIds = options.artifactSubtree ? artifactSubtreeSql('s.org_id', artId) : artId
+          return db.get<{ costUsd: number }>(
+            `SELECT COALESCE(SUM(d.cost_usd), 0) AS "costUsd"
+               FROM (
+                 SELECT DISTINCT uf.session_id, uf.idx, uf.cost_usd
+                   FROM sessions s
+                   ${OWNER}
+                   JOIN block_artifacts_resolved ba ON ba.org_id = s.org_id AND ba.session_id = s.session_id
+                   JOIN block_usage bu ON bu.org_id = ba.org_id AND bu.session_id = ba.session_id AND bu.block_idx = ba.block_idx
+                   JOIN usage_facts uf ON uf.org_id = bu.org_id AND uf.session_id = bu.session_id AND uf.idx = bu.usage_idx
+                  WHERE ${filterWhere.join(' AND ')} AND ba.artifact_id IN (${artIds})
+               ) d`,
+            artParams,
+          )
+        })()
+      : Promise.resolve(null),
     db.get<{ sources: string[] | null; repos: string[] | null; hasGateway: boolean; hasImported: boolean }>(
       `SELECT ARRAY_AGG(DISTINCT s.source ORDER BY s.source) AS sources,
               ARRAY_AGG(DISTINCT s.repo ORDER BY s.repo) FILTER (WHERE s.repo IS NOT NULL AND s.repo <> '') AS repos,
@@ -390,12 +434,27 @@ export async function sessionListMeta(
         WHERE ${scopeWhere.join(' AND ')}`,
       scopeParams,
     ),
-    db.get<{ hasAny: boolean; pending: number }>(
-      `SELECT COALESCE(BOOL_OR(${REBUILT}), false) AS "hasAny",
-              COUNT(*) FILTER (WHERE NOT ${REBUILT} AND s.cost_source = 'gateway')::int AS pending
+    db.get<{ hasAny: boolean }>(
+      `SELECT EXISTS (
+         SELECT 1
+           FROM sessions s
+           JOIN session_blobs b ON b.org_id = s.org_id AND b.session_id = s.session_id
+           ${OWNER}
+          WHERE ${orgWhere.join(' AND ')}
+       ) AS "hasAny"`,
+      orgParams,
+    ),
+    db.get<{ pending: number }>(
+      `SELECT COUNT(*)::int AS pending
          FROM sessions s
          ${OWNER}
-        WHERE ${orgWhere.join(' AND ')}`,
+        WHERE ${orgWhere.join(' AND ')}
+          AND (s.rebuilt_captures IS NULL OR s.rebuilt_captures < s.captures)
+          AND s.last_request_at >= now() - interval '2 hours'
+          AND s.cost_source = 'gateway'
+          AND s.rebuild_error IS NULL
+          AND s.rebuild_attempts < 5
+          AND NOT ${REBUILT}`,
       orgParams,
     ),
   ])
@@ -404,8 +463,9 @@ export async function sessionListMeta(
     totals: {
       count: Number(agg?.count ?? 0),
       costUsd: Number(agg?.costUsd ?? 0),
-      hasAnySessions: Boolean(orgRow?.hasAny),
-      pendingCaptures: Number(orgRow?.pending ?? 0),
+      ...(artAgg ? { artifactCostUsd: Number(artAgg.costUsd ?? 0) } : {}),
+      hasAnySessions: Boolean(hasAnyRow?.hasAny),
+      pendingCaptures: Number(pendingRow?.pending ?? 0),
     },
     facets: {
       sources: facetRow?.sources ?? [],

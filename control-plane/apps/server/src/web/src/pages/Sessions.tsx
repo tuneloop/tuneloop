@@ -205,9 +205,9 @@ function queryFor(f: Filters): SessionQuery {
   }
 }
 
-function cacheKeyOf(f: Filters, userId: string | undefined): string {
+function cacheKeyOf(f: Filters, viewerKey: string): string {
   return JSON.stringify({
-    u: userId ?? '',
+    v: viewerKey,
     win: f.win,
     from: f.from,
     to: f.to,
@@ -245,7 +245,8 @@ export function Sessions() {
 
   const [filters, setFilters] = useState<Filters>(readFilters)
   const [qInput, setQInput] = useState(filters.q)
-  const cacheKey = useMemo(() => cacheKeyOf(filters, me?.user.id), [filters, me?.user.id])
+  const viewerKey = me ? `${me.org?.id ?? ''}:${me.user.id}:${me.user.role}:${me.user.team?.id ?? ''}` : ''
+  const cacheKey = useMemo(() => cacheKeyOf(filters, viewerKey), [filters, viewerKey])
   const initialCached = LIST_CACHE.get(cacheKey)
 
   const [rows, setRows] = useState<SessionListItem[] | null>(() => initialCached?.rows ?? null)
@@ -274,15 +275,19 @@ export function Sessions() {
   openRef.current = open
   const importingRef = useRef(importing)
   importingRef.current = importing
+  const cacheKeyRef = useRef(cacheKey)
+  cacheKeyRef.current = cacheKey
+  const fetchGenRef = useRef(0)
 
   useEffect(() => {
     if (welcomeGateway) window.history.replaceState({}, '', urlFor(filters, open, importing))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [welcomeGateway])
 
-  // Fetch the list for the active filters, serving cached results immediately when available.
+  // Fetch the first page (with `meta: '1'`) for the active filters, serving cached results immediately when available.
   useEffect(() => {
     let live = true
+    const gen = ++fetchGenRef.current
     const cached = LIST_CACHE.get(cacheKey)
     if (cached && reloadTick === 0) {
       setRows(cached.rows)
@@ -291,13 +296,17 @@ export function Sessions() {
       setHidden(cached.hidden)
       if (cached.totals) setTotals(cached.totals)
       if (cached.facets) setFacets(cached.facets)
+    } else {
+      setCursor(null)
+      setNextOffset(null)
     }
     setLoading(true)
+    setLoadingMore(false)
     setError(null)
     sessions
-      .list(queryFor(filters))
+      .list({ ...queryFor(filters), meta: '1' })
       .then((res) => {
-        if (!live) return
+        if (!live || fetchGenRef.current !== gen) return
         const nextPage: CachedPage = {
           rows: res.sessions,
           nextCursor: res.nextCursor,
@@ -314,28 +323,50 @@ export function Sessions() {
         setTotals(nextPage.totals)
         setFacets(nextPage.facets)
       })
-      .catch((err: unknown) => live && setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
-      .finally(() => live && setLoading(false))
+      .catch((err: unknown) => {
+        if (live && fetchGenRef.current === gen) {
+          setError(err instanceof ApiError ? err : new ApiError(0, String(err)))
+        }
+      })
+      .finally(() => {
+        if (live && fetchGenRef.current === gen) setLoading(false)
+      })
     return () => {
       live = false
     }
   }, [cacheKey, filters, reloadTick])
 
   const more = useCallback(() => {
-    if (!cursor && nextOffset == null) return
+    if (loading || loadingMore || (!cursor && nextOffset == null)) return
+    const reqKey = cacheKey
+    const reqGen = fetchGenRef.current
     setLoadingMore(true)
     const q = queryFor(filters)
     if (!cursor && nextOffset != null) q.offset = String(nextOffset)
     sessions
       .list(q, cursor)
       .then((res) => {
-        setRows((prev) => [...(prev ?? []), ...res.sessions])
+        if (cacheKeyRef.current !== reqKey || fetchGenRef.current !== reqGen) return
+        setRows((prev) => {
+          const base = prev ?? []
+          const seen = new Set(base.map((x) => x.id))
+          const fresh = res.sessions.filter((x) => !seen.has(x.id))
+          return [...base, ...fresh]
+        })
         setCursor(res.nextCursor)
         setNextOffset(res.nextOffset ?? null)
       })
-      .catch((err: unknown) => setError(err instanceof ApiError ? err : new ApiError(0, String(err))))
-      .finally(() => setLoadingMore(false))
-  }, [cursor, filters, nextOffset])
+      .catch((err: unknown) => {
+        if (cacheKeyRef.current === reqKey && fetchGenRef.current === reqGen) {
+          setError(err instanceof ApiError ? err : new ApiError(0, String(err)))
+        }
+      })
+      .finally(() => {
+        if (cacheKeyRef.current === reqKey && fetchGenRef.current === reqGen) {
+          setLoadingMore(false)
+        }
+      })
+  }, [cacheKey, cursor, filters, loading, loadingMore, nextOffset])
 
   useEffect(() => {
     if (!canSeeEveryone && !leadsTeam) return
@@ -484,6 +515,11 @@ export function Sessions() {
         from: '',
         to: '',
         q: '',
+        user: '',
+        team: '',
+        costSource: 'all',
+        sources: [],
+        repos: [],
         artifact: art.id,
         artifactLabel: art.label,
         subtree: art.subtree,
@@ -716,6 +752,7 @@ export function Sessions() {
           selected={selected}
           selectedSpend={selectedSpend}
           hasMore={hasMore}
+          loading={loading}
           loadingMore={loadingMore}
           onSort={sortBy}
           onOpen={openSession}
@@ -888,6 +925,7 @@ function SessionTableCard({
   selected,
   selectedSpend,
   hasMore,
+  loading,
   loadingMore,
   onSort,
   onOpen,
@@ -907,6 +945,7 @@ function SessionTableCard({
   selected: Map<string, number>
   selectedSpend: number
   hasMore: boolean
+  loading: boolean
   loadingMore: boolean
   onSort: (col: SessionSort) => void
   onOpen: (id: string) => void
@@ -930,6 +969,7 @@ function SessionTableCard({
   const totalCount = totals?.count ?? rows.length
   const summarySpend = useMemo(() => {
     if (artifactFiltered) {
+      if (totals?.artifactCostUsd !== undefined) return totals.artifactCostUsd
       let sum = 0
       for (const r of rows) sum += r.artifactCostUsd ?? 0
       return sum
@@ -1211,7 +1251,7 @@ function SessionTableCard({
           <span className="text-[12.5px] text-muted-fg">
             Showing {count(rows.length)} of {count(totalCount)} sessions
           </span>
-          <Button variant="outline" size="sm" onClick={onMore} disabled={loadingMore}>
+          <Button variant="outline" size="sm" onClick={onMore} disabled={loading || loadingMore}>
             {loadingMore ? 'Loading…' : 'Load more'}
           </Button>
         </div>
@@ -1294,7 +1334,28 @@ function Drawer({
     const prevOverflow = document.body.style.overflow
     document.body.style.overflow = 'hidden'
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      const drawerEl = drawerRef.current
+      if (drawerEl) {
+        const openOutline = drawerEl.querySelector<HTMLElement>('.tx-outline.on')
+        if (openOutline) {
+          openOutline.classList.remove('on')
+          drawerEl.querySelector<HTMLElement>('.tx-ol-btn')?.classList.remove('on')
+          return
+        }
+        const active = document.activeElement
+        if (
+          active instanceof HTMLElement &&
+          drawerEl.contains(active) &&
+          (active instanceof HTMLInputElement ||
+            active instanceof HTMLTextAreaElement ||
+            active instanceof HTMLSelectElement)
+        ) {
+          active.blur()
+          return
+        }
+      }
+      onClose()
     }
     window.addEventListener('keydown', onKey)
     return () => {

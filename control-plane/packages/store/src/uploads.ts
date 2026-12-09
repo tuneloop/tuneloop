@@ -51,6 +51,13 @@ export async function recordUpload(db: DB, input: UploadInput): Promise<{ id: st
     ],
   )
   if (inserted) return { id: inserted.id, deduped: false }
+  const touched = await db.get<{ id: string }>(
+    `UPDATE session_uploads SET received_at = clock_timestamp()
+      WHERE org_id = $1 AND content_hash = $2 AND user_id = $3
+      RETURNING id`,
+    [input.orgId, input.contentHash, input.userId],
+  )
+  if (touched) return { id: touched.id, deduped: true }
   const existing = await db.get<{ id: string }>(
     `SELECT id FROM session_uploads WHERE org_id = $1 AND content_hash = $2`,
     [input.orgId, input.contentHash],

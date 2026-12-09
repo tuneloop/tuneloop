@@ -20,9 +20,14 @@ export interface Summary {
   branch: string | null
 }
 
+const REPO_SLUG = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/
+
 export function summaryOf(doc: Document): Summary {
   const start = doc.git?.start
   const remote = start?.remote?.trim() || null
+  const projectRepo = doc.project.repo
+    ? (repoOfRemote(doc.project.repo) ?? (REPO_SLUG.test(doc.project.repo) ? doc.project.repo : null))
+    : null
   return {
     provider: doc.provider,
     startedAt: doc.startedAt ? new Date(doc.startedAt) : null,
@@ -32,7 +37,7 @@ export function summaryOf(doc: Document): Summary {
     tokens: { ...doc.tokens },
     firstPrompt: firstPrompt(doc.events),
     cwd: start?.cwd ?? doc.project.cwd ?? null,
-    repo: repoOfRemote(remote) ?? doc.project.repo ?? remote,
+    repo: repoOfRemote(remote) ?? projectRepo,
     branch: start?.branch ?? doc.project.branch ?? null,
   }
 }

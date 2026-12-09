@@ -85,10 +85,12 @@ const listSchema = z
     artifact_linked: z.enum(['0', '1']).optional(),
     sort: z.enum(['started', 'cost', 'tools']).optional(),
     dir: z.enum(['asc', 'desc']).optional(),
+    meta: z.enum(['0', '1']).optional(),
     limit: z.coerce.number().int().min(1).max(200).default(50),
     offset: z.coerce.number().int().min(0).max(10_000).optional(),
     beforeAt: z.string().datetime({ offset: true }).optional(),
     beforeId: z.string().max(512).optional(),
+    beforeVal: z.coerce.number().finite().optional(),
   })
   .transform((q, ctx) => {
     if (q.from && q.to && !(new Date(q.from) < new Date(q.to))) {
@@ -98,6 +100,15 @@ const listSchema = z
     // Both halves of the cursor or neither.
     if (Boolean(q.beforeAt) !== Boolean(q.beforeId)) {
       ctx.addIssue({ code: 'custom', message: 'a cursor needs both `beforeAt` and `beforeId`', path: ['beforeAt'] })
+      return z.NEVER
+    }
+    const sort = q.sort ?? 'started'
+    if (sort !== 'started' && q.beforeAt && q.beforeVal === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: '`beforeVal` is required with a cursor when sorting by `cost` or `tools`',
+        path: ['beforeVal'],
+      })
       return z.NEVER
     }
     return {
@@ -116,11 +127,19 @@ const listSchema = z
       artifactId: q.artifact_id,
       artifactSubtree: q.artifact_subtree === '1',
       artifactLinked: q.artifact_linked === '1',
-      sort: q.sort ?? 'started',
+      sort,
       dir: q.dir ?? 'desc',
+      meta: q.meta === '1',
       limit: q.limit,
       offset: q.offset ?? 0,
-      before: q.beforeAt && q.beforeId ? { startedAt: new Date(q.beforeAt), id: q.beforeId } : undefined,
+      before:
+        q.beforeAt && q.beforeId
+          ? {
+              startedAt: new Date(q.beforeAt),
+              id: q.beforeId,
+              ...(q.beforeVal !== undefined ? { val: q.beforeVal } : {}),
+            }
+          : undefined,
     }
   })
 
@@ -180,9 +199,10 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
       offset: query.offset,
       before: query.before,
     }
+    const includeMeta = query.meta && !query.before && query.offset === 0
     const [rows, meta] = await Promise.all([
       listSessions(deps.db, viewer.orgId, listOpts),
-      sessionListMeta(deps.db, viewer.orgId, listOpts),
+      includeMeta ? sessionListMeta(deps.db, viewer.orgId, listOpts) : Promise.resolve(null),
     ])
     const last = rows.at(-1)
     // A drill-in by someone who can't open every session: what the rest spent on it. Only on an artifact the
@@ -190,6 +210,8 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
     const hidden =
       visible &&
       query.artifactId &&
+      !query.before &&
+      query.offset === 0 &&
       (await artifactInReach(
         deps.db,
         viewer.orgId,
@@ -206,21 +228,31 @@ export function registerSessionRoutes(app: FastifyInstance, deps: SessionDeps): 
             query.artifactLinked,
           )
         : null
-    const useKeyset = query.sort === 'started' && query.offset === 0
+    const useKeyset = query.offset === 0
+    const nextCursor =
+      useKeyset && rows.length === query.limit && last
+        ? query.sort === 'started'
+          ? last.startedAt
+            ? { beforeAt: last.startedAt, beforeId: last.id }
+            : null
+          : {
+              beforeVal:
+                query.sort === 'cost'
+                  ? query.artifactId
+                    ? (last.artifactCostUsd ?? -1)
+                    : (last.costUsd ?? -1)
+                  : (last.nToolCalls ?? -1),
+              beforeAt: last.startedAt ?? '1970-01-01T00:00:00.000Z',
+              beforeId: last.id,
+            }
+        : null
     return reply.send({
       sessions: rows,
       hidden,
-      totals: meta.totals,
-      facets: meta.facets,
+      ...(meta ? { totals: meta.totals, facets: meta.facets } : {}),
       // Null on a short page, which is how a caller knows to stop.
-      nextCursor:
-        useKeyset && rows.length === query.limit && last?.startedAt
-          ? { beforeAt: last.startedAt, beforeId: last.id }
-          : null,
-      nextOffset:
-        !useKeyset && rows.length === query.limit && query.offset + rows.length < meta.totals.count
-          ? query.offset + rows.length
-          : null,
+      nextCursor,
+      nextOffset: !useKeyset && rows.length === query.limit ? query.offset + rows.length : null,
     })
   })
 
