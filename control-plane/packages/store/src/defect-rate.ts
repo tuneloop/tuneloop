@@ -190,6 +190,7 @@ const HARNESS_LABELS: Record<string, string> = {
   codex: 'Codex',
   opencode: 'OpenCode',
   pi: 'Pi',
+  antigravity: 'Antigravity',
 }
 const NO_AGENT = 'No agent'
 function harnessLabel(source: string | null): string {

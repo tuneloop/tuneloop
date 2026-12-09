@@ -111,16 +111,35 @@ def recorded(call: dict, home: str | None) -> tuple[str, dict[int, str], int | N
         except (TypeError, ValueError):
             return None
         args = args if isinstance(args, dict) else {}
-        raw = next((args[k] for k in ("file_path", "filePath", "path") if isinstance(args.get(k), str)), None)
+        raw = next(
+            (
+                args[k]
+                for k in ("file_path", "filePath", "path", "Path", "TargetFile", "AbsolutePath")
+                if isinstance(args.get(k), str)
+            ),
+            None,
+        )
         if not raw or not (path := _expand(raw, home)).startswith("/"):
             return None
-        if "path" in args and not {"file_path", "filePath"} & set(args):  # pi's read: the file's own text
+        if "path" in args and not {"file_path", "filePath", "Path", "TargetFile", "AbsolutePath"} & set(args):
             got = _pi_lines(output, args.get("offset"))
             return (path, *got) if got else None
-        shown, total = numbered_lines(output, "opencode" if "<type>file</type>" in output else "")
+        is_agy = bool({"Path", "TargetFile", "AbsolutePath"} & set(args)) or output.startswith("Showing lines ")
+        shown, total = numbered_lines(
+            output, "opencode" if "<type>file</type>" in output else "antigravity" if is_agy else ""
+        )
         if not shown:
             return None
-        asked = args.get("limit") if isinstance(args.get("limit"), int) and args["limit"] > 0 else READ_LIMIT
+        if is_agy:
+            first_asked = (
+                args.get("StartLine") if isinstance(args.get("StartLine"), int) and args["StartLine"] > 0 else 1
+            )
+            end_asked = (
+                args.get("EndLine") if isinstance(args.get("EndLine"), int) and args["EndLine"] >= first_asked else None
+            )
+            asked = (end_asked - first_asked + 1) if end_asked is not None else 800
+        else:
+            asked = args.get("limit") if isinstance(args.get("limit"), int) and args["limit"] > 0 else READ_LIMIT
         end = total if total is not None else shown[-1][0] if len(shown) < asked else None
         return path, dict(shown), end
     read = shell_read(str(call.get("input") or ""))

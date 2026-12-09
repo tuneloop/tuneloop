@@ -64,8 +64,8 @@ export function ImportSessions() {
       {error && <Alert>{error.message}</Alert>}
       <div className="flex flex-col gap-4">
         <p className="text-[13px] text-muted-fg">
-          Upload Claude Code, Codex, Pi and Opencode transcripts on your machine. Run the command below: needs Node 22
-          or later.
+          Upload Claude Code, Codex, Pi, Opencode and Antigravity transcripts on your machine. Run the command below:
+          needs Node 22 or later.
         </p>
         <div>
           {!token ? (
@@ -99,7 +99,7 @@ export function ImportSessions() {
         <div className="text-xs text-muted-fg">
           Every harness is read by default. Narrow it with <code className="font-mono">--since 14</code> (days),{' '}
           <code className="font-mono">--dir ~/work/repo</code> (only sessions that ran there),{' '}
-          <code className="font-mono">--harness claude-code,codex</code> and{' '}
+          <code className="font-mono">--harness claude-code,codex,antigravity</code> and{' '}
           <code className="font-mono">--limit 20</code>. A repo sends the branches in use while its sessions ran;{' '}
           <code className="font-mono">--no-repos</code> sends the sessions alone. Claude Code deletes its transcripts
           after 30 days unless told otherwise, so older sessions may be gone. Imported sessions appear in this list,

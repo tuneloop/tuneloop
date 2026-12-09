@@ -8,7 +8,7 @@
 import type { DB } from './db'
 
 /** The harnesses a candidate runs in. */
-export const HARNESSES = ['claude-code', 'codex', 'opencode', 'pi'] as const
+export const HARNESSES = ['claude-code', 'codex', 'opencode', 'pi', 'antigravity'] as const
 export type Harness = (typeof HARNESSES)[number]
 
 /** Runs a study may run at once. The organization's `max_sandboxes` caps every study together. */

@@ -75,8 +75,12 @@ def recordings(read: Read, task: ReplayTask) -> list[dict]:
             args = json.loads(raw)
         except (TypeError, ValueError):
             args = raw
-        shell = isinstance(args, dict) and isinstance(args.get("command") or args.get("cmd"), (str, list))
-        command = args.get("command") or args.get("cmd") if shell else None
+        shell = isinstance(args, dict) and isinstance(
+            args.get("command") or args.get("cmd") or args.get("CommandLine"), (str, list)
+        )
+        command = (args.get("command") or args.get("cmd") or args.get("CommandLine")) if shell else None
+        if c["kind"].startswith("mcp:") and isinstance(args, dict) and "Arguments" in args and "ToolName" in args:
+            raw = json.dumps(args["Arguments"])
         out.append(
             {
                 "turn": c.get("turn"),

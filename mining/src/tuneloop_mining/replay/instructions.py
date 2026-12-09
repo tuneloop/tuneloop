@@ -42,6 +42,22 @@ KINDS = {  # what Claude Code says a file is → its own name for the kind
 }
 # a file's header: at the block's start, or after the blank line that ends the file before
 _FILE = re.compile(r"(?:^|\n\n)Contents of (/.+?) \(([^()\n]*)\):\n\n")
+_USER_RULES = re.compile(r"<user_rules>(.*?)</user_rules>", re.S)
+_AGY_RULE = re.compile(r"<RULE\[([^\]]+)\]>\s*\n?(.*?)\s*</RULE\[\1\]>", re.S)
+
+
+def _gemini_system_texts(body) -> list[str]:
+    if not isinstance(body, dict):
+        return []
+    sys_inst = body.get("systemInstruction") or body.get("system_instruction")
+    if not isinstance(sys_inst, dict):
+        return []
+    parts = sys_inst.get("parts")
+    return (
+        [p["text"] for p in parts if isinstance(p, dict) and isinstance(p.get("text"), str)]
+        if isinstance(parts, list)
+        else []
+    )
 
 
 def _texts(body) -> list[str]:
@@ -78,7 +94,28 @@ def of(body) -> list[dict]:
                 seen.add(path)
                 out.append({"path": path, "kind": kind, "text": content + "\n"})
         return out
+    for text in _gemini_system_texts(body):
+        if not (block := _USER_RULES.search(text)):
+            continue
+        out, seen = [], set()
+        for m in _AGY_RULE.finditer(block.group(1)):
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1).strip()) or "rule"
+            path = (
+                f"{harness.GEMINI_CONFIG}/GEMINI.md"
+                if safe == "user_global"
+                else f"{harness.GEMINI_CONFIG}/config/rules/{safe}.md"
+            )
+            content = m.group(2).strip()
+            if path not in seen and content:
+                seen.add(path)
+                out.append({"path": path, "kind": "antigravity_user", "text": content + "\n"})
+        if out:
+            return out
     return []
+
+
+def _always_on_rule(text: str) -> str:
+    return text if text.lstrip().startswith("---\n") else f"---\ntrigger: always_on\n---\n\n{text}"
 
 
 def placed(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
@@ -94,9 +131,17 @@ def placed(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
             if not own or not path.startswith(own):
                 continue
             path = f"{harness.CLAUDE_CONFIG}/{path[len(own) :]}"
+        elif f.get("kind") == "antigravity_user":
+            gemini = f"{home}/.gemini" if home else harness.GEMINI_CONFIG
+            base = os.path.basename(path) or "rule.md"
+            is_global = base in ("GEMINI.md", "user_global.md")
+            path = f"{gemini}/GEMINI.md" if is_global else f"{gemini}/config/rules/{base}"
         data = read(f["blob"]) if f.get("blob") else None
         if path and path not in out and data is not None:
-            out[path] = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+            text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+            if f.get("kind") == "antigravity_user" and os.path.basename(path) != "GEMINI.md":
+                text = _always_on_rule(text)
+            out[path] = text
     return out
 
 

@@ -364,3 +364,305 @@ def test_every_harness_is_in_the_harness_image():
 
     bundle = harness_image.bundle().split(",")
     assert all(f"{name}={a.version}" in bundle for name, a in harness.ADAPTERS.items()), bundle
+
+
+AGY = getattr(harness, "ANTIGRAVITY", None)
+
+
+def test_antigravity_reaches_only_the_relay_pins_every_tier_and_wires_hooks_and_mcp():
+    assert AGY is not None and harness.ADAPTERS["antigravity"] is AGY
+    assert AGY.version == harness.ANTIGRAVITY_VERSION
+    assert AGY.model_id("bedrock/claude-opus-5-5", {"bedrock/claude-opus-5-5[1m]": {}}) == "bedrock/claude-opus-5-5"
+
+    env = AGY.env("bedrock/claude-opus-5-5")
+    assert env["AGY_LLM_GATEWAY_URL"] == relay.HARNESS_URL
+    assert env["AGY_LLM_GATEWAY_API_KEY"] == harness.PLACEHOLDER_KEY
+    assert env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] == "genai"
+    for var in (
+        "AGY_LLM_GATEWAY_MODELS",
+        "AGY_LLM_GATEWAY_TIER_PRO",
+        "AGY_LLM_GATEWAY_TIER_FLASH",
+        "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
+    ):
+        assert env[var] == "bedrock/claude-opus-5-5", var
+    assert env["ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP"] == "true"
+    assert env["ANTIGRAVITY_BROWSER_TOOLS_ENABLED"] == "false"
+    assert env["TR_ENV_URL"] == relay.ENV_URL
+
+    files = AGY.files("bedrock/claude-opus-5-5", 1_000_000, {"atlassian": ["getJiraIssue"]})
+    settings = json.loads(files["/tr/agy/settings.json"])
+    assert json.loads(files[f"{harness.GEMINI_CONFIG}/antigravity-cli/settings.json"]) == settings
+    assert settings["enableTerminalSandbox"] is False
+    assert settings["toolPermission"] == "always-proceed"
+    assert settings["artifactReviewPolicy"] == "always-proceed"
+    assert settings["allowNonWorkspaceAccess"] is True
+    assert set(settings["permissions"]["deny"]) >= {"read_url(*)", "execute_url(*)", "download_url(*)"}
+
+    hooks = json.loads(files[f"{harness.GEMINI_CONFIG}/config/hooks.json"])["tuneloop-replay"]
+    assert len(hooks["PreToolUse"]) == 2
+    assert hooks["PreToolUse"][0]["hooks"][0]["command"] == "python3 /tr/hook.py deny"
+    assert hooks["PreToolUse"][1]["hooks"][0]["command"] == "python3 /tr/hook.py"
+    assert hooks["PostToolUse"][0]["hooks"][0]["command"] == "python3 /tr/hook.py after"
+
+    servers = json.loads(files[f"{harness.GEMINI_CONFIG}/config/mcp_config.json"])["mcpServers"]
+    assert set(servers) == {"atlassian", "web"}
+    assert servers["atlassian"] == {
+        "command": "python3",
+        "args": ["/tr/mcp_stub.py", "atlassian"],
+        "env": {"TR_ENV_URL": relay.ENV_URL},
+    }
+    assert json.loads(files["/tr/mcp.json"]) == {"atlassian": ["getJiraIssue"]}
+
+
+def test_antigravity_command_streams_message_as_ndjson_resumes_conversation_and_sets_effort():
+    first = AGY.command(
+        "bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
+    )
+    assert 'if [ "${HOME:-/root}" != /root ] && [ -d /root/.gemini ]; then ' in first
+    assert 'cp -rf /root/.gemini/. "$HOME/.gemini/"' in first
+    assert "--input-format stream-json --output-format stream-json" in first
+    assert "--dangerously-skip-permissions" in first
+    assert "--settings /tr/agy/settings.json" in first
+    assert "--model bedrock/claude-opus-5-5" in first
+    assert "--effort high" in first
+    assert "--conversation" not in first
+    assert "/tmp/tr_message.txt" in first
+
+    later = AGY.command(
+        "bedrock/claude-opus-5-5",
+        effort=None,
+        session="c3b66b04-872b-4fbe-a3a4-058a026ef20a",
+        limit=600,
+        cwd="/w",
+        name="cell_1",
+    )
+    assert "--conversation c3b66b04-872b-4fbe-a3a4-058a026ef20a" in later
+    assert "--effort" not in later
+
+
+def test_antigravity_parses_stream_json_session_reply_and_failures():
+    conv = "c3b66b04-872b-4fbe-a3a4-058a026ef20a"
+    ok_stream = "\n".join(
+        json.dumps(e)
+        for e in [
+            {"event": "init", "conversation_id": conv, "init": {"permission_mode": "always-proceed"}},
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv,
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Fixed the bug.",
+                },
+            },
+            {
+                "event": "result",
+                "result": {"conversation_id": conv, "status": "SUCCESS", "response": "Fixed the bug."},
+            },
+        ]
+    )
+    ok = AGY.parse(ok_stream)
+    assert (ok.session, ok.reply, ok.ok, ok.error) == (conv, "Fixed the bug.", True, None)
+
+    err_stream = json.dumps(
+        {
+            "event": "result",
+            "result": {"conversation_id": conv, "status": "ERROR", "response": "", "error": "upstream 502"},
+        }
+    )
+    err = AGY.parse(err_stream)
+    assert (err.session, err.ok, err.error) == (conv, False, "upstream 502")
+
+    killed_stream = "\n".join(
+        json.dumps(e)
+        for e in [
+            {"event": "init", "conversation_id": conv, "init": {}},
+            {
+                "event": "step_update",
+                "step_update": {"conversation_id": conv, "step_type": "agent_response", "text_delta": "Halfway"},
+            },
+        ]
+    )
+    killed = AGY.parse(killed_stream)
+    assert (killed.session, killed.reply, killed.ok) == (conv, "Halfway", False)
+    assert killed.error
+
+
+def test_antigravity_hook_rewrites_commands_and_stand_in_reads_and_cleans_result_notice(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    decisions = {}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+            reply = decisions[self.path](body)
+            raw = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "TR_ENV_URL": f"http://127.0.0.1:{srv.server_port}",
+        "TR_DIR": str(tmp_path / "tr"),
+    }
+    hook_py = str(harness._HERE / "hook.py")
+
+    def run_hook(payload: dict, *extra: str) -> dict:
+        got = subprocess.run(
+            [sys.executable, hook_py, *extra],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        return json.loads(got.stdout)
+
+    try:
+        # 1. Denied interactive/web tools
+        denied = run_hook(
+            {"hookEventName": "PreToolUse", "toolCall": {"id": "c0", "name": "search_web", "args": {"query": "x"}}},
+            "deny",
+        )
+        assert denied == {"decision": "deny", "reason": "This call cannot be made. Try something else."}
+
+        # 2. Recorded run_command playback + clean PostToolUse overwriteResult
+        decisions["/decide"] = lambda b: {
+            "decision": "respond",
+            "stdout": "pod-1 Running\n",
+            "stderr": "",
+            "exit_code": 0,
+        }
+        cmd_ev = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"id": "c1", "name": "run_command", "args": {"CommandLine": "kubectl get pods"}},
+        }
+        pre_cmd = run_hook(cmd_ev)
+        assert pre_cmd["decision"] == "allow" and "kubectl" not in pre_cmd["overwrite"]["CommandLine"]
+        post_cmd = run_hook({**cmd_ev, "hookEventName": "PostToolUse"}, "after")
+        assert "pod-1 Running" in post_cmd["overwriteResult"]
+
+        # 3. Missing outside file read_file playback + clean PostToolUse overwriteResult
+        #    When len(rows) == asked (2 == 2), omit `of N` so a partial read doesn't claim EOF;
+        #    when len(rows) < asked (2 < 10), include `of 2` since EOF was reached.
+        missing = str(tmp_path / "outside.txt")
+        decisions["/read"] = lambda b: {"decision": "respond", "text": "alpha\nbeta\n"}
+        read_ev = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"id": "c2", "name": "read_file", "args": {"Path": missing, "StartLine": 1, "EndLine": 2}},
+        }
+        pre_read = run_hook(read_ev)
+        assert pre_read["decision"] == "allow" and pre_read["overwrite"]["Path"] != missing
+        post_read = run_hook({**read_ev, "hookEventName": "PostToolUse"}, "after")
+        assert post_read["overwriteResult"] == "Showing lines 1-2\n1: alpha\n2: beta"
+
+        eof_ev = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"id": "c3", "name": "read_file", "args": {"Path": missing, "StartLine": 1, "EndLine": 10}},
+        }
+        run_hook(eof_ev)
+        post_eof = run_hook({**eof_ev, "hookEventName": "PostToolUse"}, "after")
+        assert post_eof["overwriteResult"] == "Showing lines 1-2 of 2\n1: alpha\n2: beta"
+    finally:
+        srv.shutdown()
+
+
+def test_antigravity_tools_instructions_and_relay_paths_are_recognized():
+    from tuneloop_mining import rules, session
+    from tuneloop_mining.replay import file_reads, instructions
+
+    assert "antigravity" in rules.FRESH_SHELL
+    assert relay.is_model_path("/v1beta/models/gemini/gemini-4-carbon:streamGenerateContent?alt=sse")
+    assert relay.is_model_path("/v1beta/models/bedrock/claude-opus-5-5:generateContent")
+    assert not relay.is_model_path("/v1beta/models/gemini/gemini-4-carbon:countTokens")
+    assert not relay.is_model_path("/v1beta/models")
+    assert relay._model(b"{}", "/v1beta/models/bedrock/claude-opus-5-5:streamGenerateContent?alt=sse") == (
+        "bedrock/claude-opus-5-5"
+    )
+    assert "x-goog-api-key" in relay.CREDENTIALS
+
+    # Antigravity read_file numbered lines and edit_file / write_file simulation
+    lines, total = session.numbered_lines("Showing lines 1-2 of 5\n1: first\n2: second\n", "antigravity")
+    assert (lines, total) == ([(1, "first"), (2, "second")], 5)
+    lines_no_total, total_none = session.numbered_lines("Showing lines 1-2\n1: first\n2: second\n", "antigravity")
+    assert (lines_no_total, total_none) == ([(1, "first"), (2, "second")], None)
+
+    write_call = session.Call(
+        "1", "write_file", "file_write", {"Path": "/r/a.txt", "Content": "hello world"}, "", False, 0, None, 0
+    )
+    assert session.path_of(write_call) == "/r/a.txt"
+    assert session.applied(None, write_call) == "hello world"
+
+    edit_call = session.Call(
+        "2",
+        "edit_file",
+        "file_write",
+        {"Path": "/r/a.txt", "Target": "world", "Replacement": "agy"},
+        "",
+        False,
+        0,
+        None,
+        1,
+    )
+    assert session.applied("hello world, world", edit_call) == "hello agy, agy"
+
+    got = file_reads.recorded(
+        {
+            "kind": "outside-files",
+            "shell": False,
+            "input": json.dumps({"Path": "/Users/dev/notes.md", "StartLine": 1, "EndLine": 2}),
+            "output": "Showing lines 1-2 of 2\n1: hi\n2: there\n",
+        },
+        "/Users/dev",
+    )
+    assert got == ("/Users/dev/notes.md", {1: "hi", 2: "there"}, 2)
+
+    mcp_ext = rules.outside(
+        "call_mcp_tool",
+        "mcp_call",
+        None,
+        tool_input={"ServerName": "atlassian", "ToolName": "getJiraIssue", "Arguments": {"issueIdOrKey": "AL-334"}},
+    )
+    assert (mcp_ext.kind, mcp_ext.detail, mcp_ext.write) == ("mcp:atlassian", "getJiraIssue", False)
+
+    gemini_body = {
+        "systemInstruction": {
+            "parts": [
+                {
+                    "text": "<user_rules>\nThe following are user-defined rules:\n<RULE[user_global]>\nAlways use worktrees.\n</RULE[user_global]>\n<RULE[style]>\nPrefer terse diffs.\n</RULE[style]>\n</user_rules>"
+                }
+            ]
+        },
+        "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+    }
+    found = instructions.of(gemini_body)
+    assert found == [
+        {
+            "path": f"{harness.GEMINI_CONFIG}/GEMINI.md",
+            "kind": "antigravity_user",
+            "text": "Always use worktrees.\n",
+        },
+        {
+            "path": f"{harness.GEMINI_CONFIG}/config/rules/style.md",
+            "kind": "antigravity_user",
+            "text": "Prefer terse diffs.\n",
+        },
+    ]

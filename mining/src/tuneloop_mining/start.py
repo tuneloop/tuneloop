@@ -179,7 +179,20 @@ def others(doc: Document, start: Checkout, mirrors: Mirrors, started: float) -> 
         i = c.input if isinstance(c.input, dict) else {}
         named += [
             (k, v)
-            for key in ("file_path", "filePath", "path", "notebook_path", "workdir")
+            for key in (
+                "file_path",
+                "filePath",
+                "path",
+                "notebook_path",
+                "workdir",
+                "Path",
+                "TargetFile",
+                "AbsolutePath",
+                "SearchPath",
+                "SearchDirectory",
+                "DirectoryPath",
+                "File",
+            )
             if isinstance(v := i.get(key), str)
         ]
         cmd = command_of(c)
