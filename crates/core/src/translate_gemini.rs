@@ -459,11 +459,14 @@ pub fn gemini_to_anthropic(body: &[u8], upstream: &Upstream) -> Result<Translate
                             if let Some((thinking, signature)) =
                                 carried_anthropic_thinking(&carrier, fallback_thought, upstream)
                             {
-                                blocks.push(json!({
-                                    "type": "thinking",
-                                    "thinking": thinking,
-                                    "signature": signature,
-                                }));
+                                insert_thinking_block(
+                                    &mut blocks,
+                                    json!({
+                                        "type": "thinking",
+                                        "thinking": thinking,
+                                        "signature": signature,
+                                    }),
+                                );
                                 restored_any = true;
                             }
                         }
@@ -555,7 +558,13 @@ pub fn gemini_to_anthropic(body: &[u8], upstream: &Upstream) -> Result<Translate
             if let Some(last) = messages.last_mut() {
                 if last.get("role").and_then(Value::as_str) == Some(role) {
                     if let Some(arr) = last.get_mut("content").and_then(Value::as_array_mut) {
-                        arr.extend(blocks);
+                        for block in blocks {
+                            if block.get("type").and_then(Value::as_str) == Some("thinking") {
+                                insert_thinking_block(arr, block);
+                            } else {
+                                arr.push(block);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -657,6 +666,14 @@ pub fn gemini_to_anthropic(body: &[u8], upstream: &Upstream) -> Result<Translate
     })
 }
 
+fn insert_thinking_block(blocks: &mut Vec<Value>, block: Value) {
+    let pos = blocks
+        .iter()
+        .take_while(|b| b.get("type").and_then(Value::as_str) == Some("thinking"))
+        .count();
+    blocks.insert(pos, block);
+}
+
 fn anthropic_media_block(part: &Value, dropped: &mut Vec<String>) -> Option<Value> {
     let (mime, data) = inline_data_of(part)?;
     if is_supported_image_mime(mime) {
@@ -729,6 +746,7 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
             };
             if role == "model" {
                 let mut call_idx = 0usize;
+                let mut reasoning_end = input.len();
                 let mut assistant_parts: Vec<Value> = Vec::new();
                 let flush_assistant = |input: &mut Vec<Value>, parts: &mut Vec<Value>| {
                     if !parts.is_empty() {
@@ -748,8 +766,8 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
                     {
                         for carrier in decode_signature_carriers(sig) {
                             if let Some(item) = carried_responses_item(&carrier, upstream) {
-                                flush_assistant(&mut input, &mut assistant_parts);
-                                input.push(item);
+                                input.insert(reasoning_end, item);
+                                reasoning_end += 1;
                                 restored_any = true;
                             }
                         }
@@ -2061,10 +2079,13 @@ mod tests {
             json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thought."}}),
             json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"real_anth_sig"}}),
             json!({"type":"content_block_stop","index":0}),
-            json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}),
-            json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"Path\":\"/a\"}"}}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Let me check /a."}}),
             json!({"type":"content_block_stop","index":1}),
-            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":12}}),
+            json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_1","name":"read_file","input":{}}}),
+            json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"Path\":\"/a\"}"}}),
+            json!({"type":"content_block_stop","index":2}),
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":16}}),
             json!({"type":"message_stop"}),
         ] {
             sse.extend(enc.push(&ev));
@@ -2086,15 +2107,18 @@ mod tests {
             .decode(sig_b64)
             .is_ok());
 
-        // Simulate `agy`'s Round 2 history: `thought` part dropped, `id` dropped,
-        // only `{functionCall: {name, args}, thoughtSignature}` retained.
+        // Simulate `agy`'s Round 2 history when Claude emitted thinking -> text -> tool_use:
+        // `thought` part dropped, `id` dropped, `[text, functionCall+thoughtSignature]` retained.
         let round2 = json!({
             "contents": [
                 {"role": "user", "parts": [{"text": "read /a"}]},
-                {"role": "model", "parts": [{
-                    "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
-                    "thoughtSignature": sig_b64
-                }]},
+                {"role": "model", "parts": [
+                    {"text": "Let me check /a."},
+                    {
+                        "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
+                        "thoughtSignature": sig_b64
+                    }
+                ]},
                 {"role": "user", "parts": [{
                     "functionResponse": {"name": "read_file", "response": {"output": "hi"}}
                 }]}
@@ -2111,7 +2135,124 @@ mod tests {
                 "signature": "real_anth_sig"
             })
         );
-        assert_eq!(assistant_blocks[1]["type"], json!("tool_use"));
-        assert_eq!(assistant_blocks[1]["name"], json!("read_file"));
+        assert_eq!(
+            assistant_blocks[1],
+            json!({"type": "text", "text": "Let me check /a."})
+        );
+        assert_eq!(assistant_blocks[2]["type"], json!("tool_use"));
+        assert_eq!(assistant_blocks[2]["name"], json!("read_file"));
+
+        // Also verify a turn with no tool call (carrier on the closing empty text part)
+        // restores `[thinking, text]` rather than `[text, thinking]`.
+        let mut enc_final = GeminiEncoder::new(
+            Wire::AnthropicMessages,
+            "bedrock/claude-sonnet-4-6",
+            "2".into(),
+            up.clone(),
+        );
+        let mut sse_final = Vec::new();
+        for ev in [
+            json!({"type":"message_start","message":{"id":"msg_2","usage":{"input_tokens":15,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Final thought."}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"final_sig"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"All done."}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":8}}),
+            json!({"type":"message_stop"}),
+        ] {
+            sse_final.extend(enc_final.push(&ev));
+        }
+        sse_final.extend(enc_final.finish());
+        let folded_final = crate::fold::gemini_response(&sse_final).expect("folded final");
+        let closing_sig = folded_final["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|p| p.get("thoughtSignature").and_then(Value::as_str))
+            .expect("closing thoughtSignature");
+        let turn2_history = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "summarize"}]},
+                {"role": "model", "parts": [
+                    {"text": "All done."},
+                    {"text": "", "thoughtSignature": closing_sig}
+                ]},
+                {"role": "user", "parts": [{"text": "thanks"}]}
+            ]
+        });
+        let restored_final =
+            gemini_to_anthropic(&serde_json::to_vec(&turn2_history).unwrap(), &up).unwrap();
+        let anth_final: Value = serde_json::from_slice(&restored_final.body).unwrap();
+        let final_blocks = anth_final["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            final_blocks,
+            &vec![
+                json!({"type": "thinking", "thinking": "Final thought.", "signature": "final_sig"}),
+                json!({"type": "text", "text": "All done."}),
+            ]
+        );
+    }
+
+    #[test]
+    fn carried_responses_reasoning_restores_before_preceding_text_and_call() {
+        let up = Upstream::new("openai", "gpt-5.6-luna");
+        let mut enc = GeminiEncoder::new(
+            Wire::OpenaiResponses,
+            "openai/gpt-5.6-luna",
+            "1".into(),
+            up.clone(),
+        );
+        let reasoning_item = json!({
+            "type": "reasoning",
+            "id": "rs_1",
+            "summary": [],
+            "encrypted_content": "enc_blob_1"
+        });
+        let mut sse = Vec::new();
+        for ev in [
+            json!({"type":"response.created","response":{"id":"resp_1"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":reasoning_item}),
+            json!({"type":"response.output_text.delta","delta":"Checking /a."}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"call_1","name":"read_file","arguments":"{\"Path\":\"/a\"}"}}),
+            json!({"type":"response.completed","response":{"id":"resp_1","usage":{"input_tokens":10,"output_tokens":12,"output_tokens_details":{"reasoning_tokens":5}}}}),
+        ] {
+            sse.extend(enc.push(&ev));
+        }
+        sse.extend(enc.finish());
+        let folded = crate::fold::gemini_response(&sse).expect("folded");
+        let sig_b64 = folded["candidates"][0]["content"]["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p.get("functionCall").is_some())
+            .and_then(|p| p.get("thoughtSignature").and_then(Value::as_str))
+            .expect("signature attached to functionCall");
+
+        let round2 = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "read /a"}]},
+                {"role": "model", "parts": [
+                    {"text": "Checking /a."},
+                    {
+                        "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
+                        "thoughtSignature": sig_b64
+                    }
+                ]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "read_file", "response": {"output": "hi"}}
+                }]}
+            ]
+        });
+        let restored = gemini_to_responses(&serde_json::to_vec(&round2).unwrap(), &up).unwrap();
+        let resp_req: Value = serde_json::from_slice(&restored.body).unwrap();
+        let items = resp_req["input"].as_array().unwrap();
+        assert_eq!(items[1], reasoning_item);
+        assert_eq!(items[2]["role"], json!("assistant"));
+        assert_eq!(items[2]["content"][0]["text"], json!("Checking /a."));
+        assert_eq!(items[3]["type"], json!("function_call"));
+        assert_eq!(items[3]["name"], json!("read_file"));
     }
 }
