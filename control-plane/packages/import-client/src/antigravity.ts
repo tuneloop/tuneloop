@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { BUNDLE_VERSION, type BundleFile, type SessionBundle } from './bundle'
@@ -59,7 +59,6 @@ interface RawConversation {
   hasWork: boolean
   firstSender: string | null
   subagentJson: AntigravitySubagentDescriptor[]
-  toolPaths: string[]
 }
 
 function uriToPath(uri: string): string | null {
@@ -85,19 +84,6 @@ function extractFirstSender(text: string): string | null {
   return sender
 }
 
-function decodeArgString(v: unknown): string | null {
-  if (typeof v !== 'string') return null
-  if (v.startsWith('"')) {
-    try {
-      const parsed: unknown = JSON.parse(v)
-      return typeof parsed === 'string' ? parsed : null
-    } catch {
-      return null
-    }
-  }
-  return v
-}
-
 function inspectTranscript(
   content: string,
   id: string,
@@ -106,13 +92,11 @@ function inspectTranscript(
   updatedAt: number | null
   hasWork: boolean
   firstSender: string | null
-  toolPaths: string[]
 } {
   let startedAt: number | null = null
   let updatedAt: number | null = null
   let hasWork = false
   let firstSender: string | null = null
-  const toolPaths: string[] = []
   let lineIdx = 0
 
   for (const rawLine of content.split('\n')) {
@@ -135,27 +119,10 @@ function inspectTranscript(
       const sender = extractFirstSender(step.content)
       if (sender && sender !== id) firstSender = sender
     }
-    if (type === 'PLANNER_RESPONSE' && Array.isArray(step.tool_calls)) {
-      for (const call of step.tool_calls) {
-        if (!call || typeof call !== 'object') continue
-        const args = (call as Record<string, unknown>).args
-        if (!args || typeof args !== 'object') continue
-        const a = args as Record<string, unknown>
-        for (const k of ['Path', 'TargetFile', 'SearchPath', 'SearchDirectory', 'DirectoryPath', 'File']) {
-          const p = decodeArgString(a[k])
-          if (p && p.startsWith('/')) toolPaths.push(p)
-        }
-        const cmd = decodeArgString(a.CommandLine)
-        if (cmd) {
-          const gitC = /\bgit\s+-C\s+([^\s"']+)/.exec(cmd)
-          if (gitC?.[1]?.startsWith('/')) toolPaths.push(gitC[1])
-        }
-      }
-    }
     lineIdx++
   }
 
-  return { startedAt, updatedAt, hasWork, firstSender, toolPaths }
+  return { startedAt, updatedAt, hasWork, firstSender }
 }
 
 async function readSqliteMetadata(dbPath: string): Promise<{
@@ -166,11 +133,12 @@ async function readSqliteMetadata(dbPath: string): Promise<{
   const workspaces = new Map<string, string[]>()
   if (!existsSync(dbPath)) return { parents, workspaces }
 
+  // Loaded here, not at the top: a Node without `node:sqlite` still imports the other harnesses.
   let sqlite: typeof import('node:sqlite')
   try {
     sqlite = await import('node:sqlite')
   } catch {
-    return { parents, workspaces }
+    throw new Error(`reading Antigravity's database needs Node 22.13 or later (this is ${process.version})`)
   }
 
   const db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
@@ -244,64 +212,16 @@ async function gitOut(cwd: string, args: string[]): Promise<string | null> {
   }
 }
 
-async function resolveGitAtStart(
-  cwd: string | null,
-  startedAtMs: number | null,
-): Promise<{ repo: string | null; remote: string | null; branch: string | null; commit: string | null }> {
-  if (!cwd || !existsSync(cwd)) return { repo: null, remote: null, branch: null, commit: null }
+async function resolveGitRepo(cwd: string | null): Promise<{ repo: string | null; remote: string | null }> {
+  if (!cwd || !existsSync(cwd)) return { repo: null, remote: null }
   const repo = await repoName(cwd)
   const remote = await gitOut(cwd, ['config', '--get', 'remote.origin.url'])
-  const branch = await gitOut(cwd, ['symbolic-ref', '--short', 'HEAD'])
-  let commit: string | null = null
-  if (startedAtMs !== null) {
-    const beforeSec = Math.floor(startedAtMs / 1000) + 60
-    commit =
-      (await gitOut(cwd, ['log', '-g', '-n', '1', `--before=${beforeSec}`, '--format=%H', 'HEAD'])) ??
-      (await gitOut(cwd, ['rev-list', '-n', '1', `--before=${beforeSec}`, 'HEAD']))
-  }
-  if (!commit) {
-    commit = await gitOut(cwd, ['rev-parse', 'HEAD'])
-  }
-  if (commit && !/^[0-9a-f]{7,40}$/i.test(commit)) commit = null
-  return { repo, remote, branch, commit }
-}
-
-async function inferWorkspaceFromToolPaths(paths: string[], cache: Map<string, string | null>): Promise<string | null> {
-  const home = homedir()
-  const geminiPrefix = join(home, '.gemini') + '/'
-  const counts = new Map<string, number>()
-
-  for (const rawPath of paths) {
-    if (rawPath.startsWith(geminiPrefix) || rawPath.startsWith('/tmp/')) continue
-    let folder = rawPath
-    if (!existsSync(folder)) folder = dirname(folder)
-    else {
-      const info = await stat(folder).catch(() => null)
-      if (info && !info.isDirectory()) folder = dirname(folder)
-    }
-    if (!existsSync(folder)) continue
-    if (!cache.has(folder)) {
-      cache.set(folder, await gitOut(folder, ['rev-parse', '--show-toplevel']))
-    }
-    const top = cache.get(folder)
-    if (top && top !== home) counts.set(top, (counts.get(top) ?? 0) + 1)
-  }
-
-  let best: string | null = null
-  let bestCount = 0
-  for (const [dir, count] of counts) {
-    if (count > bestCount) {
-      best = dir
-      bestCount = count
-    }
-  }
-  return best
+  return { repo, remote }
 }
 
 export async function collectAntigravityBundles(opts?: { roots?: string[] }): Promise<AntigravityFamily[]> {
   const roots = [...new Set((opts?.roots ?? defaultAntigravityRoots()).map((r) => resolve(r)))]
   const families: AntigravityFamily[] = []
-  const toplevelCache = new Map<string, string | null>()
 
   for (const rootDir of roots) {
     const brainDir = join(rootDir, 'brain')
@@ -376,7 +296,6 @@ export async function collectAntigravityBundles(opts?: { roots?: string[] }): Pr
         hasWork: inspected.hasWork,
         firstSender: inspected.firstSender,
         subagentJson,
-        toolPaths: inspected.toolPaths,
       })
     }
 
@@ -419,13 +338,6 @@ export async function collectAntigravityBundles(opts?: { roots?: string[] }): Pr
           }
         }
       }
-      if (cwdsSet.size === 0) {
-        const inferred = await inferWorkspaceFromToolPaths(
-          members.flatMap((m) => m.toolPaths),
-          toplevelCache,
-        )
-        if (inferred) cwdsSet.add(inferred)
-      }
 
       const cwds = [...cwdsSet]
       const cwd = cwds[0] ?? null
@@ -448,15 +360,15 @@ export async function collectAntigravityBundles(opts?: { roots?: string[] }): Pr
         )
       })
 
-      const gitMeta = await resolveGitAtStart(cwd, startedAt)
+      const gitMeta = await resolveGitRepo(cwd)
       const meta: AntigravityBundleMeta = {
         sessionId: rootId,
         cwd,
         cwds,
         repo: gitMeta.repo,
         remote: gitMeta.remote,
-        branch: gitMeta.branch,
-        commit: gitMeta.commit,
+        branch: null,
+        commit: null,
         subagents: subagentDescriptors,
       }
 

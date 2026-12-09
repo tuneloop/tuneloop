@@ -10,7 +10,7 @@ import { options } from './cli'
 const jsonl = (rows: unknown[]) => rows.map((r) => JSON.stringify(r)).join('\n') + '\n'
 
 describe('Antigravity local discovery and bundling', () => {
-  it('accepts --harness antigravity on the CLI and bundles root + recursive subagents with git commit metadata', async () => {
+  it('accepts --harness antigravity on the CLI, bundles root + recursive subagents, and leaves undeclared workspaces/commits unset', async () => {
     expect(options(['--server', 'http://cp:4400', '--token', 'tl_imp_1', '--harness', 'antigravity']).sources).toEqual([
       'antigravity',
     ])
@@ -25,7 +25,7 @@ describe('Antigravity local discovery and bundling', () => {
       await writeFile(join(repoDir, 'README.md'), '# hello\n')
       execFileSync('git', ['add', 'README.md'], { cwd: repoDir })
       execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir })
-      const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim()
+      execFileSync('git', ['remote', 'add', 'origin', 'git@github.com:tuneloop/my-repo.git'], { cwd: repoDir })
 
       const agyCliRoot = join(scratch, 'antigravity-cli')
       const agyAppRoot = join(scratch, 'antigravity')
@@ -33,11 +33,12 @@ describe('Antigravity local discovery and bundling', () => {
       const rootSubs = join(agyCliRoot, 'brain', 'root-1', '.system_generated', 'subagents')
       const sub1Logs = join(agyCliRoot, 'brain', 'sub-1', '.system_generated', 'logs')
       const sub2Logs = join(agyCliRoot, 'brain', 'sub-2', '.system_generated', 'logs')
+      const undeclaredLogs = join(agyAppRoot, 'brain', 'root-no-ws', '.system_generated', 'logs')
       await mkdir(rootLogs, { recursive: true })
       await mkdir(rootSubs, { recursive: true })
       await mkdir(sub1Logs, { recursive: true })
       await mkdir(sub2Logs, { recursive: true })
-      await mkdir(agyAppRoot, { recursive: true })
+      await mkdir(undeclaredLogs, { recursive: true })
 
       const nowIso = new Date().toISOString()
       await writeFile(
@@ -118,6 +119,38 @@ describe('Antigravity local discovery and bundling', () => {
         ]),
       )
 
+      const earlierIso = new Date(Date.now() - 60_000).toISOString()
+      await writeFile(
+        join(undeclaredLogs, 'transcript_full.jsonl'),
+        jsonl([
+          {
+            step_index: 0,
+            source: 'USER_EXPLICIT',
+            type: 'USER_INPUT',
+            status: 'DONE',
+            created_at: earlierIso,
+            content: '<USER_REQUEST>\npeek at other repo\n</USER_REQUEST>',
+          },
+          {
+            step_index: 1,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: earlierIso,
+            model: 'gemini-4-carbon-high',
+            input_tokens: 50,
+            cache_read_tokens: 0,
+            output_tokens: 10,
+            tool_calls: [
+              {
+                name: 'read_file',
+                args: { Path: JSON.stringify(join(repoDir, 'README.md')) },
+              },
+            ],
+          },
+        ]),
+      )
+
       const sqlite = await import('node:sqlite')
       const db = new sqlite.DatabaseSync(join(agyCliRoot, 'conversation_summaries.db'))
       db.exec('CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL)')
@@ -126,18 +159,31 @@ describe('Antigravity local discovery and bundling', () => {
       db.close()
 
       const families = await collectAntigravityBundles({ roots: [agyCliRoot, agyAppRoot] })
-      expect(families.map((f) => f.id)).toEqual(['root-1'])
+      expect(families.map((f) => f.id)).toEqual(['root-1', 'root-no-ws'])
       const fam = families[0]!
       expect(fam.cwd).toBe(repoDir)
       expect(fam.bundle.sessionKey).toBe('root-1')
       const names = fam.bundle.files.map((f) => f.name).sort()
       expect(names).toEqual(['meta.json', 'subagents/sub-1.jsonl', 'subagents/sub-2.jsonl', 'transcript.jsonl'])
       const meta = JSON.parse(fam.bundle.files.find((f) => f.name === 'meta.json')!.content) as {
-        cwd: string
-        commit: string
+        cwd: string | null
+        remote: string | null
+        branch: string | null
+        commit: string | null
       }
       expect(meta.cwd).toBe(repoDir)
-      expect(meta.commit).toBe(headSha)
+      expect(meta.remote).toBe('git@github.com:tuneloop/my-repo.git')
+      expect(meta.branch).toBeNull()
+      expect(meta.commit).toBeNull()
+
+      const undeclared = families[1]!
+      expect(undeclared.cwd).toBeNull()
+      const undeclaredMeta = JSON.parse(undeclared.bundle.files.find((f) => f.name === 'meta.json')!.content) as {
+        cwd: string | null
+        repo: string | null
+      }
+      expect(undeclaredMeta.cwd).toBeNull()
+      expect(undeclaredMeta.repo).toBeNull()
     } finally {
       await rm(scratch, { recursive: true, force: true })
     }

@@ -90,8 +90,8 @@ describe('an upload', () => {
             cwd: '/Users/b/router',
             repo: 'tuneloop/router',
             remote: 'git@github.com:tuneloop/router.git',
-            branch: 'main',
-            commit: 'b90d300111111111111111111111111111111111',
+            branch: null,
+            commit: null,
             subagents: [
               {
                 conversationId: 'agy-sub-1',
@@ -139,7 +139,7 @@ describe('an upload', () => {
               cache_read_tokens: 8000,
               output_tokens: 300,
               thinking: 'Checking skill and editing file.',
-              response: 'Working on it.',
+              content: 'Working on it.',
               tool_calls: [
                 {
                   name: 'read_file',
@@ -188,9 +188,21 @@ describe('an upload', () => {
               content:
                 'Created At: 2026-12-07T11:26:15+05:30\nCompleted At: 2026-12-07T11:26:16+05:30\n{"conversationId":"agy-sub-1"}',
             },
-            // Background wakeup must NOT open a new user turn
+            // Compaction checkpoint must emit compact_boundary with summary text and count its tokens
             {
               step_index: 6,
+              source: 'SYSTEM',
+              type: 'CHECKPOINT',
+              status: 'DONE',
+              created_at: '2026-12-07T05:56:45Z',
+              input_tokens: 300,
+              cache_read_tokens: 9000,
+              output_tokens: 150,
+              content: '# Resuming from a compaction\nSummary of prior steps.',
+            },
+            // Background wakeup must NOT open a new user turn
+            {
+              step_index: 7,
               source: 'SYSTEM',
               type: 'SYSTEM_MESSAGE',
               status: 'DONE',
@@ -199,7 +211,7 @@ describe('an upload', () => {
                 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-07T05:57:00Z sender=agy-root/task-1 priority=HIGH content=Task finished\n</SYSTEM_MESSAGE>',
             },
             {
-              step_index: 7,
+              step_index: 8,
               source: 'MODEL',
               type: 'PLANNER_RESPONSE',
               status: 'DONE',
@@ -208,7 +220,7 @@ describe('an upload', () => {
               input_tokens: 500,
               cache_read_tokens: 9500,
               output_tokens: 50,
-              response: 'All done!',
+              content: 'All done!',
             },
           ]),
         },
@@ -234,7 +246,7 @@ describe('an upload', () => {
               input_tokens: 400,
               cache_read_tokens: 0,
               output_tokens: 60,
-              response: 'Audit complete.',
+              content: 'Audit complete.',
             },
           ]),
         },
@@ -249,9 +261,9 @@ describe('an upload', () => {
     expect(doc.provider).toBe('google')
     expect(doc.models).toEqual(['gemini-4-carbon', 'qwen3.8-max', 'gemini-4-flash'])
     expect(doc.tokens).toEqual({
-      input: 2900,
-      cacheRead: 17500,
-      output: 410,
+      input: 3200,
+      cacheRead: 26500,
+      output: 560,
       cacheCreate5m: 0,
       cacheCreate1h: 0,
     })
@@ -259,9 +271,21 @@ describe('an upload', () => {
       source: 'working_directory',
       cwd: '/Users/b/router',
       remote: 'git@github.com:tuneloop/router.git',
-      branch: 'main',
-      commit: 'b90d300111111111111111111111111111111111',
     })
+    const assistantTexts = doc.events.flatMap((e) =>
+      e.kind === 'assistant' ? e.blocks.flatMap((b) => (b.type === 'text' ? [b.text] : [])) : [],
+    )
+    expect(assistantTexts).toEqual(['Working on it.', 'All done!', 'Audit complete.'])
+    expect(doc.events.filter((e) => e.kind === 'system')).toEqual([
+      {
+        kind: 'system',
+        uuid: 'agy-root:step-6',
+        ts: '2026-12-07T05:56:45Z',
+        isSidechain: false,
+        subtype: 'compact_boundary',
+        text: '# Resuming from a compaction\nSummary of prior steps.',
+      },
+    ])
 
     const openers = doc.events.filter((e) => e.kind === 'user' && e.turnKind)
     expect(openers.map((e) => [e.kind === 'user' ? e.turnKind : null, e.kind === 'user' ? e.text : null])).toEqual([

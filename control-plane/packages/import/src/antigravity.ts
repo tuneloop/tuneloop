@@ -52,7 +52,6 @@ interface TranscriptStep {
   cache_read_tokens?: number
   output_tokens?: number
   thinking?: string
-  response?: string
   tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>
 }
 
@@ -251,16 +250,6 @@ function parseThread(
     }
 
     if (step.type === 'SYSTEM_MESSAGE' && typeof step.content === 'string') {
-      if (step.content.trimStart().startsWith('<CONTEXT_SUMMARY>')) {
-        events.push({
-          kind: 'system',
-          uuid: `${convId}:step-${stepIdx}`,
-          ...(ts ? { ts } : {}),
-          ...base,
-          subtype: 'compact_boundary',
-        })
-        continue
-      }
       if (subagent && i === 0) {
         const briefing = unwrapSubagentBriefing(step.content)
         const text = briefing ?? step.content
@@ -285,13 +274,18 @@ function parseThread(
       continue
     }
 
-    if (step.type === 'CONTEXT_SUMMARY') {
+    if (step.type === 'CHECKPOINT') {
+      tokens.input += Math.max(0, step.input_tokens ?? 0)
+      tokens.cacheRead += Math.max(0, step.cache_read_tokens ?? 0)
+      tokens.output += Math.max(0, step.output_tokens ?? 0)
+      const text = typeof step.content === 'string' && step.content ? step.content : undefined
       events.push({
         kind: 'system',
         uuid: `${convId}:step-${stepIdx}`,
         ...(ts ? { ts } : {}),
         ...base,
         subtype: 'compact_boundary',
+        ...(text ? { text } : {}),
       })
       continue
     }
@@ -313,8 +307,8 @@ function parseThread(
       if (typeof step.thinking === 'string' && step.thinking.trim()) {
         blocks.push({ type: 'thinking', text: step.thinking.trim() })
       }
-      if (typeof step.response === 'string' && step.response) {
-        blocks.push({ type: 'text', text: step.response })
+      if (typeof step.content === 'string' && step.content) {
+        blocks.push({ type: 'text', text: step.content })
       }
 
       const resultBlocks: ContentBlock[] = []

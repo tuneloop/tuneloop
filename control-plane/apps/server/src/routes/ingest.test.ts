@@ -401,7 +401,7 @@ describe('an Antigravity session', () => {
           input_tokens: 100,
           cache_read_tokens: 0,
           output_tokens: 20,
-          response: 'Spawning auditor.',
+          content: 'Spawning auditor.',
           tool_calls: [
             {
               name: 'invoke_subagent',
@@ -443,7 +443,7 @@ describe('an Antigravity session', () => {
           input_tokens: 50,
           cache_read_tokens: 0,
           output_tokens: 10,
-          response: 'All crates clean.',
+          content: 'All crates clean.',
         },
       ]),
     })
