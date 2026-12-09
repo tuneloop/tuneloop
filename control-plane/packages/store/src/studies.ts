@@ -66,6 +66,8 @@ import {
 import { miningModels, sandboxSetup } from './sandbox'
 import { setOnboardingStatus } from './onboarding'
 import {
+  MAX_NON_ADMIN_ACTIVE_STUDIES,
+  MAX_NON_ADMIN_STUDY_RUNS,
   MAX_STUDY_CONFIGS,
   MAX_STUDY_RUNS,
   checkStudyRule,
@@ -155,7 +157,7 @@ export interface StudySession {
     checkouts: number
     files: number
     empty: string | null
-    flags: Array<Pick<StudyFlag, 'kind' | 'why'>>
+    flags: Array<{ kind: string; why: string | null }>
   } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>
@@ -762,7 +764,7 @@ export async function studyOptions(
     },
     sessions,
     planning,
-    limits: { configs: MAX_STUDY_CONFIGS, runs: MAX_STUDY_RUNS },
+    limits: { configs: MAX_STUDY_CONFIGS, runs: visible ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS },
     unready: why,
     unreadySignals: signalsWhy,
   }
@@ -846,6 +848,22 @@ export async function createStudy(
 ): Promise<Study> {
   const { why, signalsWhy, setup, routing: publishedRouting } = await readiness(db, input.orgId)
   if (why) throw new StudyRefused(409, why)
+  if (input.visibleTo && input.force) {
+    throw new StudyRefused(400, 'only owners and admins can disable run reuse')
+  }
+  if (input.visibleTo) {
+    const active = await db.get<{ n: number }>(
+      `SELECT count(*)::int AS n FROM studies
+        WHERE org_id = $1 AND created_by = $2 AND status IN ('selecting', 'running', 'judging')`,
+      [input.orgId, input.createdBy],
+    )
+    if ((active?.n ?? 0) >= MAX_NON_ADMIN_ACTIVE_STUDIES) {
+      throw new StudyRefused(
+        409,
+        `You already have ${active!.n} active studies running. Wait for one to finish or cancel it before starting another.`,
+      )
+    }
+  }
   const routingBaseline = 'routing' in input.baseline
   if (routingBaseline && !publishedRouting) {
     throw new StudyRefused(409, NO_ROUTING)
@@ -936,8 +954,9 @@ export async function createStudy(
     throw new StudyRefused(400, 'a study with no sessions: choose some, or ask for some at random')
   }
   const runs = (chosen.length + input.sessions) * (planned.length + 1)
-  if (runs > MAX_STUDY_RUNS) {
-    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  const maxRuns = input.visibleTo ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS
+  if (runs > maxRuns) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${maxRuns} (sessions × configs)`)
   }
   const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo)
   if (cannot) throw new StudyRefused(400, cannot)
@@ -1006,7 +1025,9 @@ export async function createStudy(
       const runs = config.model ? { model: config.model } : { draft: drafts[i]! }
       await insertConfig(i + 1, 'candidate', config.label, runs, config.choice, config.effort)
     }
-    await setOnboardingStatus(tx, input.orgId, 'completed')
+    if (!input.visibleTo) {
+      await setOnboardingStatus(tx, input.orgId, 'completed')
+    }
   })
   return (await readStudy(db, input.orgId, id, input.visibleTo))!
 }
@@ -1121,7 +1142,8 @@ export async function studyAddOptions(
 ): Promise<StudyAddOptions | undefined> {
   const study = await addable(db, orgId, id)
   if (!study) return undefined
-  const pickScope = visible ?? study.scope ?? undefined
+  const pickScope = study.scope ?? undefined
+  const maxRuns = visible || study.scope ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS
   const leftParams: unknown[] = [orgId, study.since, study.until, [...HARNESSES], id]
   const bind = (value: unknown) => {
     leftParams.push(value)
@@ -1143,7 +1165,7 @@ export async function studyAddOptions(
     ),
     versionsRefusal(db, orgId, id),
   ])
-  return { ...options, sessionsLeft: left?.n ?? 0, configsRefused }
+  return { ...options, limits: { ...options.limits, runs: maxRuns }, sessionsLeft: left?.n ?? 0, configsRefused }
 }
 
 export interface StudySessionsToAdd {
@@ -1171,6 +1193,9 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
   if (chosen.length + input.sessions === 0) {
     throw new StudyRefused(400, 'no sessions to add: choose some, or ask for some at random')
   }
+  // Check caller visibility & runnability first so unopenable ids never leak their titles via `held`.
+  const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo)
+  if (cannot) throw new StudyRefused(400, cannot)
   const held = await db.all<{ title: string | null; id: string }>(
     `SELECT ${sessionTitle('s')} AS title, x.session_id AS id FROM study_sessions x
        LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
@@ -1182,11 +1207,10 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
     throw new StudyRefused(400, `Already in this study: ${held.map((r) => r.title ?? r.id).join(', ')}.`)
   }
   const runs = (study.sessionsWanted + study.sessionsChosen + chosen.length + input.sessions) * study.configs
-  if (runs > MAX_STUDY_RUNS) {
-    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  const maxRuns = input.visibleTo || study.scope ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS
+  if (runs > maxRuns) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${maxRuns} (sessions × configs)`)
   }
-  const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo ?? study.scope ?? undefined)
-  if (cannot) throw new StudyRefused(400, cannot)
 
   await db.tx(async (tx) => {
     if (!(await reopen(tx, input.orgId, input.id))) throw new StudyRefused(409, ENDED_MEANWHILE)
@@ -1313,8 +1337,9 @@ export async function addStudyConfigs(
     throw new StudyRefused(400, `${candidates} configs: a study runs at most ${MAX_STUDY_CONFIGS} besides its baseline`)
   }
   const runs = (study.sessionsWanted + study.sessionsChosen) * (existing.length + adding.length)
-  if (runs > MAX_STUDY_RUNS) {
-    throw new StudyRefused(400, `${runs} runs: a study runs at most ${MAX_STUDY_RUNS} (sessions × configs)`)
+  const maxRuns = input.visibleTo || study.scope ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS
+  if (runs > maxRuns) {
+    throw new StudyRefused(400, `${runs} runs: a study runs at most ${maxRuns} (sessions × configs)`)
   }
 
   const after = Math.max(...existing.map((c) => c.position))
@@ -1549,7 +1574,7 @@ export async function readStudy(
   }
   const openableJoin = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
   const openableExpr = visible ? visibleSql(visible, bindSess) : 'true'
-  const pickScope = row.settings.scope ?? visible
+  const pickScope = row.settings.scope ?? undefined
   const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats, rangePickable, support, steps] =
     await Promise.all([
       db.all<{
@@ -1698,16 +1723,33 @@ export async function readStudy(
     finishedAt: iso(row.finishedAt),
     createdBy: row.createdBy,
     configs: configs.map((c) => ({ ...c, servedAs: c.model ?? c.servedAs ?? '' })),
-    sessions: sessions.map(({ prepProgressAt, openable, ...s }) => ({
-      ...s,
-      openable: Boolean(openable),
-      title: openable ? s.title : null,
-      firstPrompt: openable ? s.firstPrompt : null,
-      harness: s.harness ?? 'unknown',
-      startedAt: iso(s.startedAt),
-      prepProgress: prepProgressOf(s.prepProgress, prepProgressAt),
-      runs: byRun.get(s.sessionId) ?? {},
-    })),
+    sessions: sessions.map(({ prepProgressAt, openable, ...s }) => {
+      const canOpen = Boolean(openable)
+      const rawRuns = byRun.get(s.sessionId) ?? {}
+      const runsMap: Record<string, StudyRunSummary> = canOpen
+        ? rawRuns
+        : Object.fromEntries(Object.entries(rawRuns).map(([cid, run]) => [cid, { ...run, reason: null }]))
+      return {
+        ...s,
+        openable: canOpen,
+        title: canOpen ? s.title : null,
+        firstPrompt: canOpen ? s.firstPrompt : null,
+        prepError: canOpen ? s.prepError : null,
+        reference: s.reference
+          ? canOpen
+            ? s.reference
+            : {
+                ...s.reference,
+                empty: null,
+                flags: s.reference.flags.map((f) => ({ kind: f.kind, why: null })),
+              }
+          : null,
+        harness: s.harness ?? 'unknown',
+        startedAt: iso(s.startedAt),
+        prepProgress: prepProgressOf(s.prepProgress, prepProgressAt),
+        runs: runsMap,
+      }
+    }),
     sessionsLabelled: counts.reduce((n, c) => n + c.n, 0),
     dropped,
     estimate: studyEstimate({

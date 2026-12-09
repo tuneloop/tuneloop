@@ -389,22 +389,137 @@ describe('creating a study', () => {
       owner.orgId,
       gzipSync('{}'),
     ])
+    let createdStudyId: string | null = null
+    await h.db.run(`UPDATE org_onboarding SET status = 'in_progress' WHERE org_id = $1`, [owner.orgId])
     try {
       // Colleague / unowned session 's-1' is not openable by member -> refused as no such session.
       const refused = await create(member, { ...PLANNING, sessions: 0, chosen: ['s-1'] })
       expect(refused.statusCode).toBe(400)
       expect(refused.json().error).toContain('s-1 (no such session)')
 
+      // Non-admin cannot pass `force: true` or exceed the non-admin run limit.
+      const forced = await create(member, { ...PLANNING, sessions: 1, force: true })
+      expect(forced.statusCode).toBe(403)
+      const overCap = await create(member, { ...PLANNING, sessions: 40 })
+      expect(overCap.statusCode).toBe(400)
+      expect(overCap.json().error).toMatch(/at most 100/)
+
       const created = await create(member, { ...PLANNING, sessions: 1, chosen: ['s-mem'] })
       expect(created.statusCode).toBe(201)
       const studyId = created.json().study.id as string
+      createdStudyId = studyId
+
+      // Member creating a study does not auto-complete org onboarding while an admin is in progress.
+      const ob = await h.db.get<{ status: string }>(`SELECT status FROM org_onboarding WHERE org_id = $1`, [
+        owner.orgId,
+      ])
+      expect(ob?.status).toBe('in_progress')
+
       const stored = await h.db.get<{ settings: Record<string, unknown> }>(
         `SELECT settings FROM studies WHERE org_id = $1 AND id = $2`,
         [owner.orgId, studyId],
       )
       expect(stored?.settings.scope).toEqual({ userId: member.userId, teamId: null })
+
+      // Admin can hand-pick an org session onto the member's study, and `studyAddOptions` keeps `sessionsLeft` scoped to `study.scope`.
+      const adminOpts = await as(h.app, owner, { method: 'GET', url: `/api/studies/${studyId}/options` })
+      expect(adminOpts.statusCode).toBe(200)
+      expect(adminOpts.json().sessionsLeft).toBe(0)
+      const adminAdded = await as(h.app, owner, {
+        method: 'POST',
+        url: `/api/studies/${studyId}/sessions`,
+        payload: { chosen: ['s-1'], sessions: 0 },
+      })
+      expect(adminAdded.statusCode).toBe(200)
+
+      // Member attempting to re-add unopenable 's-1' gets '(no such session)' without leaking its title.
+      await h.db.run(
+        `INSERT INTO session_titles (org_id, session_id, title) VALUES ($1, 's-1', 'Secret executive roadmap')
+         ON CONFLICT (org_id, session_id) DO UPDATE SET title = EXCLUDED.title`,
+        [owner.orgId],
+      )
+      const memReadd = await as(h.app, member, {
+        method: 'POST',
+        url: `/api/studies/${studyId}/sessions`,
+        payload: { chosen: ['s-1'], sessions: 0 },
+      })
+      expect(memReadd.statusCode).toBe(400)
+      expect(memReadd.json().error).toContain('s-1 (no such session)')
+      expect(memReadd.json().error).not.toContain('Secret executive roadmap')
+
+      // Mark 's-1' kept with prepError, reference flags/empty, and run reason, and verify redaction for member.
+      await h.db.run(`UPDATE study_sessions SET kept = true, labelled_at = now() WHERE org_id = $1 AND study_id = $2`, [
+        owner.orgId,
+        studyId,
+      ])
+      await h.db.run(
+        `INSERT INTO session_prep (org_id, session_id, version, status, error, reference)
+         VALUES ($1, 's-1', 99, 'failed', 'failed in /Users/alice/secret-repo/auth.ts', $2)`,
+        [
+          owner.orgId,
+          JSON.stringify({
+            patches: [],
+            empty: 'nothing changed in /Users/alice/secret-repo',
+            flags: [{ kind: 'still_wrong', why: 'secret-file.ts had edits' }],
+          }),
+        ],
+      )
+      const cfg0 = created.json().study.configs[0].id as string
+      await h.db.run(
+        `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, error, stopped_reason)
+         VALUES ($1, 'srun_priv_1', $2, 's-1', $3, 'claude-code', 'error', 'failed reading /Users/alice/secret', 'stopped on secret')`,
+        [owner.orgId, studyId, cfg0],
+      )
+      const memView = (await read(member, studyId)).json().study
+      const hiddenSess = memView.sessions.find((x: any) => x.sessionId === 's-1')
+      expect(hiddenSess).toMatchObject({
+        openable: false,
+        title: null,
+        firstPrompt: null,
+        prepError: null,
+        reference: {
+          empty: null,
+          flags: [{ kind: 'still_wrong', why: null }],
+        },
+      })
+      expect(hiddenSess.runs[cfg0].reason).toBeNull()
+
+      // Also verify an admin-created study's estimate is identical for admin and member (uses study.scope, not viewer's visibility).
+      const adminStudy = (await create(owner, { ...PLANNING, sessions: 2, chosen: [] })).json().study
+      const adminRead = (await read(owner, adminStudy.id)).json().study
+      const memberRead = (await read(member, adminStudy.id)).json().study
+      expect(memberRead.estimate).toEqual(adminRead.estimate)
+      await cancel(owner, adminStudy.id)
+      await h.db.run(`DELETE FROM study_configs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, adminStudy.id])
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, adminStudy.id])
+
       expect((await cancel(member, studyId)).statusCode).toBe(200)
     } finally {
+      await h.db.run(`DELETE FROM session_titles WHERE org_id = $1 AND session_id = 's-1'`, [owner.orgId])
+      await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id = 's-1' AND version = 99`, [
+        owner.orgId,
+      ])
+      await h.db.run(
+        `DELETE FROM study_runs WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(
+        `DELETE FROM study_sessions WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(
+        `DELETE FROM study_configs WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND created_by = $2`, [owner.orgId, member.userId])
+      if (createdStudyId) {
+        await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM study_sessions WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM study_configs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, createdStudyId])
+      }
+      await h.db.run(`DELETE FROM routing_drafts WHERE org_id = $1 AND created_by = $2`, [owner.orgId, member.userId])
+      await h.db.run(`DELETE FROM session_blobs WHERE org_id = $1 AND session_id = 's-mem'`, [owner.orgId])
       await h.db.run(`DELETE FROM sessions WHERE org_id = $1 AND session_id = 's-mem'`, [owner.orgId])
       await h.db.run(`DELETE FROM api_keys WHERE org_id = $1 AND id = 'k_mem'`, [owner.orgId])
     }

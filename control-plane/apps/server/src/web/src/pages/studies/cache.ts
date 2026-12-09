@@ -68,3 +68,19 @@ export function setCachedRun(run: StudyRunResult, requestedStudyId?: string | nu
     runMap.set(k, run)
   }
 }
+
+export function deleteCachedRun(id: string, requestedStudyId?: string | null): void {
+  runMap.delete(runKey(id, requestedStudyId))
+  runMap.delete(runKey(id, null))
+  for (const k of [...runMap.keys()]) {
+    if (k.endsWith(`:${id}`)) runMap.delete(k)
+  }
+}
+
+export function clearStudyCaches(): void {
+  studyListCache = null
+  sandboxCache = undefined
+  recipeCache = undefined
+  studyMap.clear()
+  runMap.clear()
+}

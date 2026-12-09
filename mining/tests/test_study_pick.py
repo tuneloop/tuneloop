@@ -458,3 +458,11 @@ def test_a_scoped_study_picks_random_sessions_only_within_its_creator_scope(conn
     picked(conn, db.claim_study(conn), label, resolver())
     rows = conn.execute("select session_id from study_sessions order by session_id").fetchall()
     assert rows == [("s-alice",)]
+
+
+def test_a_malformed_study_scope_fails_closed_instead_of_picking_org_wide():
+    """If `scope` is present without a valid non-empty `userId`, `_pick_sql` picks nothing rather than failing open."""
+    for bad in ({}, {"userId": ""}, {"userId": "   "}, {"userId": None}):
+        sql, extra = db._pick_sql(bad)
+        assert "and false" in sql
+        assert extra == {}

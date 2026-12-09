@@ -29,6 +29,9 @@ import { checkFilters, type FilterSignal } from './signal-filters'
 export const MAX_STUDY_CONFIGS = 8
 /** Runs (sessions × configs, the baseline included), as a replay run caps its cells. */
 export const MAX_STUDY_RUNS = 1000
+/** Lower per-study run cap and active-study concurrency cap for non-admin creators. */
+export const MAX_NON_ADMIN_STUDY_RUNS = 100
+export const MAX_NON_ADMIN_ACTIVE_STUDIES = 2
 
 export interface StudyEntry {
   /** As a routing rule's `match`: signal name to values. */

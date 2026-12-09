@@ -1286,7 +1286,7 @@ export interface StudySession {
     checkouts: number
     files: number
     empty: string | null
-    flags: Array<Pick<StudyFlag, 'kind' | 'why'>>
+    flags: Array<{ kind: string; why: string | null }>
   } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>
