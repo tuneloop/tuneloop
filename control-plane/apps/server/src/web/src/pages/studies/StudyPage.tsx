@@ -8,7 +8,7 @@
  */
 import { useEffect, useMemo, useState } from 'react'
 import { studies as studiesApi, type Study, type StudySession } from '@/lib/api'
-import { entryName } from '@/lib/study-rule'
+import { MAX_STUDY_CONFIGS, entryName } from '@/lib/study-rule'
 import { Alert, Badge } from '@/components/ui/misc'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -252,6 +252,11 @@ export function StudyPage({
   const showStepsTop = live(study.status) || study.status === 'failed'
   const hasAttentionSessions = study.sessions.some(sessionNeedsAttention)
   const showPrepCol = live(study.status) || study.sessions.some((s) => s.prep !== 'ok')
+  const canAddToStudy = canManage && addable(study.status)
+  const atCandidateCap = candidates.length >= MAX_STUDY_CONFIGS
+  const candidateCapTip = atCandidateCap
+    ? `Studies support up to ${MAX_STUDY_CONFIGS} candidates besides the baseline`
+    : undefined
 
   function toggleResSort(next: ResultSort) {
     if (resSort === next) setResDir((d) => (d === 'asc' ? 'desc' : 'asc'))
@@ -296,7 +301,13 @@ export function StudyPage({
                   <Button size="sm" variant="outline" onClick={() => setAdding('sessions')}>
                     + Add sessions
                   </Button>
-                  <Button size="sm" variant="outline" onClick={() => setAdding('configs')}>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={atCandidateCap}
+                    title={candidateCapTip}
+                    onClick={() => setAdding('configs')}
+                  >
                     {bySignals ? '+ Add routing configs' : '+ Add models'}
                   </Button>
                 </>
@@ -434,6 +445,9 @@ export function StudyPage({
             sort={resSort}
             dir={resDir}
             onSort={toggleResSort}
+            onAddConfigs={canAddToStudy ? () => setAdding('configs') : undefined}
+            atCandidateCap={atCandidateCap}
+            candidateCapTip={candidateCapTip}
           />
 
           {rated || study.results.stats.length ? <QualityCost v={v} /> : null}
@@ -462,9 +476,9 @@ export function StudyPage({
                       : 'No sessions kept.'}
                 </CardDescription>
               </div>
-              {study.sessions.length > 0 ? (
+              {study.sessions.length > 0 || canAddToStudy ? (
                 <div className="flex flex-wrap items-center gap-2.5">
-                  {hasAttentionSessions || live(study.status) ? (
+                  {study.sessions.length > 0 && (hasAttentionSessions || live(study.status)) ? (
                     <Seg options={SESSION_FILTERS} value={sessFilter} onChange={setSessFilter} />
                   ) : null}
                   {repoOptions.length > 1 ? (
@@ -486,6 +500,11 @@ export function StudyPage({
                       onChange={(e) => setSessQ(e.target.value)}
                       className="w-[190px]"
                     />
+                  ) : null}
+                  {canAddToStudy ? (
+                    <Button size="sm" variant="outline" onClick={() => setAdding('sessions')}>
+                      + Add sessions
+                    </Button>
                   ) : null}
                 </div>
               ) : null}
@@ -746,6 +765,9 @@ function ResultsTableCard({
   sort,
   dir,
   onSort,
+  onAddConfigs,
+  atCandidateCap = false,
+  candidateCapTip,
 }: {
   rows: ResultRow[]
   colors: Map<string, string>
@@ -755,16 +777,26 @@ function ResultsTableCard({
   sort: ResultSort
   dir: 'asc' | 'desc'
   onSort: (next: ResultSort) => void
+  onAddConfigs?: () => void
+  atCandidateCap?: boolean
+  candidateCapTip?: string
 }) {
   return (
     <Card className="overflow-hidden">
-      <CardHeader>
-        <CardTitle className="text-[16px]">Results</CardTitle>
-        <CardDescription>
-          {rated
-            ? `Combined rating (baseline = 1000) with 90% confidence intervals, rubric scores, and session spend${isLive ? ' · ratings update once active runs finish' : ''}`
-            : 'Ratings and pairwise verdicts appear once runs finish and are judged'}
-        </CardDescription>
+      <CardHeader className="gap-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-0.5">
+          <CardTitle className="text-[16px]">Results</CardTitle>
+          <CardDescription>
+            {rated
+              ? `Combined rating (baseline = 1000) with 90% confidence intervals, rubric scores, and session spend${isLive ? ' · ratings update once active runs finish' : ''}`
+              : 'Ratings and pairwise verdicts appear once runs finish and are judged'}
+          </CardDescription>
+        </div>
+        {onAddConfigs ? (
+          <Button size="sm" variant="outline" disabled={atCandidateCap} title={candidateCapTip} onClick={onAddConfigs}>
+            {bySignals ? '+ Add routing configs' : '+ Add models'}
+          </Button>
+        ) : null}
       </CardHeader>
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-[13.5px]">
