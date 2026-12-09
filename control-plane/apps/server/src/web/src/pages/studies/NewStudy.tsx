@@ -35,7 +35,9 @@ import { Alert, Badge, Field, Label } from '@/components/ui/misc'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { SearchSelect } from '@/components/ui/search-select'
 import { Seg } from '@/components/ui/seg'
+import { isAdmin } from '@/lib/roles'
 import { cn } from '@/lib/utils'
+import { useSession } from '@/session'
 import { money, plural } from '../benchmarks/parts'
 import { SessionRangeField, useSessionRange } from '../benchmarks/session-range'
 import { SessionChooser } from './SessionChooser'
@@ -101,6 +103,8 @@ export function NewStudy({
   onCreated: (id: string) => void
   initialChosen?: SessionListItem[]
 }) {
+  const { me } = useSession()
+  const admin = isAdmin(me?.user.role)
   const [bySignals, setBySignals] = useState(false)
   const [name, setName] = useState(() => suggestedStudyName(initialChosen, false))
   const [nameTouched, setNameTouched] = useState(false)
@@ -562,10 +566,12 @@ export function NewStudy({
                 </div>
               </div>
 
-              <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted-fg">
-                <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
-                Re-run from scratch (do not reuse matching runs from earlier studies)
-              </label>
+              {admin ? (
+                <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted-fg">
+                  <input type="checkbox" checked={force} onChange={(e) => setForce(e.target.checked)} />
+                  Re-run from scratch (do not reuse matching runs from earlier studies)
+                </label>
+              ) : null}
             </div>
           ) : null}
         </div>

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Document, Event } from './document'
 import { firstPrompt, summaryOf } from './summary'
+import { IMPORT_VERSION } from './upload'
 
 const none = { input: 0, output: 0, cacheCreate5m: 0, cacheCreate1h: 0, cacheRead: 0 }
 
@@ -88,7 +89,40 @@ describe('the summary', () => {
       models: ['claude-opus-5-5'],
       tokens: { ...none, input: 7 },
       firstPrompt: 'go',
+      cwd: null,
+      repo: null,
+      branch: null,
     })
+  })
+
+  it('extracts normalized repo, branch, and cwd from git.start or project', () => {
+    const d = doc([said('ship')])
+    d.git = {
+      start: {
+        source: 'codex_session_meta',
+        cwd: '/Users/dev/app',
+        remote: 'git@github.com:acme/router.git',
+        branch: 'feat/ux',
+      },
+    }
+    expect(summaryOf(d)).toMatchObject({
+      cwd: '/Users/dev/app',
+      repo: 'acme/router',
+      branch: 'feat/ux',
+    })
+  })
+
+  it('drops unparseable or credential-bearing remotes instead of leaking raw remote strings, and bumps IMPORT_VERSION to 4', () => {
+    expect(IMPORT_VERSION).toBe(4)
+    for (const remote of [
+      'https://user:PAT@dev.azure.com/org/My%20Project/_git/app',
+      '/srv/git/app.git',
+      'file:///Users/dev/repo',
+    ]) {
+      const d = doc([said('ship')])
+      d.git = { start: { source: 'codex_session_meta', cwd: '/Users/dev/app', remote, branch: 'main' } }
+      expect(summaryOf(d)).toMatchObject({ cwd: '/Users/dev/app', repo: null, branch: 'main' })
+    }
   })
 
   it('has no times a document doesn’t carry', () => {

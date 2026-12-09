@@ -258,8 +258,11 @@ describe('what a study can be made with', () => {
     expect((await options(owner)).json().unreadySignals).toBeNull()
   })
 
-  it('is for owners and admins', async () => {
-    expect((await options(member)).statusCode).toBe(403)
+  it('scopes pickable session counts to the viewer (all for admins, own for members)', async () => {
+    const res = await options(member)
+    expect(res.statusCode).toBe(200)
+    // s-1 and s-2 have no key owned by `member`, so member sees 0 pickable until they own one.
+    expect(res.json().sessions).toEqual({ pickable: 0, meanCostUsd: null })
   })
 
   it('needs its repos from a GitHub App or an import, either one', async () => {
@@ -372,10 +375,154 @@ describe('creating a study', () => {
     expect(res.json().study.configs[1]).toMatchObject({ label: SONNET, model: SONNET, draftId: null })
   })
 
-  it('is for owners and admins', async () => {
-    const before = await count('studies', owner.orgId)
-    expect((await create(member, PLANNING)).statusCode).toBe(403)
-    expect(await count('studies', owner.orgId)).toBe(before)
+  it('lets a member create and manage a study over their own sessions, while refusing colleague sessions', async () => {
+    await h.db.run(
+      `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash) VALUES ('k_mem', $1, $2, 'mem', 'tl_sk_mem000', 'h_mem')`,
+      [owner.orgId, member.userId],
+    )
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at, started_at, cost_usd, first_prompt, repo)
+       VALUES ($1, 's-mem', 'claude-code', 'k_mem', '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', '2026-10-20T00:00:00Z', 1.5, 'member task', 'acme/app')`,
+      [owner.orgId],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 's-mem', $2)`, [
+      owner.orgId,
+      gzipSync('{}'),
+    ])
+    let createdStudyId: string | null = null
+    await h.db.run(`UPDATE org_onboarding SET status = 'in_progress' WHERE org_id = $1`, [owner.orgId])
+    try {
+      // Colleague / unowned session 's-1' is not openable by member -> refused as no such session.
+      const refused = await create(member, { ...PLANNING, sessions: 0, chosen: ['s-1'] })
+      expect(refused.statusCode).toBe(400)
+      expect(refused.json().error).toContain('s-1 (no such session)')
+
+      // Non-admin cannot pass `force: true` or exceed the non-admin run limit.
+      const forced = await create(member, { ...PLANNING, sessions: 1, force: true })
+      expect(forced.statusCode).toBe(403)
+      const overCap = await create(member, { ...PLANNING, sessions: 40 })
+      expect(overCap.statusCode).toBe(400)
+      expect(overCap.json().error).toMatch(/at most 100/)
+
+      const created = await create(member, { ...PLANNING, sessions: 1, chosen: ['s-mem'] })
+      expect(created.statusCode).toBe(201)
+      const studyId = created.json().study.id as string
+      createdStudyId = studyId
+
+      // Member creating a study does not auto-complete org onboarding while an admin is in progress.
+      const ob = await h.db.get<{ status: string }>(`SELECT status FROM org_onboarding WHERE org_id = $1`, [
+        owner.orgId,
+      ])
+      expect(ob?.status).toBe('in_progress')
+
+      const stored = await h.db.get<{ settings: Record<string, unknown> }>(
+        `SELECT settings FROM studies WHERE org_id = $1 AND id = $2`,
+        [owner.orgId, studyId],
+      )
+      expect(stored?.settings.scope).toEqual({ userId: member.userId, teamId: null })
+
+      // Admin can hand-pick an org session onto the member's study, and `studyAddOptions` keeps `sessionsLeft` scoped to `study.scope`.
+      const adminOpts = await as(h.app, owner, { method: 'GET', url: `/api/studies/${studyId}/options` })
+      expect(adminOpts.statusCode).toBe(200)
+      expect(adminOpts.json().sessionsLeft).toBe(0)
+      const adminAdded = await as(h.app, owner, {
+        method: 'POST',
+        url: `/api/studies/${studyId}/sessions`,
+        payload: { chosen: ['s-1'], sessions: 0 },
+      })
+      expect(adminAdded.statusCode).toBe(200)
+
+      // Member attempting to re-add unopenable 's-1' gets '(no such session)' without leaking its title.
+      await h.db.run(
+        `INSERT INTO session_titles (org_id, session_id, title) VALUES ($1, 's-1', 'Secret executive roadmap')
+         ON CONFLICT (org_id, session_id) DO UPDATE SET title = EXCLUDED.title`,
+        [owner.orgId],
+      )
+      const memReadd = await as(h.app, member, {
+        method: 'POST',
+        url: `/api/studies/${studyId}/sessions`,
+        payload: { chosen: ['s-1'], sessions: 0 },
+      })
+      expect(memReadd.statusCode).toBe(400)
+      expect(memReadd.json().error).toContain('s-1 (no such session)')
+      expect(memReadd.json().error).not.toContain('Secret executive roadmap')
+
+      // Mark 's-1' kept with prepError, reference flags/empty, and run reason, and verify redaction for member.
+      await h.db.run(`UPDATE study_sessions SET kept = true, labelled_at = now() WHERE org_id = $1 AND study_id = $2`, [
+        owner.orgId,
+        studyId,
+      ])
+      await h.db.run(
+        `INSERT INTO session_prep (org_id, session_id, version, status, error, reference)
+         VALUES ($1, 's-1', 99, 'failed', 'failed in /Users/alice/secret-repo/auth.ts', $2)`,
+        [
+          owner.orgId,
+          JSON.stringify({
+            patches: [],
+            empty: 'nothing changed in /Users/alice/secret-repo',
+            flags: [{ kind: 'still_wrong', why: 'secret-file.ts had edits' }],
+          }),
+        ],
+      )
+      const cfg0 = created.json().study.configs[0].id as string
+      await h.db.run(
+        `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, error, stopped_reason)
+         VALUES ($1, 'srun_priv_1', $2, 's-1', $3, 'claude-code', 'error', 'failed reading /Users/alice/secret', 'stopped on secret')`,
+        [owner.orgId, studyId, cfg0],
+      )
+      const memView = (await read(member, studyId)).json().study
+      const hiddenSess = memView.sessions.find((x: any) => x.sessionId === 's-1')
+      expect(hiddenSess).toMatchObject({
+        openable: false,
+        title: null,
+        firstPrompt: null,
+        prepError: null,
+        reference: {
+          empty: null,
+          flags: [{ kind: 'still_wrong', why: null }],
+        },
+      })
+      expect(hiddenSess.runs[cfg0].reason).toBeNull()
+
+      // Also verify an admin-created study's estimate is identical for admin and member (uses study.scope, not viewer's visibility).
+      const adminStudy = (await create(owner, { ...PLANNING, sessions: 2, chosen: [] })).json().study
+      const adminRead = (await read(owner, adminStudy.id)).json().study
+      const memberRead = (await read(member, adminStudy.id)).json().study
+      expect(memberRead.estimate).toEqual(adminRead.estimate)
+      await cancel(owner, adminStudy.id)
+      await h.db.run(`DELETE FROM study_configs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, adminStudy.id])
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, adminStudy.id])
+
+      expect((await cancel(member, studyId)).statusCode).toBe(200)
+    } finally {
+      await h.db.run(`DELETE FROM session_titles WHERE org_id = $1 AND session_id = 's-1'`, [owner.orgId])
+      await h.db.run(`DELETE FROM session_prep WHERE org_id = $1 AND session_id = 's-1' AND version = 99`, [
+        owner.orgId,
+      ])
+      await h.db.run(
+        `DELETE FROM study_runs WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(
+        `DELETE FROM study_sessions WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(
+        `DELETE FROM study_configs WHERE org_id = $1 AND study_id IN (SELECT id FROM studies WHERE org_id = $1 AND created_by = $2)`,
+        [owner.orgId, member.userId],
+      )
+      await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND created_by = $2`, [owner.orgId, member.userId])
+      if (createdStudyId) {
+        await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM study_sessions WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM study_configs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, createdStudyId])
+        await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, createdStudyId])
+      }
+      await h.db.run(`DELETE FROM routing_drafts WHERE org_id = $1 AND created_by = $2`, [owner.orgId, member.userId])
+      await h.db.run(`DELETE FROM session_blobs WHERE org_id = $1 AND session_id = 's-mem'`, [owner.orgId])
+      await h.db.run(`DELETE FROM sessions WHERE org_id = $1 AND session_id = 's-mem'`, [owner.orgId])
+      await h.db.run(`DELETE FROM api_keys WHERE org_id = $1 AND id = 'k_mem'`, [owner.orgId])
+    }
   })
 
   it.each([
@@ -1242,19 +1389,47 @@ describe('a study run', () => {
     expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_queued', '/transcript') })).statusCode).toBe(404)
   })
 
-  it('is the organization’s own, and read by owners and admins', async () => {
+  it('is the organization’s own, and gates run drill-ins by session visibility', async () => {
     expect((await as(h.app, owner, { method: 'GET', url: runUrl('srun_nope') })).statusCode).toBe(404)
     expect((await as(h.app, rival, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(404)
-    expect((await as(h.app, member, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(403)
+    expect((await as(h.app, member, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(404)
     const asked = blobs.asked.length
     for (const who of [rival, member]) {
-      expect((await as(h.app, who, { method: 'GET', url: runUrl('srun_open', '/transcript') })).statusCode).not.toBe(
-        200,
-      )
+      expect((await as(h.app, who, { method: 'GET', url: runUrl('srun_open', '/transcript') })).statusCode).toBe(404)
       const blob = await as(h.app, who, { method: 'GET', url: runUrl('srun_open', '/blob?name=transcript') })
-      expect(blob.statusCode).not.toBe(200)
+      expect(blob.statusCode).toBe(404)
     }
     expect(blobs.asked.length).toBe(asked)
+
+    // Member can read aggregate study results, with non-openable session titles redacted.
+    const studyRead = await read(member, study.id)
+    expect(studyRead.statusCode).toBe(200)
+    expect(studyRead.json().study.sessions[0]).toMatchObject({
+      sessionId: 's-1',
+      openable: false,
+      title: null,
+      firstPrompt: null,
+    })
+
+    // Once the session belongs to member's key, member can open the study session, its runs, and its transcripts.
+    await h.db.run(
+      `INSERT INTO api_keys (id, org_id, user_id, name, prefix, hash) VALUES ('k_mem_run', $1, $2, 'mem', 'tl_sk_memr00', 'h_memr')`,
+      [owner.orgId, member.userId],
+    )
+    await h.db.run(`UPDATE sessions SET key_id = 'k_mem_run' WHERE org_id = $1 AND session_id = 's-1'`, [owner.orgId])
+    try {
+      const ownStudyRead = await read(member, study.id)
+      expect(ownStudyRead.json().study.sessions[0]).toMatchObject({
+        sessionId: 's-1',
+        openable: true,
+        title: 'do the thing in s-1',
+      })
+      expect((await as(h.app, member, { method: 'GET', url: runUrl('srun_open') })).statusCode).toBe(200)
+      expect((await as(h.app, member, { method: 'GET', url: runUrl('srun_open', '/transcript') })).statusCode).toBe(200)
+    } finally {
+      await h.db.run(`UPDATE sessions SET key_id = NULL WHERE org_id = $1 AND session_id = 's-1'`, [owner.orgId])
+      await h.db.run(`DELETE FROM api_keys WHERE org_id = $1 AND id = 'k_mem_run'`, [owner.orgId])
+    }
   })
 })
 
@@ -1409,11 +1584,11 @@ describe("a kept session's reference", () => {
     expect(blobs.asked.length).toBe(asked)
   })
 
-  it('is the organization’s own, and read by owners and admins', async () => {
+  it('is the organization’s own, and gates reference drill-ins by session visibility', async () => {
     const asked = blobs.asked.length
     for (const url of [refUrl('s-2'), refUrl('s-2', '/patches/0')]) {
       expect((await as(h.app, rival, { method: 'GET', url })).statusCode).toBe(404)
-      expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(403)
+      expect((await as(h.app, member, { method: 'GET', url })).statusCode).toBe(404)
     }
     expect(blobs.asked.length).toBe(asked)
   })

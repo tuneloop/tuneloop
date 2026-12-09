@@ -41,10 +41,8 @@ const TABS = [
   { path: '/artifacts', label: 'Artifacts' },
   // Cost per shipped artifact first, read one team at a time (docs/metrics.md).
   { path: '/metrics', label: 'Metrics' },
-  // Studies (docs/studies.md): a rule's candidates run over whole sessions.
-  // Owners and admins only, as the server decides: a study replays everyone's
-  // sessions.
-  { path: '/benchmarks', label: 'Benchmarks', admins: true },
+  // Studies (docs/studies.md): candidate models and routing rules replayed over coding sessions.
+  { path: '/benchmarks', label: 'Benchmarks' },
   { path: '/settings', label: 'Settings' },
 ]
 
@@ -135,7 +133,7 @@ export function App() {
       </header>
       <nav className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex gap-0.5')}>
-          {TABS.filter((t) => !t.admins || isAdmin(me.user.role)).map(({ path: to, label }) => (
+          {TABS.map(({ path: to, label }) => (
             <button
               key={to}
               onClick={() => navigate(to)}

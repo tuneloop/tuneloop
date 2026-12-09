@@ -10,6 +10,7 @@
 import { imports as importsApi } from './api'
 
 export interface ImportCommandInfo {
+  id?: string
   client: string
   server: string
   token: string
@@ -22,7 +23,7 @@ export interface StorageLike {
 
 export interface ImportCommandDeps {
   fetchClient?: () => Promise<{ client: string; server: string }>
-  mintToken?: () => Promise<{ token: string }>
+  mintToken?: () => Promise<{ id?: string; token: string }>
   storage?: StorageLike | null
 }
 
@@ -50,7 +51,12 @@ export function readCachedImportCommand(
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ImportCommandInfo>
       if (parsed.client && parsed.server && parsed.token) {
-        return { client: parsed.client, server: parsed.server, token: parsed.token }
+        return {
+          ...(parsed.id ? { id: parsed.id } : {}),
+          client: parsed.client,
+          server: parsed.server,
+          token: parsed.token,
+        }
       }
     }
   } catch {
@@ -59,7 +65,7 @@ export function readCachedImportCommand(
   return memoryCache.get(userId) ?? null
 }
 
-function writeCachedImportCommand(
+export function writeCachedImportCommand(
   userId: string,
   value: ImportCommandInfo,
   storage: StorageLike | null = defaultStorage(),
@@ -90,8 +96,11 @@ export async function prepareImportCommand(
     if (pending) return pending
   }
 
-  const request = Promise.all([fetchClient(), mintToken()]).then(([client, minted]) => {
+  // Fetch client metadata first so a 503 (no bundled import client) never mints an orphan token.
+  const request: Promise<ImportCommandInfo> = fetchClient().then(async (client) => {
+    const minted = await mintToken()
     const next: ImportCommandInfo = {
+      ...(minted.id ? { id: minted.id } : {}),
       client: client.client,
       server: client.server,
       token: minted.token,

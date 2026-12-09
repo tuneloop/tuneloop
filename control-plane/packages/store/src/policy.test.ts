@@ -8,9 +8,11 @@
 import { describe, expect, it } from 'vitest'
 import {
   canActOnMember,
+  canManageStudy,
   canManageTeams,
   canOpenSession,
   canReadAllSessions,
+  canReadStudies,
   isTeamLead,
   resolveMetricScope,
   canEditConfig,
@@ -30,8 +32,18 @@ const admin: Viewer = { userId: 'u_admin', orgId: 'org_1', role: 'admin' }
 const member: Viewer = { userId: 'u_member', orgId: 'org_1', role: 'member' }
 
 describe('what each role may do', () => {
-  it('every role reads configuration', () => {
-    for (const v of [owner, admin, member]) expect(canReadConfig(v)).toBe(true)
+  it('every role reads configuration and studies; creators and admins manage a study', () => {
+    const lead: Viewer = { userId: 'u_lead', orgId: 'org_1', role: 'team-lead', teamId: 'team_a' }
+    for (const v of [owner, admin, lead, member]) {
+      expect(canReadConfig(v)).toBe(true)
+      expect(canReadStudies(v)).toBe(true)
+    }
+    expect(canManageStudy(member, { createdBy: member.userId })).toBe(true)
+    expect(canManageStudy(member, { createdBy: owner.userId })).toBe(false)
+    expect(canManageStudy(lead, { createdBy: lead.userId })).toBe(true)
+    expect(canManageStudy(lead, { createdBy: owner.userId })).toBe(false)
+    expect(canManageStudy(admin, { createdBy: member.userId })).toBe(true)
+    expect(canManageStudy(owner, { createdBy: member.userId })).toBe(true)
   })
 
   it('a member cannot edit configuration or manage other members', () => {

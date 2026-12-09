@@ -314,6 +314,128 @@ describe('the list', () => {
     expect(third.ids).toEqual([])
     expect(third.body.nextCursor).toBeNull()
   })
+
+  it('returns totals, facets, runnable/costSource/repo metadata, and filters by ids, source, repo, cost_source, and sort', async () => {
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
+                             provider, started_at, ended_at, n_tool_calls, models,
+                             tok_input, tok_output, tok_cache_create_5m, tok_cache_create_1h, tok_cache_read,
+                             cost_usd, cost_source, content_hash, first_prompt, repo, branch, cwd, captures, rebuilt_captures)
+       VALUES ($1, 's_imported_codex', 'codex', 'k_member', $2, $2,
+               'openai', $2, $2, 12, '{gpt-5.4}', 100, 50, 0, 0, 0,
+               4.50, 'import', 'h_imp', 'optimize sql query', 'acme/router', 'main', '/work/router', 0, 0)`,
+      [owner.orgId, at(2.5)],
+    )
+    await h.db.run(`INSERT INTO session_blobs (org_id, session_id, gz) VALUES ($1, 's_imported_codex', $2)`, [
+      owner.orgId,
+      gzipSync(JSON.stringify(document('s_imported_codex', 'optimize sql query'))),
+    ])
+    // Active recent gateway capture vs refused/errored unbuilt gateway row.
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at, captures)
+       VALUES ($1, 's_live_capture', 'claude-code', 'k_owner', now(), now(), 2)`,
+      [owner.orgId],
+    )
+    await h.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, key_id, first_request_at, last_request_at,
+                             captures, rebuilt_captures, rebuild_error)
+       VALUES ($1, 's_refused_capture', 'claude-code', 'k_owner', now(), now(), 2, 2, 'no request on the main thread')`,
+      [owner.orgId],
+    )
+    try {
+      // Without meta=1, aggregate queries are skipped.
+      const plain = await list(owner)
+      expect(plain.body.totals).toBeUndefined()
+      expect(plain.body.facets).toBeUndefined()
+
+      const all = await list(owner, `${WINDOW}&meta=1`)
+      expect(all.body.totals).toMatchObject({
+        count: 5,
+        costUsd: 5.5,
+        hasAnySessions: true,
+        pendingCaptures: 1, // only s_live_capture (s_waiting is weeks old, s_refused_capture has rebuild_error)
+      })
+      expect(all.body.facets).toMatchObject({
+        sources: ['claude-code', 'codex'],
+        repos: ['acme/router'],
+        hasGateway: true,
+        hasImported: true,
+      })
+      const imp = all.body.sessions.find((s: any) => s.id === 's_imported_codex')
+      expect(imp).toMatchObject({
+        costSource: 'import',
+        repo: 'acme/router',
+        branch: 'main',
+        cwd: '/work/router',
+        runnable: true,
+      })
+
+      expect((await list(owner, `${WINDOW}&ids=s_member,s_owner_old`)).ids).toEqual(['s_member', 's_owner_old'])
+      expect((await list(member, `${WINDOW}&ids=s_owner_old,s_member`)).ids).toEqual(['s_member'])
+      expect((await list(owner, `${WINDOW}&source=codex`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&repo=acme/router`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&cost_source=import`)).ids).toEqual(['s_imported_codex'])
+      expect((await list(owner, `${WINDOW}&q=acme/router`)).ids).toEqual(['s_imported_codex'])
+
+      // Keyset pagination on sort=cost and sort=tools without repeating or skipping rows.
+      const costP1 = await list(owner, `${WINDOW}&sort=cost&dir=desc&limit=2`)
+      expect(costP1.ids[0]).toBe('s_imported_codex')
+      expect(costP1.body.nextCursor).toMatchObject({ beforeVal: expect.any(Number) })
+      const c1 = costP1.body.nextCursor
+      const costP2 = await list(
+        owner,
+        `${WINDOW}&sort=cost&dir=desc&limit=2&beforeVal=${c1.beforeVal}&beforeAt=${encodeURIComponent(c1.beforeAt)}&beforeId=${c1.beforeId}`,
+      )
+      expect(costP2.ids).toHaveLength(2)
+      expect(new Set([...costP1.ids, ...costP2.ids]).size).toBe(4)
+
+      expect((await list(owner, `${WINDOW}&sort=tools&dir=desc`)).ids[0]).toBe('s_imported_codex')
+
+      // Artifact drill-in: full attributed spend in `totals.artifactCostUsd` across pages, and `sort=cost` orders by attributed spend.
+      await h.db.run(
+        `INSERT INTO artifacts (org_id, id, kind, repo, ident, title) VALUES ($1, 'pr:o/r:77', 'pr', 'o/r', '77', 'Sort attributed')`,
+        [owner.orgId],
+      )
+      await h.db.run(
+        `INSERT INTO usage_facts (org_id, session_id, idx, request_id, ts, cost_usd)
+         VALUES ($1, 's_imported_codex', 0, 'r_imp_0', $2, 0.40),
+                ($1, 's_member', 0, 'r_mem_0', $2, 3.10)`,
+        [owner.orgId, at(2)],
+      )
+      await h.db.run(
+        `INSERT INTO block_usage (org_id, session_id, block_idx, usage_idx)
+         VALUES ($1, 's_imported_codex', 0, 0),
+                ($1, 's_member', 0, 0)`,
+        [owner.orgId],
+      )
+      await h.db.run(
+        `INSERT INTO block_artifacts (org_id, session_id, block_idx, artifact_id, role, source, producer)
+         VALUES ($1, 's_imported_codex', 0, 'pr:o/r:77', 'contributed', 'explicit', 'outcomes-git'),
+                ($1, 's_member', 0, 'pr:o/r:77', 'contributed', 'explicit', 'outcomes-git')`,
+        [owner.orgId],
+      )
+      const artDrill = await list(owner, `artifact_id=pr:o/r:77&sort=cost&dir=desc&limit=1&meta=1`)
+      expect(artDrill.ids).toEqual(['s_member']) // $3.10 attributed beats $0.40 attributed (even though s_imported_codex has $4.50 total)
+      expect(artDrill.body.totals.artifactCostUsd).toBeCloseTo(3.5, 2) // full $3.10 + $0.40 across both pages!
+
+      const impStatus = await as(h.app, member, { method: 'GET', url: '/api/import/status' })
+      expect(impStatus.statusCode).toBe(200)
+      expect(impStatus.json()).toMatchObject({
+        sessionsImported: 1,
+        runnableSessions: 1,
+        uploadsPending: 0,
+      })
+    } finally {
+      await h.db.run(`DELETE FROM block_artifacts WHERE org_id = $1 AND artifact_id = 'pr:o/r:77'`, [owner.orgId])
+      await h.db.run(`DELETE FROM block_usage WHERE org_id = $1`, [owner.orgId])
+      await h.db.run(`DELETE FROM usage_facts WHERE org_id = $1`, [owner.orgId])
+      await h.db.run(`DELETE FROM artifacts WHERE org_id = $1 AND id = 'pr:o/r:77'`, [owner.orgId])
+      await h.db.run(
+        `DELETE FROM sessions WHERE org_id = $1 AND session_id IN ('s_imported_codex', 's_live_capture', 's_refused_capture')`,
+        [owner.orgId],
+      )
+    }
+  })
 })
 
 describe('one session', () => {
