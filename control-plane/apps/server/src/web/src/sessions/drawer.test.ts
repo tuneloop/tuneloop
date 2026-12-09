@@ -125,6 +125,14 @@ describe("the Summary's PRs and tickets", () => {
     const out = artifactChipsHtml(prs)
     expect(out.indexOf('chip-rest')).toBeGreaterThan(out.indexOf('data-id="pr:o/r:8"'))
     expect(out.indexOf('chip-rest')).toBeLessThan(out.indexOf('data-id="pr:o/r:9"'))
-    expect(out).toContain('data-n="10"')
+    expect(out.toLowerCase()).toContain('data-n="10"')
+  })
+
+  it('omits empty artifact headings and formats PR status labels cleanly', () => {
+    expect(artifactChipsHtml([])).not.toContain('(0)')
+    const prOnly = artifactChipsHtml([art({ id: 'pr:o/r:4', repo: 'o/r', status: 'merged' })])
+    expect(prOnly).not.toContain('Tickets (0)')
+    expect(prOnly).toContain('Merged')
+    expect(prOnly).toContain('data-drill-id="pr:o/r:4"')
   })
 })

@@ -73,9 +73,11 @@ const OUTCOME_CALL: Record<StudyListOutcome['call'], [string, 'good' | 'mid' | '
 export function StudyList({
   onOpen,
   startImported = false,
+  pickedSessionIds = [],
 }: {
   onOpen: (id: string) => void
   startImported?: boolean
+  pickedSessionIds?: string[]
 }) {
   const { me } = useSession()
   const canConfigure = isAdmin(me?.user.role)
@@ -83,6 +85,7 @@ export function StudyList({
   const [error, setError] = useState<Error | null>(null)
   const [creating, setCreating] = useState(false)
   const [initialChosen, setInitialChosen] = useState<SessionListItem[]>([])
+  const [pendingChosen, setPendingChosen] = useState<SessionListItem[]>([])
   const [sandbox, setSandboxState] = useState<SandboxShown | undefined>(getCachedSandbox)
   const [recipes, setRecipesState] = useState<RecipeShown | undefined>(getCachedRecipe)
   const [setupError, setSetupError] = useState<Error | null>(null)
@@ -108,8 +111,7 @@ export function StudyList({
     importedSessions().then(
       (res) => {
         if (!on) return
-        setInitialChosen(res.sessions.slice(0, IMPORTED_CHOSEN))
-        setCreating(true)
+        setPendingChosen(res.sessions.slice(0, IMPORTED_CHOSEN))
       },
       (e: Error) => on && setError(e),
     )
@@ -117,6 +119,33 @@ export function StudyList({
       on = false
     }
   }, [startImported])
+
+  useEffect(() => {
+    if (!pickedSessionIds.length) return
+    let on = true
+    sessionsApi.list({ ids: pickedSessionIds.join(','), runnable: '1' }).then(
+      (res) => {
+        if (!on) return
+        const byId = new Map(res.sessions.map((s) => [s.id, s]))
+        const ordered = pickedSessionIds.flatMap((id) => {
+          const found = byId.get(id)
+          return found ? [found] : []
+        })
+        setPendingChosen(ordered)
+      },
+      (e: Error) => on && setError(e),
+    )
+    return () => {
+      on = false
+    }
+  }, [pickedSessionIds])
+
+  useEffect(() => {
+    if (!pendingChosen.length || !sandbox?.setup) return
+    setInitialChosen(pendingChosen)
+    setPendingChosen([])
+    setCreating(true)
+  }, [pendingChosen, sandbox])
 
   useEffect(() => {
     let on = true
@@ -232,6 +261,14 @@ export function StudyList({
       </div>
 
       {setupError ? <Alert>{setupError.message}</Alert> : null}
+
+      {pendingChosen.length > 0 && sandbox && !sandbox.setup ? (
+        <Alert tone="info">
+          {canConfigure
+            ? `Configure your replay environment below to try models or routing configs on your ${plural(pendingChosen.length, 'selected session')}.`
+            : `Ask an organization admin to configure the replay environment before trying models or routing configs on your ${plural(pendingChosen.length, 'selected session')}.`}
+        </Alert>
+      ) : null}
 
       {sandbox ? (
         !canConfigure ? (
