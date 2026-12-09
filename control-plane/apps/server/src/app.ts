@@ -126,8 +126,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerTeamRoutes(app, { db: deps.db })
-  registerKeyRoutes(app, { db: deps.db, validator: deps.validator ?? null })
-  registerIngestRoutes(app, { db: deps.db })
+  registerKeyRoutes(app, {
+    db: deps.db,
+    validator: deps.validator ?? null,
+    publicOrigin,
+    publicGatewayUrl: deps.publicGatewayUrl ?? null,
+    gatewayUrl: deps.gatewayUrl ?? null,
+  })
+  registerIngestRoutes(app, { db: deps.db, sandboxProviders: deps.sandboxProviders ?? [] })
   registerImportRepoRoutes(app, {
     db: deps.db,
     blobs: deps.blobWriter ?? null,

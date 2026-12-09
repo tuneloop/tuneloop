@@ -1,23 +1,9 @@
 /**
- * Settings → GitHub: the organization's GitHub App, which task mining reads
- * repo history through (docs/session-analytics.md, E4).
- *
- * Connecting is GitHub's manifest flow. This posts a manifest to GitHub, the
- * admin creates the App there and installs it on the repos to read, and GitHub
- * brings them back here (`?github=…` says how it went). The App is the
- * organization's own, read-only and private; disconnecting forgets it here,
- * and it stays on GitHub until someone deletes it there.
- *
- * The installation is looked up as the App on every visit, installed or not,
- * and on Check again: GitHub's redirect goes to whoever installed it, and with
- * no webhook nothing here hears of an uninstall or a reinstall (a new id).
- * Repos are listed only once that is done, so never for an id gone stale.
- *
- * Once installed, it also says when pull requests were last read from GitHub,
- * which the PR poll does every few minutes (docs/artifacts.md §4), and what went
- * wrong with the last read, if anything.
+ * Settings → Integrations → GitHub: the organization's private, read-only
+ * GitHub App used to sync pull requests and repository history (`docs/artifacts.md` §4).
  */
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
+import { ExternalLink, RefreshCw } from 'lucide-react'
 import {
   github as githubApi,
   type GithubConnection,
@@ -25,27 +11,29 @@ import {
   type GithubPullsStatus,
   type GithubRepo,
 } from '@/lib/api'
+import { CopyField } from '@/components/CopyField'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Input } from '@/components/ui/input'
+import { ConfirmButton } from '@/components/ui/confirm-button'
+import { Input, NO_AUTOFILL_PROPS } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 
-/** What GitHub's redirect back said, in words. */
+/** What GitHub's redirect back reported. */
 const OUTCOMES: Record<string, { tone: 'info' | 'danger'; text: string }> = {
   connected: { tone: 'info', text: 'GitHub is connected.' },
   'not-installed': {
     tone: 'danger',
-    text: 'GitHub did not confirm that installation is this App’s. Install it again from GitHub.',
+    text: 'GitHub did not confirm that installation belongs to this App. Install it again from GitHub.',
   },
-  expired: { tone: 'danger', text: 'That GitHub setup has expired or was started by someone else. Start again.' },
-  failed: { tone: 'danger', text: 'GitHub could not be reached, or refused the App. Start again.' },
-  'not-connected': { tone: 'danger', text: 'No App is registered for this organization yet. Connect first.' },
+  expired: { tone: 'danger', text: 'That GitHub setup expired or was started by someone else. Please try again.' },
+  failed: { tone: 'danger', text: 'GitHub could not be reached or refused the App. Please try again.' },
+  'not-connected': { tone: 'danger', text: 'No GitHub App is registered for this organization yet. Connect first.' },
   forbidden: { tone: 'danger', text: 'Only owners and admins can connect GitHub.' },
 }
 
 /**
- * Post a manifest to GitHub, which takes it as a form, not as JSON. This
- * leaves the page.
+ * Post a manifest to GitHub, which takes it as an HTML form post rather than JSON.
+ * Exported for `GithubSetup.tsx` (public setup-link flow).
  */
 export function postManifest(action: string, manifest: Record<string, unknown>): void {
   const form = document.createElement('form')
@@ -60,17 +48,21 @@ export function postManifest(action: string, manifest: Record<string, unknown>):
   form.submit()
 }
 
-export function GithubPanel() {
+const when = (iso: string) =>
+  new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+
+const installUrl = (slug: string) => `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
+
+export function GithubPanel({ onAttentionChange }: { onAttentionChange?: (needsAttention: boolean) => void }) {
   const [connection, setConnection] = useState<GithubConnection | null | undefined>(undefined)
   const [linkOut, setLinkOut] = useState<GithubLinkOut | null>(null)
   const [pulls, setPulls] = useState<GithubPullsStatus | null>(null)
+  const [repoTotal, setRepoTotal] = useState<number | null>(null)
   const [githubOrg, setGithubOrg] = useState('')
   const [error, setError] = useState<Error | null>(null)
   const [busy, setBusy] = useState(false)
   const [checking, setChecking] = useState(false)
-  /** The installation has been looked up as the App since the page loaded (or it was tried). */
   const [checked, setChecked] = useState(false)
-  /** Bumped by every check, so the repo list reads them again. */
   const [round, setRound] = useState(0)
   const [outcome] = useState(() => new URLSearchParams(window.location.search).get('github'))
 
@@ -98,13 +90,17 @@ export function GithubPanel() {
         setConnection(res.github)
         setLinkOut(res.link)
         setPulls(res.pulls)
-        // Installed, uninstalled or reinstalled since, by someone else.
         if (res.github) void check()
       })
       .catch((e) => setError(e as Error))
-    // Shown once; a reload should not repeat it.
-    if (outcome) window.history.replaceState({}, '', window.location.pathname)
+    if (outcome) window.history.replaceState({}, '', '/settings/integrations')
   }, [outcome])
+
+  useEffect(() => {
+    if (connection === undefined) return
+    const needsAttention = Boolean(connection && (!connection.installed || Boolean(pulls?.error) || repoTotal === 0))
+    onAttentionChange?.(needsAttention)
+  }, [connection, pulls, repoTotal, onAttentionChange])
 
   async function connect() {
     setBusy(true)
@@ -124,6 +120,7 @@ export function GithubPanel() {
     try {
       await githubApi.disconnect()
       setConnection(null)
+      setRepoTotal(null)
     } catch (e) {
       setError(e as Error)
     } finally {
@@ -131,22 +128,43 @@ export function GithubPanel() {
     }
   }
 
+  const headerBadge =
+    connection === undefined ? null : !connection ? (
+      <Badge tone="muted">Not connected</Badge>
+    ) : !connection.installed ? (
+      <Badge tone="warn">Install pending</Badge>
+    ) : pulls?.error ? (
+      <Badge tone="warn">Sync issue</Badge>
+    ) : repoTotal === 0 ? (
+      <Badge tone="warn">No repositories</Badge>
+    ) : (
+      <Badge tone="primary">Connected</Badge>
+    )
+
   const shown = outcome ? OUTCOMES[outcome] : undefined
+
   return (
     <Card>
       <CardHeader>
-        <CardTitle>GitHub</CardTitle>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <CardTitle>GitHub</CardTitle>
+          {headerBadge}
+        </div>
         <CardDescription>
-          Task mining reads your repos’ history through a GitHub App of your own: read-only, private to your GitHub
-          account, and installed on the repos you choose.
+          Sync pull requests and repository history for Artifacts, Metrics, and Benchmark sandboxes through a private,
+          read-only GitHub App installed on the repositories you choose.
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-4">
         {shown ? <Alert tone={shown.tone}>{shown.text}</Alert> : null}
         {error ? <Alert>{error.message}</Alert> : null}
+
         {connection === undefined ? (
           error ? null : (
-            <div className="text-sm text-muted-fg">Loading…</div>
+            <div className="flex flex-col gap-2.5" aria-busy="true">
+              <div className="h-9 animate-pulse rounded-control bg-muted" />
+              <div className="h-20 animate-pulse rounded-control bg-muted" />
+            </div>
           )
         ) : connection ? (
           <>
@@ -160,42 +178,68 @@ export function GithubPanel() {
                 {connection.appSlug}
               </a>
               <span className="text-[13px] text-muted-fg">on {connection.ownerLogin}</span>
-              {connection.installed ? (
-                <Badge tone="primary">installed</Badge>
-              ) : (
-                <Badge tone="warn">not installed</Badge>
-              )}
-              <Button className="ml-auto" size="sm" variant="danger" onClick={() => void disconnect()} disabled={busy}>
-                Disconnect
-              </Button>
+
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" onClick={() => void check()} disabled={checking || busy}>
+                  <RefreshCw size={13} aria-hidden className={checking ? 'animate-spin' : undefined} />
+                  {checking ? 'Checking…' : 'Refresh'}
+                </Button>
+                {connection.installed && (
+                  <a
+                    href={installUrl(connection.appSlug)}
+                    target="_blank"
+                    rel="noopener"
+                    className="inline-flex h-8 items-center gap-1.5 rounded-btn border border-border bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:border-primary hover:text-primary"
+                  >
+                    Manage repositories
+                    <ExternalLink size={12.5} aria-hidden />
+                  </a>
+                )}
+                <ConfirmButton
+                  idle="Disconnect"
+                  armed="Disconnect GitHub?"
+                  danger
+                  disabled={busy}
+                  title="Removes the GitHub App connection from Tuneloop."
+                  onConfirm={() => void disconnect()}
+                />
+              </div>
             </div>
+
             {connection.installed && pulls ? <PullsStatus pulls={pulls} /> : null}
+
             {connection.installed ? (
               checked ? (
-                <RepoList key={round} onCheck={() => void check()} checking={checking} />
+                <RepoList
+                  key={round}
+                  appSlug={connection.appSlug}
+                  onCheck={() => void check()}
+                  checking={checking}
+                  onLoadedTotal={setRepoTotal}
+                />
               ) : (
-                <div className="text-sm text-muted-fg">Checking the installation…</div>
+                <div className="flex flex-col gap-2" aria-busy="true">
+                  <div className="h-4 w-44 animate-pulse rounded-control bg-muted" />
+                  <div className="h-24 animate-pulse rounded-control bg-muted" />
+                </div>
               )
             ) : (
-              <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
+              <div className="flex flex-col gap-2.5 text-[13px] text-muted-fg">
                 <p>
-                  Registered, not installed yet.{' '}
-                  <a className="text-primary hover:underline" href={installUrl(connection.appSlug)}>
-                    Install it
-                  </a>{' '}
-                  on {connection.ownerLogin}, or send this link to a GitHub owner of {connection.ownerLogin} who can.
-                  Check again once it is installed.
+                  The GitHub App is registered, but not installed yet.{' '}
+                  <a className="font-medium text-primary hover:underline" href={installUrl(connection.appSlug)}>
+                    Install it on {connection.ownerLogin}
+                  </a>
+                  , or share the link below with a GitHub owner of {connection.ownerLogin} who can approve the
+                  installation, then click Refresh.
                 </p>
-                <CopyLink url={installUrl(connection.appSlug)} />
-                <div>
-                  <Button size="sm" variant="outline" onClick={() => void check()} disabled={checking}>
-                    {checking ? 'Checking…' : 'Check again'}
-                  </Button>
-                </div>
+                <CopyField value={installUrl(connection.appSlug)} ariaLabel="GitHub App installation link" />
               </div>
             )}
+
             <p className="text-[12.5px] text-muted-fg">
-              Disconnecting forgets the App here. Delete it on GitHub too, under the account’s Developer settings.
+              Disconnecting removes the App credentials from Tuneloop. To delete the App itself, remove it under
+              GitHub&apos;s Developer settings.
             </p>
           </>
         ) : (
@@ -204,9 +248,14 @@ export function GithubPanel() {
               <div className="flex-1">
                 <Field
                   label="GitHub organization"
-                  hint="Where the App is registered and installed: you need to be an owner of it. Leave it empty for your personal account."
+                  hint="Organization where the App will be registered and installed (requires GitHub owner access). Leave blank to use your personal GitHub account."
                 >
-                  <Input value={githubOrg} onChange={(e) => setGithubOrg(e.target.value)} placeholder="e.g. acme" />
+                  <Input
+                    {...NO_AUTOFILL_PROPS}
+                    value={githubOrg}
+                    onChange={(e) => setGithubOrg(e.target.value)}
+                    placeholder="e.g. acme"
+                  />
                 </Field>
               </div>
               <Button onClick={() => void connect()} disabled={busy}>
@@ -222,9 +271,8 @@ export function GithubPanel() {
 }
 
 /**
- * A setup link, for an admin who is not an owner of the GitHub organization
- * to send to someone who is. Its token is shown once, when made; a link
- * already out shows only its dates.
+ * One-time setup link for an admin who is not a GitHub organization owner to
+ * share with someone who is.
  */
 function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (out: GithubLinkOut | null) => void }) {
   const [made, setMade] = useState<{ url: string; expiresAt: string } | null>(null)
@@ -262,103 +310,87 @@ function SetupLink({ out, onChange }: { out: GithubLinkOut | null; onChange: (ou
   }
 
   return (
-    <div className="flex flex-col gap-2 border-t border-border pt-4 text-[13px] text-muted-fg">
+    <div className="flex flex-col gap-2.5 border-t border-border pt-4 text-[13px] text-muted-fg">
       <p>
-        Not an owner of that GitHub organization? Send a setup link to someone who is. They can open it without an
-        account here, and connect GitHub for you.
+        Not an owner of that GitHub organization? Generate a one-time setup link for a GitHub organization owner — they
+        can connect GitHub without needing a Tuneloop account.
       </p>
       {error ? <Alert>{error.message}</Alert> : null}
       {made ? (
         <>
-          <CopyLink url={made.url} />
-          <p>Works once, until {day(made.expiresAt)}. It is shown only now: copy it before leaving this page.</p>
+          <CopyField value={made.url} ariaLabel="GitHub setup link" />
+          <p className="text-[12.5px]">
+            Shown once · valid until {day(made.expiresAt)}. Copy it before leaving this page.
+          </p>
         </>
       ) : out ? (
-        <p>
-          A setup link is out, made {day(out.createdAt)}, working until {day(out.expiresAt)}. Making a new one replaces
-          it.
+        <p className="text-[12.5px]">
+          Active one-time setup link (created {day(out.createdAt)} · expires {day(out.expiresAt)}). Generating a new
+          link invalidates this one.
         </p>
       ) : null}
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <Button size="sm" variant="outline" onClick={() => void make()} disabled={busy}>
-          {out || made ? 'Make a new setup link' : 'Make a setup link'}
+          {out || made ? 'Replace setup link' : 'Create setup link'}
         </Button>
         {out || made ? (
-          <Button size="sm" variant="ghost" onClick={() => void revoke()} disabled={busy}>
-            Revoke it
-          </Button>
+          <ConfirmButton
+            idle="Revoke"
+            armed="Revoke link?"
+            disabled={busy}
+            title="Invalidates the active GitHub setup link."
+            onConfirm={() => void revoke()}
+          />
         ) : null}
       </div>
     </div>
   )
 }
 
-const when = (iso: string) =>
-  new Date(iso).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
-
-/** When pull requests were last read from GitHub, and what went wrong, if anything. */
 function PullsStatus({ pulls }: { pulls: GithubPullsStatus }) {
   return (
     <div className="flex flex-col gap-2 text-[13px] text-muted-fg">
       <p>
         {pulls.polledAt
-          ? `Pull requests last updated from GitHub ${when(pulls.polledAt)}. This happens every few minutes.`
-          : 'Pull requests haven’t been read from GitHub yet. This happens within a few minutes of installing the App.'}
+          ? `Pull requests last synced ${when(pulls.polledAt)} (updates automatically every few minutes).`
+          : 'Initial pull-request sync is queued and runs automatically within a few minutes of installation.'}
       </p>
-      {pulls.error ? <Alert>Some pull requests couldn’t be updated: {pulls.error}</Alert> : null}
+      {pulls.error ? <Alert>Some pull requests could not be synced: {pulls.error}</Alert> : null}
     </div>
   )
 }
 
-/** Where an App is installed: GitHub's page for it, for anyone who can. */
-const installUrl = (slug: string) => `https://github.com/apps/${encodeURIComponent(slug)}/installations/new`
-
-/**
- * A link to copy, in a read-only field. The clipboard needs a secure context
- * (https, or localhost); elsewhere Copy selects the text instead, for the
- * keyboard to copy.
- */
-function CopyLink({ url }: { url: string }) {
-  const [copied, setCopied] = useState(false)
-  const field = useRef<HTMLInputElement>(null)
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(url)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
-    } catch {
-      field.current?.select()
-    }
-  }
-
-  return (
-    <div className="flex max-w-[560px] items-center gap-2">
-      <Input
-        ref={field}
-        readOnly
-        value={url}
-        className="font-mono text-[12.5px]"
-        onFocus={(e) => e.currentTarget.select()}
-      />
-      <Button size="sm" variant="outline" onClick={() => void copy()}>
-        {copied ? 'Copied' : 'Copy'}
-      </Button>
-    </div>
-  )
-}
-
-/** The repos the installation reaches, in a box of bounded height that scrolls. */
-function RepoList({ onCheck, checking }: { onCheck: () => void; checking: boolean }) {
+function RepoList({
+  appSlug,
+  onCheck,
+  checking,
+  onLoadedTotal,
+}: {
+  appSlug: string
+  onCheck: () => void
+  checking: boolean
+  onLoadedTotal: (total: number) => void
+}) {
   const [listed, setListed] = useState<{ repos: GithubRepo[]; total: number } | null>(null)
   const [error, setError] = useState<Error | null>(null)
+  const [filter, setFilter] = useState('')
 
   useEffect(() => {
     githubApi
       .repos()
-      .then(setListed)
+      .then((res) => {
+        setListed(res)
+        onLoadedTotal(res.total)
+      })
       .catch((e) => setError(e as Error))
-  }, [])
+  }, [onLoadedTotal])
+
+  const filtered = useMemo(() => {
+    if (!listed) return []
+    const needle = filter.trim().toLowerCase()
+    if (!needle) return listed.repos
+    return listed.repos.filter((r) => r.fullName.toLowerCase().includes(needle))
+  }, [listed, filter])
 
   if (error) {
     return (
@@ -366,22 +398,66 @@ function RepoList({ onCheck, checking }: { onCheck: () => void; checking: boolea
         <Alert>{error.message}</Alert>
         <div>
           <Button size="sm" variant="outline" onClick={onCheck} disabled={checking}>
-            {checking ? 'Checking…' : 'Check again'}
+            {checking ? 'Checking…' : 'Retry'}
           </Button>
         </div>
       </div>
     )
   }
-  if (!listed) return <div className="text-sm text-muted-fg">Loading its repos…</div>
+
+  if (!listed) {
+    return (
+      <div className="flex flex-col gap-2" aria-busy="true">
+        <div className="h-4 w-44 animate-pulse rounded-control bg-muted" />
+        <div className="h-24 animate-pulse rounded-control bg-muted" />
+      </div>
+    )
+  }
+
+  if (listed.total === 0) {
+    return (
+      <Alert tone="info">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <span>
+            No repositories are enabled on this installation yet. Grant access to the repositories you want synced.
+          </span>
+          <a
+            href={installUrl(appSlug)}
+            target="_blank"
+            rel="noopener"
+            className="inline-flex h-8 items-center gap-1.5 rounded-btn border border-border bg-surface px-3 text-[12px] font-medium text-fg transition-colors hover:border-primary hover:text-primary"
+          >
+            Select repositories on GitHub
+            <ExternalLink size={12.5} aria-hidden />
+          </a>
+        </div>
+      </Alert>
+    )
+  }
+
   return (
     <div className="flex flex-col gap-2">
-      <div className="text-[12px] uppercase tracking-[0.06em] text-muted-fg">
-        Reaches {listed.total} repo{listed.total === 1 ? '' : 's'}
-        {listed.repos.length < listed.total ? ` · showing the first ${listed.repos.length}` : ''}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-[12px] font-medium uppercase tracking-[0.06em] text-muted-fg">
+          {listed.repos.length < listed.total
+            ? `Showing ${listed.repos.length} of ${listed.total} accessible repositories`
+            : `${listed.total} accessible ${listed.total === 1 ? 'repository' : 'repositories'}`}
+        </div>
+        {listed.repos.length > 8 && (
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+            placeholder="Filter repositories…"
+            aria-label="Filter repositories"
+            className="h-8 max-w-[240px] text-[13px]"
+          />
+        )}
       </div>
-      {listed.repos.length ? (
+
+      {filtered.length > 0 ? (
         <ul className="max-h-64 overflow-y-auto rounded-control border border-border bg-surface">
-          {listed.repos.map((r) => (
+          {filtered.map((r) => (
             <li
               key={r.fullName}
               className="flex items-center gap-2 border-b border-border px-3 py-1.5 text-[13px] last:border-b-0"
@@ -396,16 +472,14 @@ function RepoList({ onCheck, checking }: { onCheck: () => void; checking: boolea
               </a>
               <span className="text-[12px] text-muted-fg">{r.defaultBranch}</span>
               <span className="ml-auto flex gap-1.5">
-                {r.private ? <Badge>private</Badge> : null}
-                {r.archived ? <Badge tone="warn">archived</Badge> : null}
+                {r.private ? <Badge>Private</Badge> : null}
+                {r.archived ? <Badge tone="warn">Archived</Badge> : null}
               </span>
             </li>
           ))}
         </ul>
       ) : (
-        <p className="text-[13px] italic text-muted-fg">
-          None. Add repos to the installation on GitHub, in the App’s Configure page.
-        </p>
+        <p className="text-[13px] text-muted-fg">No repositories match &ldquo;{filter.trim()}&rdquo;.</p>
       )}
     </div>
   )

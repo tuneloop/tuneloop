@@ -151,12 +151,19 @@ describe('the upload', () => {
     expect(ownerToken.startsWith('tl_imp_')).toBe(true)
   })
 
-  it('is stored once however often the same bytes arrive', async () => {
+  it('is stored once however often the same bytes arrive, while advancing lastUploadAt for status polling', async () => {
     const body = ccBundle('cc-twice', ['hi'])
     const first = await upload(ownerToken, body)
+    await h.db.run(
+      `UPDATE session_uploads SET received_at = now() - interval '10 minutes' WHERE org_id = $1 AND id = $2`,
+      [owner.orgId, first.json().uploadId],
+    )
+    const beforeAt = (await as(h.app, owner, { method: 'GET', url: '/api/import/status' })).json().lastUploadAt
     const again = await upload(ownerToken, body)
+    const afterAt = (await as(h.app, owner, { method: 'GET', url: '/api/import/status' })).json().lastUploadAt
     expect([first.statusCode, first.json().deduped]).toEqual([202, false])
     expect([again.statusCode, again.json().deduped, again.json().uploadId]).toEqual([200, true, first.json().uploadId])
+    expect(Date.parse(afterAt)).toBeGreaterThan(Date.parse(beforeAt))
   })
 
   it('refuses what it can’t read, saying why', async () => {

@@ -1,9 +1,8 @@
 /**
- * Whether a provider can serve traffic, from its row and its catalog type.
- * One definition, because Providers (the card's status and the header's
- * count) and Routing (a list with nothing it can reach) must agree.
+ * Shared provider-type helpers, display labels, default instance prefixes, and
+ * readiness predicate across Gateway -> Providers, Routing, and Onboarding.
  */
-import type { ProviderRow, ProviderType, Vocabulary } from '@/lib/api'
+import type { CustomPreset, ProviderRow, ProviderType, Vocabulary } from '@/lib/api'
 
 /** The one type the catalog does not hold: a gateway of the customer's own
  * (docs/custom-providers.md). Its models are whatever its author lists. */
@@ -17,6 +16,51 @@ export const CUSTOM_TYPE: ProviderType = {
   models: [],
   decision_models: [],
   decision_only_models: [],
+}
+
+export const PROVIDER_TYPE_LABELS: Record<string, string> = {
+  'anthropic-platform': 'Anthropic API',
+  'openai-platform': 'OpenAI API',
+  gemini: 'Google Gemini',
+  bedrock: 'AWS Bedrock',
+  'azure-foundry': 'Azure AI Foundry',
+  azure: 'Azure AI Foundry',
+  together: 'Together AI',
+  fireworks: 'Fireworks AI',
+  moonshot: 'Moonshot AI',
+  deepseek: 'DeepSeek',
+  zai: 'Z.ai',
+  meta: 'Meta AI',
+  typesafe: 'TypeSafe',
+  'anthropic-subscription': 'Claude Subscription',
+  'openai-subscription': 'ChatGPT Subscription',
+  'opencode-go': 'OpenCode Go',
+  custom: 'Custom gateway',
+}
+
+export function providerTypeLabel(id: string): string {
+  return PROVIDER_TYPE_LABELS[id] ?? id
+}
+
+/**
+ * Default provider prefix when `Name` is left blank. `-platform` catalog types
+ * default to `-api` (`anthropic-api`, `openai-api`) so direct API accounts read
+ * clearly alongside `-subscription` pass-through accounts.
+ */
+export function defaultProviderKey(providerType: string, preset?: CustomPreset | null): string {
+  if (providerType === CUSTOM_TYPE.id) {
+    return preset && preset !== 'other' ? preset : 'custom'
+  }
+  if (providerType === 'anthropic-platform') return 'anthropic-api'
+  if (providerType === 'openai-platform') return 'openai-api'
+  return providerType
+}
+
+/** Plain-language billing label (`Pay-as-you-go` vs `Subscription`). */
+export function billingLabel(billing: string): string {
+  if (billing === 'metered') return 'Pay-as-you-go'
+  if (billing === 'subscription') return 'Subscription'
+  return billing
 }
 
 export function typeOf(vocabulary: Vocabulary, id: string): ProviderType | undefined {

@@ -149,6 +149,11 @@ export const members = {
       { email, role },
     ),
   revoke: (userId: string) => api.post<{ ok: true }>('/api/members/invite/revoke', { userId }),
+  reissue: (userId: string) =>
+    api.post<{ userId: string; email: string; role: OrgRole; expiresAt: string; acceptUrl: string }>(
+      '/api/members/invite/reissue',
+      { userId },
+    ),
   setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
   /** Put them on a team, or none, from now (docs/metrics.md §2). */
@@ -214,7 +219,7 @@ export interface MintedKey extends GatewayKey {
 }
 
 export const keys = {
-  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number }>('/api/keys'),
+  list: () => api.get<{ keys: GatewayKey[]; reconcileSeconds: number; gatewayOrigin?: string }>('/api/keys'),
   /** Every key belongs to the authenticated creator. */
   create: (name: string, expiresInDays: number | null) =>
     api.post<MintedKey & { reconcileSeconds: number }>('/api/keys', { name, expiresInDays }),
@@ -224,12 +229,25 @@ export const keys = {
     ),
 }
 
+export interface UserImportStatusResponse {
+  serverNow: string
+  uploadsTotal: number
+  uploadsPending: number
+  sessionsImported: number
+  runnableSessions: number
+  reposImported: number
+  lastUploadAt: string | null
+  offersDocker: boolean
+}
+
 /** Importing a developer's local sessions (docs/local-session-import.md). */
 export const imports = {
   /** The client this deployment serves, and the server it uploads to; a 503 when it was built without one. */
   client: () => api.get<{ client: string; server: string; version: string }>('/api/import/client'),
   /** An import token for the viewer, shown once: it can upload sessions and do nothing else. */
   mintToken: () => api.post<{ id: string; prefix: string; token: string }>('/api/import/tokens'),
+  /** Live upload & parse progress scoped to the signed-in viewer. */
+  status: () => api.get<UserImportStatusResponse>('/api/import/status'),
 }
 
 export const invites = {
@@ -433,6 +451,16 @@ export interface SignalRow {
   values: Array<{ value: string; description: string; position: number }>
 }
 
+export interface ClassifierRow {
+  kind: 'llm' | 'decision'
+  model: string | null
+  timeoutMs: number
+  systemPrompt: string | null
+  userTemplate: string | null
+  recheckEvery: number | null
+  recheckMax: number | null
+}
+
 export interface RoutingRow {
   modelId: string
   horizonCalls: number
@@ -475,6 +503,7 @@ export interface Draft {
     providers: ProviderRow[]
     aliases: AliasRow[]
     bareAliasFallback: BareAliasFallback
+    classifier: ClassifierRow
     routing: RoutingRow | null
     /** `routing.default`, in fallback order. Empty while routing is off. */
     defaultModels: ListModelRow[]
@@ -550,6 +579,7 @@ export const config = {
   createProvider: (body: unknown) => api.post<{ id: string }>('/api/providers', body),
   updateProvider: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/providers/${id}`, body),
   deleteProvider: (id: string) => api.post<{ ok: true }>(`/api/providers/${id}/delete`),
+  reorderProviders: (ids: string[]) => api.post<{ ok: true }>('/api/providers/reorder', { ids }),
   /** A custom gateway's model list, read through the gateway. */
   listCustomModels: (body: {
     preset: CustomPreset
@@ -571,9 +601,18 @@ export const config = {
   createRule: (body: unknown) => api.post<{ id: string }>('/api/rules', body),
   updateRule: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/rules/${id}`, body),
   deleteRule: (id: string) => api.post<{ ok: true }>(`/api/rules/${id}/delete`),
+  reorderRules: (ids: string[]) => api.post<{ ok: true }>('/api/rules/reorder', { ids }),
   createSignal: (body: unknown) => api.post<{ id: string }>('/api/signals', body),
+  seedSignals: () => api.post<{ ok: true; added: number }>('/api/signals/seed'),
   updateSignal: (id: string, body: unknown) => api.post<{ ok: true }>(`/api/signals/${id}`, body),
   deleteSignal: (id: string) => api.post<{ ok: true }>(`/api/signals/${id}/delete`),
+  updateClassifier: (body: {
+    kind: 'llm' | 'decision'
+    model: string | null
+    timeoutMs: number
+    recheckEvery: number | null
+    recheckMax: number | null
+  }) => api.post<{ ok: true }>('/api/classifier', body),
   updateClassifierPrompt: (body: { systemPrompt: string | null; userTemplate: string | null }) =>
     api.post<{ ok: true }>('/api/routing/classifier-prompt', body),
 }
@@ -722,8 +761,15 @@ export interface SessionListItem {
   nToolCalls: number | null
   /** Every request in the session, side calls included, billed and notional together. */
   costUsd: number | null
+  /** `'gateway'` when rebuilt from live gateway captures; `'import'` when uploaded from local transcripts. */
+  costSource?: 'gateway' | 'import'
   /** Attributed spend on `artifact_id` when filtered by an artifact; null when link-only. */
   artifactCostUsd?: number | null
+  repo?: string | null
+  branch?: string | null
+  cwd?: string | null
+  /** Whether a Benchmark study can replay this session. */
+  runnable?: boolean
   owner: SessionOwner | null
   /** Why it isn't developer work (a replay, the mining model), as its client declared; null when it is. */
   synthetic: string | null
@@ -732,6 +778,7 @@ export interface SessionListItem {
 export interface SessionCursor {
   beforeAt: string
   beforeId: string
+  beforeVal?: number
 }
 
 export interface TranscriptTool {
@@ -795,12 +842,43 @@ export interface FileEdit {
   userTurn: number
 }
 
+export type SessionSort = 'started' | 'cost' | 'tools'
+export type SessionSortDir = 'asc' | 'desc'
+
+export interface SessionListTotals {
+  count: number
+  costUsd: number
+  artifactCostUsd?: number
+  hasAnySessions: boolean
+  pendingCaptures: number
+}
+
+export interface SessionListFacets {
+  sources: string[]
+  repos: string[]
+  hasGateway: boolean
+  hasImported: boolean
+}
+
+export interface SessionListResponse {
+  sessions: SessionListItem[]
+  nextCursor: SessionCursor | null
+  nextOffset?: number | null
+  hidden: { sessions: number; costUsd: number } | null
+  totals?: SessionListTotals
+  facets?: SessionListFacets
+}
+
 export interface SessionQuery {
   from?: string
   to?: string
+  ids?: string
   q?: string
   /** `me`, or a user id. */
   user?: string
+  source?: string
+  repo?: string
+  cost_source?: 'gateway' | 'import'
   /** `1`: only sessions a study can run, for the New study dialog to choose from. */
   runnable?: '1'
   /** `1`: only sessions imported from a developer's machine, for `?new=imported` to start a study of. */
@@ -815,22 +893,24 @@ export interface SessionQuery {
   artifact_subtree?: '1'
   /** `1`: with `artifact_id`, include `session_artifacts` links even without charged blocks. */
   artifact_linked?: '1'
+  sort?: SessionSort
+  dir?: SessionSortDir
+  /** `1`: include `totals` and `facets` on the first page (`Sessions` tab). */
+  meta?: '1'
+  limit?: string
+  offset?: string
 }
 
 export const sessions = {
   list: (query: SessionQuery, cursor?: SessionCursor | null) => {
     const params = new URLSearchParams()
-    for (const [k, v] of Object.entries(query)) if (v) params.set(k, v)
+    for (const [k, v] of Object.entries(query)) if (v) params.set(k, String(v))
     if (cursor) {
       params.set('beforeAt', cursor.beforeAt)
       params.set('beforeId', cursor.beforeId)
+      if (cursor.beforeVal !== undefined) params.set('beforeVal', String(cursor.beforeVal))
     }
-    return api.get<{
-      sessions: SessionListItem[]
-      nextCursor: SessionCursor | null
-      /** A drill-in by someone who can't open every session: the others on it, and what they spent on it. */
-      hidden: { sessions: number; costUsd: number } | null
-    }>(`/api/sessions?${params}`)
+    return api.get<SessionListResponse>(`/api/sessions?${params}`)
   },
   get: (id: string) => api.get<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`),
   files: (id: string) => api.get<{ edits: FileEdit[] }>(`/api/sessions/${encodeURIComponent(id)}/files`),
@@ -1244,7 +1324,9 @@ export interface StudyConfig {
 
 export interface StudySession {
   sessionId: string
-  /** Its title, else its first prompt. */
+  /** Whether this viewer may inspect the session's prompts, patches, and replay runs. */
+  openable: boolean
+  /** Its title, else its first prompt; null when `!openable`. */
   title: string | null
   firstPrompt: string | null
   harness: string
@@ -1263,7 +1345,7 @@ export interface StudySession {
     checkouts: number
     files: number
     empty: string | null
-    flags: Array<Pick<StudyFlag, 'kind' | 'why'>>
+    flags: Array<{ kind: string; why: string | null }>
   } | null
   /** Each config's run, by config id. */
   runs: Record<string, StudyRunSummary>

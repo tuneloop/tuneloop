@@ -44,10 +44,20 @@ import {
   type Viewer,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
+import { resolveGatewayOrigin } from '../config'
 
 export interface KeyDeps {
   db: PgHandle
   validator?: Pick<Validator, 'reconcile'> | null
+  publicOrigin?: string | null
+  publicGatewayUrl?: string | null
+  gatewayUrl?: string | null
+}
+
+function originOf(request: FastifyRequest, publicOrigin: string | null | undefined): string {
+  if (publicOrigin) return publicOrigin
+  const proto = (request.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ?? request.protocol
+  return `${proto}://${request.headers.host ?? 'localhost'}`
 }
 
 /**
@@ -119,7 +129,11 @@ export function registerKeyRoutes(app: FastifyInstance, deps: KeyDeps): void {
     }
     const now = Date.now()
     const keys = await listKeys(deps.db, viewer.orgId)
-    return { keys: keys.map((k) => publicKey(k, now)), reconcileSeconds: RECONCILE_SECONDS }
+    const gatewayOrigin = resolveGatewayOrigin(originOf(request, deps.publicOrigin), {
+      publicGatewayUrl: deps.publicGatewayUrl ?? null,
+      gatewayUrl: deps.gatewayUrl ?? null,
+    })
+    return { keys: keys.map((k) => publicKey(k, now)), reconcileSeconds: RECONCILE_SECONDS, gatewayOrigin }
   })
 
   /**

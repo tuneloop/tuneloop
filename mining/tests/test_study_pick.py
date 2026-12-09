@@ -432,3 +432,37 @@ def test_a_kept_session_keeps_its_repo_and_the_study_asks_for_its_repos_once_as_
     assert rows == [("s-a", "acme/app"), ("s-b", "acme/web"), ("s-c", None), ("s-d", "acme/old")]
     assert asked == [("o1", ["acme/app", "acme/web"], "selecting")], "once, for the sessions still to be prepped"
     assert conn.execute("select status from studies").fetchone()[0] == "running"
+
+
+def test_a_scoped_study_picks_random_sessions_only_within_its_creator_scope(conn):  # noqa: F811
+    """Non-admin studies record `settings.scope = {userId, teamId}` so random picks never sample colleague sessions
+    outside the creator's visibility."""
+    org(conn)
+    study(conn, wanted=3)
+    conn.execute(
+        'update studies set settings = settings || \'{"scope": {"userId": "u_alice", "teamId": null}}\'::jsonb '
+        "where id = 'std_1'"
+    )
+    conn.execute(
+        "insert into api_keys (id, org_id, user_id, name, prefix, hash) values "
+        "('k_alice', 'o1', 'u_alice', 'a', 'tl_sk_alice0', 'ha'), "
+        "('k_bob', 'o1', 'u_bob', 'b', 'tl_sk_bob000', 'hb')"
+    )
+    session(conn, "o1", "s-alice")
+    session(conn, "o1", "s-bob")
+    session(conn, "o1", "s-nokey")
+    conn.execute("update sessions set key_id = 'k_alice' where session_id = 's-alice'")
+    conn.execute("update sessions set key_id = 'k_bob' where session_id = 's-bob'")
+
+    label = Labeller({"s-alice": TOUCHED, "s-bob": TOUCHED, "s-nokey": TOUCHED})
+    picked(conn, db.claim_study(conn), label, resolver())
+    rows = conn.execute("select session_id from study_sessions order by session_id").fetchall()
+    assert rows == [("s-alice",)]
+
+
+def test_a_malformed_study_scope_fails_closed_instead_of_picking_org_wide():
+    """If `scope` is present without a valid non-empty `userId`, `_pick_sql` picks nothing rather than failing open."""
+    for bad in ({}, {"userId": ""}, {"userId": "   "}, {"userId": None}):
+        sql, extra = db._pick_sql(bad)
+        assert "and false" in sql
+        assert extra == {}

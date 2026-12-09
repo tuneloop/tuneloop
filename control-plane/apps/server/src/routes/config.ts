@@ -48,9 +48,11 @@ import {
   publicRows,
   publishSchema,
   redactCompiled,
+  reorderSchema,
   routingSchema,
   ruleSchema,
   signalSchema,
+  classifierSchema,
   classifierPromptSchema,
   sealChecked,
   SealError,
@@ -82,13 +84,19 @@ import {
   readConfigRows,
   readTemplate,
   readVersionSource,
+  reorderProviders,
+  reorderRules,
   replaceAliases,
+  replaceClassifier,
   replaceProviders,
   replaceRouting,
+  replaceSignals,
   rollbackTo,
   createSignal,
+  seedDefaultSignals,
   updateSignal,
   deleteSignal,
+  updateClassifier,
   updateClassifierPrompt,
   SignalInUse,
   setBareAliasFallback,
@@ -565,6 +573,17 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.send({ ok: true })
   })
 
+  app.post('/api/providers/reorder', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(reorderSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    if (!(await reorderProviders(deps.db, viewer.orgId, body.ids))) {
+      return reply.code(400).send({ error: 'provider ids do not match this organization' })
+    }
+    return reply.send({ ok: true })
+  })
+
   /**
    * `routing.bare_alias_fallback`: which further providers a bare name the
    * compiler generates may fall to after its owner. Its own route because it
@@ -643,6 +662,17 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.send({ ok: true })
   })
 
+  app.post('/api/rules/reorder', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(reorderSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    if (!(await reorderRules(deps.db, viewer.orgId, body.ids))) {
+      return reply.code(400).send({ error: 'rule ids do not match this organization' })
+    }
+    return reply.send({ ok: true })
+  })
+
   // ---- signals ---------------------------------------------------------
 
   /**
@@ -675,6 +705,13 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     if (id !== undefined) return reply.code(201).send({ id })
   })
 
+  app.post('/api/signals/seed', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const viewer = viewerOf(request)
+    const { added } = await seedDefaultSignals(deps.db, viewer.orgId)
+    return reply.code(added > 0 ? 201 : 200).send({ ok: true, added })
+  })
+
   app.post('/api/signals/:id', async (request, reply) => {
     if (!requireEdit(request, reply)) return
     const body = parseOr400(signalSchema, request.body, reply)
@@ -697,15 +734,23 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
     return reply.send({ ok: true })
   })
 
+  /** Classifier settings, editable independently of auto-routing. */
+  app.post('/api/classifier', async (request, reply) => {
+    if (!requireEdit(request, reply)) return
+    const body = parseOr400(classifierSchema, request.body, reply)
+    if (!body) return
+    const viewer = viewerOf(request)
+    await updateClassifier(deps.db, viewer.orgId, body)
+    return reply.send({ ok: true })
+  })
+
   /** The classifier's two templates. Null reverts one to the gateway default. */
   app.post('/api/routing/classifier-prompt', async (request, reply) => {
     if (!requireEdit(request, reply)) return
     const body = parseOr400(classifierPromptSchema, request.body, reply)
     if (!body) return
     const viewer = viewerOf(request)
-    if (!(await updateClassifierPrompt(deps.db, viewer.orgId, body))) {
-      return reply.code(404).send({ error: 'routing is not enabled for this organization' })
-    }
+    await updateClassifierPrompt(deps.db, viewer.orgId, body)
     return reply.send({ ok: true })
   })
 
@@ -888,11 +933,29 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
       throw error
     }
 
-    if (!plan.providers && !plan.routing && !plan.aliases && !plan.bareAliasFallback) {
+    if (
+      !plan.providers &&
+      !plan.routing &&
+      !plan.aliases &&
+      !plan.bareAliasFallback &&
+      !plan.classifier &&
+      !plan.signals
+    ) {
       return reply.code(400).send({
-        error: 'this document changes nothing: it carries none of `providers:`, `aliases:` or `routing:`',
+        error:
+          'this document changes nothing: it carries none of `providers:`, `aliases:`, `signals:`, `classifier:` or `routing:`',
         stage: 'plan',
       })
+    }
+    if (plan.signals && !plan.routing) {
+      const ruleInUse = await deps.db.get(`SELECT 1 FROM org_rule_matches WHERE org_id = $1 LIMIT 1`, [viewer.orgId])
+      if (ruleInUse) {
+        return reply.code(409).send({
+          error:
+            'auto-routing rules reference existing signals: include `routing:` in the imported document, or edit signals on the Signals page',
+          stage: 'write',
+        })
+      }
     }
     const warnings = [...notes, ...plan.warnings]
 
@@ -912,6 +975,9 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
           // An organization editing its ladder owns it, and stops tracking a
           // platform template it is no longer running.
           await markForked(tx, viewer.orgId)
+        } else {
+          if (plan.signals) await replaceSignals(tx, viewer.orgId, plan.signals)
+          if (plan.classifier) await replaceClassifier(tx, viewer.orgId, plan.classifier)
         }
 
         // Read back rather than trusting the plan: this is the document the

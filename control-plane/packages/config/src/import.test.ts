@@ -150,10 +150,11 @@ describe('sections', () => {
     expect(onlyProviders.providers).toHaveLength(1)
   })
 
-  /** The classifier is a column on the routing row, so it cannot arrive alone. */
-  it('refuses a classifier with no routing to attach it to', () => {
-    const error = refusal({ classifier: { model: 'claude-haiku-4-5' } })
-    expect(error.message).toContain('routing')
+  /** Signals and classifier are decoupled from live auto-routing (migration 025). */
+  it('accepts a classifier independently of routing', () => {
+    const result = plan({ classifier: { model: 'claude-haiku-4-5', timeout_ms: 900 } })
+    expect(result.routing).toBeNull()
+    expect(result.classifier).toMatchObject({ model: 'claude-haiku-4-5', timeoutMs: 900 })
   })
 
   it('folds the classifier section onto the routing row', () => {
@@ -311,8 +312,10 @@ describe('routing', () => {
     ).toThrow(ImportRefused)
   })
 
-  it('refuses `signals:` with no routing to use them', () => {
-    expect(() => plan({ signals: [{ name: 'repo', method: 'header' }] })).toThrow(ImportRefused)
+  it('accepts `signals:` independently of routing', () => {
+    const result = plan({ signals: [{ name: 'repo', method: 'header' }] })
+    expect(result.routing).toBeNull()
+    expect(result.signals).toEqual([{ name: 'repo', method: 'header', description: '', values: [] }])
   })
 
   /** A list entry is a bare model id, so `effort:` has nowhere to go: there is

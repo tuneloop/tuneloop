@@ -54,6 +54,8 @@ class Study:
     # Some candidate runs at another effort than the baseline (AL-270): its harness asks every turn otherwise,
     # whatever model the turn routes to, so every turn is touched.
     every_turn: bool = False
+    # Non-admin creator scope (`{userId, teamId}`), restricting random session picks.
+    scope: dict | None = None
 
 
 _CLAIM_STUDY = """
@@ -69,7 +71,7 @@ from (
 ) due
 where s.org_id = due.org_id and s.id = due.id
 returning s.org_id, s.id, s.base_draft_id, s.baseline_model, s.sessions_wanted, s.since, s.until, s.attempts,
-          s.claimed_at
+          s.claimed_at, s.settings -> 'scope'
 """
 
 
@@ -87,7 +89,7 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     row = conn.execute(_CLAIM_STUDY, {"lease": lease_s, "cap": max_attempts}).fetchone()
     if not row:
         return None
-    org_id, id, base, model, wanted, since, until, attempts, claimed_at = row
+    org_id, id, base, model, wanted, since, until, attempts, claimed_at, scope = row
     configs = conn.execute(
         "select draft_id, model from study_configs where org_id = %s and study_id = %s and role = 'candidate'",
         (org_id, id),
@@ -100,7 +102,21 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
         "where c.org_id = %s and c.study_id = %s and c.role = 'candidate'",
         (org_id, id),
     ).fetchone()
-    return Study(org_id, id, base, model, candidates, models, wanted, since, until, attempts, claimed_at, every_turn)
+    return Study(
+        org_id,
+        id,
+        base,
+        model,
+        candidates,
+        models,
+        wanted,
+        since,
+        until,
+        attempts,
+        claimed_at,
+        every_turn,
+        scope if isinstance(scope, dict) else None,
+    )
 
 
 def add_select_cost(conn, st: Study, spent_usd: float) -> None:
@@ -127,18 +143,42 @@ def renew_study(conn, st: Study) -> bool:
     return True
 
 
-_PICK = """
-insert into study_sessions (org_id, study_id, session_id)
-select %(org)s, %(id)s, m.session_id
-  from tr_mineable_sessions(%(org)s, %(since)s, %(until)s) m
-  join sessions s on s.org_id = %(org)s and s.session_id = m.session_id
- where s.source = any(%(harnesses)s)
-   and not exists (select 1 from study_sessions x
-                    where x.org_id = %(org)s and x.study_id = %(id)s and x.session_id = m.session_id)
- order by random()
- limit %(limit)s
-returning session_id
-"""
+def _pick_sql(scope: dict | None) -> tuple[str, dict]:
+    join = ""
+    pred = ""
+    extra: dict = {}
+    if scope is not None:
+        user_id = scope.get("userId") if isinstance(scope, dict) else None
+        team_id = scope.get("teamId") if isinstance(scope, dict) else None
+        if not isinstance(user_id, str) or not user_id.strip():
+            pred = "and false "
+        else:
+            join = "left join api_keys k on k.org_id = s.org_id and k.id = s.key_id "
+            extra["scope_user"] = user_id
+            if isinstance(team_id, str) and team_id.strip():
+                extra["scope_team"] = team_id
+                pred = (
+                    "and (coalesce(k.user_id = %(scope_user)s, false) or exists ("
+                    "select 1 from team_memberships stm "
+                    "where stm.org_id = k.org_id and stm.user_id = k.user_id and stm.team_id = %(scope_team)s "
+                    "and (stm.valid_from is null or stm.valid_from <= s.started_at) "
+                    "and (stm.valid_to is null or stm.valid_to > s.started_at))) "
+                )
+            else:
+                pred = "and coalesce(k.user_id = %(scope_user)s, false) "
+    sql = (
+        "insert into study_sessions (org_id, study_id, session_id) "
+        "select %(org)s, %(id)s, m.session_id "
+        "from tr_mineable_sessions(%(org)s, %(since)s, %(until)s) m "
+        "join sessions s on s.org_id = %(org)s and s.session_id = m.session_id "
+        f"{join}"
+        "where s.source = any(%(harnesses)s) "
+        f"{pred}"
+        "and not exists (select 1 from study_sessions x "
+        "where x.org_id = %(org)s and x.study_id = %(id)s and x.session_id = m.session_id) "
+        "order by random() limit %(limit)s returning session_id"
+    )
+    return sql, extra
 
 
 @dataclass
@@ -162,9 +202,18 @@ def pick_sessions(conn, st: Study, limit: int, more: bool = True) -> list[Picked
     ).fetchall()
     if in_hand or not more:
         return [Picked(*r) for r in in_hand]
+    sql, extra = _pick_sql(st.scope)
     rows = conn.execute(
-        _PICK,
-        {"org": st.org_id, "id": st.id, "since": st.since, "until": st.until, "harnesses": HARNESSES, "limit": limit},
+        sql,
+        {
+            "org": st.org_id,
+            "id": st.id,
+            "since": st.since,
+            "until": st.until,
+            "harnesses": HARNESSES,
+            "limit": limit,
+            **extra,
+        },
     ).fetchall()
     return [Picked(r[0], False) for r in rows]
 

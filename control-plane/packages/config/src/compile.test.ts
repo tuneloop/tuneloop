@@ -297,11 +297,39 @@ describe('routing', () => {
     expect(compile(rows())).not.toHaveProperty('signals')
   })
 
-  it('publishes a classifier only when one is named', () => {
+  it('publishes a classifier only when one is named, with or without routing', () => {
     const withClassifier = compile(
       rows({ routing: { ...routing, classifierModel: 'claude-haiku-4-5', classifierTimeoutMs: 900 } }),
     ) as any
     expect(withClassifier.classifier).toEqual({ model: 'claude-haiku-4-5', timeout_ms: 900 })
+
+    const decoupled = compile(
+      rows({
+        routing: null,
+        classifier: {
+          kind: 'llm',
+          model: 'anthropic-api/claude-haiku-4-5',
+          timeoutMs: 1200,
+          systemPrompt: null,
+          userTemplate: null,
+          recheckEvery: null,
+          recheckMax: null,
+        },
+        signals: [
+          {
+            id: 's1',
+            name: 'repo',
+            method: 'header',
+            description: '',
+            position: 0,
+            values: [],
+          },
+        ],
+      }),
+    ) as any
+    expect(decoupled).not.toHaveProperty('routing')
+    expect(decoupled.classifier).toEqual({ model: 'anthropic-api/claude-haiku-4-5', timeout_ms: 1200 })
+    expect(decoupled.signals).toEqual([{ name: 'repo', method: 'header', description: '' }])
 
     const without = compile(rows({ routing })) as any
     expect(without).not.toHaveProperty('classifier')

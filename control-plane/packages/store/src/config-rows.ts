@@ -15,19 +15,21 @@
  * and one that holds because every call site remembered.
  */
 import { readRuleMatches, readSignals } from './config-signals'
-import type {
-  AliasRow,
-  BareAliasFallback,
-  ConfigRows,
-  ListModelRow,
-  ModelRow,
-  ProviderRow,
-  Rates,
-  Wire,
-  RoutingRow,
-  RuleRow,
+import {
+  DEFAULT_CLASSIFIER,
+  type AliasRow,
+  type BareAliasFallback,
+  type ClassifierRow,
+  type ConfigRows,
+  type ListModelRow,
+  type ModelRow,
+  type ProviderRow,
+  type Rates,
+  type Wire,
+  type RoutingRow,
+  type RuleRow,
 } from '@tuneloop/cp-config'
-import type { DB } from './db'
+import type { DB, PgHandle } from './db'
 import { newConfigId } from './ids'
 
 // ---- reads -------------------------------------------------------------
@@ -69,7 +71,8 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
     byProvider.set(model.providerId, list)
   }
 
-  const routing = await readRouting(db, orgId)
+  const classifier = await readClassifier(db, orgId)
+  const routing = await readRouting(db, orgId, classifier)
   const rules = await readRules(db, orgId)
 
   return {
@@ -90,6 +93,7 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
     })),
     aliases: await readAliases(db, orgId),
     bareAliasFallback: await readBareAliasFallback(db, orgId),
+    classifier,
     routing,
     defaultModels: await readDefaultModels(db, orgId),
     rules,
@@ -97,22 +101,56 @@ export async function readConfigRows(db: DB, orgId: string): Promise<ConfigRows>
   }
 }
 
-export async function readRouting(db: DB, orgId: string): Promise<RoutingRow | null> {
-  const row = await db.get<RoutingRow>(
-    `SELECT model_id AS "modelId",
-            horizon_calls AS "horizonCalls", output_tokens_per_call AS "outputTokensPerCall",
-            switch_threshold_usd AS "switchThresholdUsd", health_cooldown_ms AS "healthCooldownMs",
-            classifier_kind AS "classifierKind",
-            classifier_model AS "classifierModel", classifier_timeout_ms AS "classifierTimeoutMs",
-            classifier_system_prompt AS "classifierSystemPrompt",
-            classifier_user_template AS "classifierUserTemplate",
-            use_subscription_models_first AS "useSubscriptionModelsFirst",
-            classifier_recheck_every AS "classifierRecheckEvery",
-            classifier_recheck_max AS "classifierRecheckMax"
-       FROM org_routing WHERE org_id = $1`,
+export async function readClassifier(db: DB, orgId: string): Promise<ClassifierRow | null> {
+  const row = await db.get<ClassifierRow>(
+    `SELECT kind,
+            model,
+            timeout_ms AS "timeoutMs",
+            system_prompt AS "systemPrompt",
+            user_template AS "userTemplate",
+            recheck_every AS "recheckEvery",
+            recheck_max AS "recheckMax"
+       FROM org_classifier WHERE org_id = $1`,
     [orgId],
   )
   return row ?? null
+}
+
+export async function readRouting(
+  db: DB,
+  orgId: string,
+  classifier?: ClassifierRow | null,
+): Promise<RoutingRow | null> {
+  const row = await db.get<
+    Pick<
+      RoutingRow,
+      | 'modelId'
+      | 'horizonCalls'
+      | 'outputTokensPerCall'
+      | 'switchThresholdUsd'
+      | 'healthCooldownMs'
+      | 'useSubscriptionModelsFirst'
+    >
+  >(
+    `SELECT model_id AS "modelId",
+            horizon_calls AS "horizonCalls", output_tokens_per_call AS "outputTokensPerCall",
+            switch_threshold_usd AS "switchThresholdUsd", health_cooldown_ms AS "healthCooldownMs",
+            use_subscription_models_first AS "useSubscriptionModelsFirst"
+       FROM org_routing WHERE org_id = $1`,
+    [orgId],
+  )
+  if (!row) return null
+  const cls = (classifier === undefined ? await readClassifier(db, orgId) : classifier) ?? DEFAULT_CLASSIFIER
+  return {
+    ...row,
+    classifierKind: cls.kind,
+    classifierModel: cls.model,
+    classifierTimeoutMs: cls.timeoutMs,
+    classifierSystemPrompt: cls.systemPrompt,
+    classifierUserTemplate: cls.userTemplate,
+    classifierRecheckEvery: cls.recheckEvery,
+    classifierRecheckMax: cls.recheckMax,
+  }
 }
 
 /** `routing.default`, in fallback order. Empty when routing is off. */
@@ -327,4 +365,21 @@ export async function updateProvider(
 
 export async function deleteProvider(db: DB, orgId: string, providerId: string): Promise<boolean> {
   return (await db.run(`DELETE FROM org_providers WHERE org_id = $1 AND id = $2`, [orgId, providerId])) > 0
+}
+
+/**
+ * Reorder an organization's providers (`org_providers.position`).
+ * Returns false if `ids` does not match the organization's exact provider set.
+ */
+export async function reorderProviders(db: PgHandle, orgId: string, ids: string[]): Promise<boolean> {
+  return db.tx(async (tx) => {
+    const existing = await tx.all<{ id: string }>(`SELECT id FROM org_providers WHERE org_id = $1`, [orgId])
+    if (existing.length !== ids.length) return false
+    const held = new Set(existing.map((r) => r.id))
+    if (ids.some((id) => !held.has(id))) return false
+    for (const [position, id] of ids.entries()) {
+      await tx.run(`UPDATE org_providers SET position = $3 WHERE org_id = $1 AND id = $2`, [orgId, id, position])
+    }
+    return true
+  })
 }

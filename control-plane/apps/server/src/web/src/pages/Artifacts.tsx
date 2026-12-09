@@ -487,7 +487,7 @@ function StatusCallouts({
               : 'Pull requests appear here once an owner or admin connects GitHub in Settings.'}
           </span>
           {admin ? (
-            <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+            <Button variant="outline" size="sm" onClick={() => navigate('/settings/integrations')}>
               Connect GitHub →
             </Button>
           ) : null}
@@ -506,8 +506,8 @@ function StatusCallouts({
               : 'Ticket details appear here once an owner or admin connects Jira in Settings.'}
           </span>
           {admin ? (
-            <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
-              Open Settings →
+            <Button variant="outline" size="sm" onClick={() => navigate('/settings/integrations')}>
+              Connect Jira →
             </Button>
           ) : null}
         </div>
@@ -524,7 +524,7 @@ function StatusCallouts({
             pull-request spend. Enable session enrichment in Settings → Analysis to attribute sessions that worked on
             tickets directly.
           </span>
-          <Button variant="outline" size="sm" onClick={() => navigate('/settings')}>
+          <Button variant="outline" size="sm" onClick={() => navigate('/settings/analysis')}>
             Configure →
           </Button>
         </div>
@@ -769,11 +769,23 @@ function PrTable({
         {!rows.length ? (
           <div className="px-5 py-4">
             <Empty>
-              {windowed
-                ? 'No pull requests linked or merged in this time range.'
-                : canConnect
-                  ? 'No pull requests linked yet. Pull requests appear once linked from a session (gh pr create / merge) or matched to your commit email in Settings → Your account.'
-                  : 'No pull requests linked yet. Pull requests appear once linked from a session or matched to your commit email in Settings → Your account.'}
+              {windowed ? (
+                'No pull requests linked or merged in this time range.'
+              ) : (
+                <>
+                  {canConnect
+                    ? 'No pull requests linked yet. Pull requests appear once linked from a session (gh pr create / merge) or matched to your commit email in '
+                    : 'No pull requests linked yet. Pull requests appear once linked from a session or matched to your commit email in '}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings/account')}
+                    className="text-primary hover:underline"
+                  >
+                    Settings → Your account
+                  </button>
+                  .
+                </>
+              )}
             </Empty>
           </div>
         ) : !shown.length ? (

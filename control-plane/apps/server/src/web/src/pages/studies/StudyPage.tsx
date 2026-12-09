@@ -17,7 +17,9 @@ import { Input } from '@/components/ui/input'
 import { MultiSelect } from '@/components/ui/multi-select'
 import { Seg } from '@/components/ui/seg'
 import { Tile } from '@/components/ui/tile'
+import { isAdmin } from '@/lib/roles'
 import { navigate } from '@/router'
+import { useSession } from '@/session'
 import { cn } from '@/lib/utils'
 import { costDeltaText, QualityCost, signed } from '../benchmarks/Judging'
 import { HARNESS_LABEL, FOLD } from '../benchmarks/sides'
@@ -110,6 +112,7 @@ export function StudyPage({
   onSession: (session: string) => void
   onRun: (run: string) => void
 }) {
+  const { me } = useSession()
   const [study, setStudy] = useState<Study | null>(() => getCachedStudy(id))
   const [error, setError] = useState<Error | null>(null)
   const [cancelError, setCancelError] = useState<Error | null>(null)
@@ -240,6 +243,7 @@ export function StudyPage({
   }
 
   const bySignals = isSignalStudy(study)
+  const canManage = Boolean(me && (isAdmin(me.user.role) || study.createdBy === me.user.id))
   const candidates = study.configs.filter((c) => c.role === 'candidate')
   const rated = Object.keys(v.combined).length > 0
   const dropped = Object.entries(study.dropped)
@@ -285,21 +289,23 @@ export function StudyPage({
           `Created ${day(study.createdAt)}`,
         ]}
         actions={
-          <>
-            {addable(study.status) ? (
-              <>
-                <Button size="sm" variant="outline" onClick={() => setAdding('sessions')}>
-                  + Add sessions
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setAdding('configs')}>
-                  {bySignals ? '+ Add routing configs' : '+ Add models'}
-                </Button>
-              </>
-            ) : null}
-            {live(study.status) ? (
-              <ConfirmButton idle="Cancel study" armed="Cancel it?" onConfirm={() => void cancel()} danger />
-            ) : null}
-          </>
+          canManage ? (
+            <>
+              {addable(study.status) ? (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => setAdding('sessions')}>
+                    + Add sessions
+                  </Button>
+                  <Button size="sm" variant="outline" onClick={() => setAdding('configs')}>
+                    {bySignals ? '+ Add routing configs' : '+ Add models'}
+                  </Button>
+                </>
+              ) : null}
+              {live(study.status) ? (
+                <ConfirmButton idle="Cancel study" armed="Cancel it?" onConfirm={() => void cancel()} danger />
+              ) : null}
+            </>
+          ) : null
         }
       />
       {adding === 'sessions' ? <AddSessions study={study} onClose={() => setAdding(null)} onAdded={added} /> : null}
@@ -563,14 +569,23 @@ export function StudyPage({
                       <tr key={s.sessionId} className="hover:bg-muted/40 [&:last-child>td]:border-b-0">
                         <td className={cn(td, 'max-w-[300px]')}>
                           <div className="flex items-center gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onSession(s.sessionId)}
-                              className="block min-w-0 truncate text-left font-medium text-primary hover:underline"
-                              title={s.firstPrompt ?? s.title ?? s.sessionId}
-                            >
-                              {s.title || s.sessionId}
-                            </button>
+                            {s.openable !== false ? (
+                              <button
+                                type="button"
+                                onClick={() => onSession(s.sessionId)}
+                                className="block min-w-0 truncate text-left font-medium text-primary hover:underline"
+                                title={s.firstPrompt ?? s.title ?? s.sessionId}
+                              >
+                                {s.title || s.sessionId}
+                              </button>
+                            ) : (
+                              <span
+                                className="block min-w-0 truncate italic text-muted-fg"
+                                title="Prompts, diffs, and replay transcripts are only visible to the session's owner, their team lead, or an admin"
+                              >
+                                Teammate session
+                              </span>
+                            )}
                             {s.chosen ? <Tag className="shrink-0 text-[10.5px]">Chosen</Tag> : null}
                           </div>
                         </td>
@@ -591,45 +606,61 @@ export function StudyPage({
                           </td>
                         ) : null}
                         {showPrepCol ? (
-                          <td className={td} title={s.prepError ?? undefined}>
+                          <td className={td} title={s.openable !== false ? (s.prepError ?? undefined) : undefined}>
                             <Pill tone={runTone(s.prep)}>{prepStatusLabel(s.prep)}</Pill>
                             {s.prepProgress ? <PrepProgress progress={s.prepProgress} /> : null}
                           </td>
                         ) : null}
                         <td className={td}>
-                          <ReferenceMark reference={s.reference} />
+                          <ReferenceMark reference={s.reference} openable={s.openable !== false} />
                         </td>
                         {study.configs.map((c) => {
                           const run = s.runs[c.id]
+                          const runTip =
+                            run &&
+                            ([
+                              run.verdict,
+                              run.reason,
+                              run.reusedFrom ? `Reused from ${run.reusedFrom.studyLabel}` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ') ||
+                              undefined)
+                          const runPill = run ? (
+                            <>
+                              {run.score !== null ? (
+                                <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
+                              ) : (
+                                <Pill tone={runTone(run.status)}>{runStatusLabel(run.status)}</Pill>
+                              )}
+                              {run.reusedFrom ? (
+                                <span className="text-[11px] text-subtle" aria-label="Reused">
+                                  ↺
+                                </span>
+                              ) : null}
+                            </>
+                          ) : null
                           return (
                             <td key={c.id} className={td}>
                               {run ? (
                                 <>
-                                  <button
-                                    type="button"
-                                    onClick={() => onRun(run.id)}
-                                    title={
-                                      [
-                                        run.verdict,
-                                        run.reason,
-                                        run.reusedFrom ? `Reused from ${run.reusedFrom.studyLabel}` : null,
-                                      ]
-                                        .filter(Boolean)
-                                        .join(' · ') || undefined
-                                    }
-                                    className="inline-flex items-center gap-1 hover:opacity-80"
-                                  >
-                                    {run.score !== null ? (
-                                      <Pill tone={scoreTone(run.score)}>{Math.round(run.score * 100)}</Pill>
-                                    ) : (
-                                      <Pill tone={runTone(run.status)}>{runStatusLabel(run.status)}</Pill>
-                                    )}
-                                    {run.reusedFrom ? (
-                                      <span className="text-[11px] text-subtle" aria-label="Reused">
-                                        ↺
-                                      </span>
-                                    ) : null}
-                                  </button>
+                                  {s.openable !== false ? (
+                                    <button
+                                      type="button"
+                                      onClick={() => onRun(run.id)}
+                                      title={runTip}
+                                      className="inline-flex items-center gap-1 hover:opacity-80"
+                                    >
+                                      {runPill}
+                                    </button>
+                                  ) : (
+                                    <span
+                                      className="inline-flex items-center gap-1"
+                                      title="Replay transcripts are only visible to the session's owner, their team lead, or an admin"
+                                    >
+                                      {runPill}
+                                    </span>
+                                  )}
                                   {run.progress ? <RunProgress progress={run.progress} short /> : null}
                                 </>
                               ) : (
@@ -665,19 +696,30 @@ export function StudyPage({
   )
 }
 
-function ReferenceMark({ reference: ref }: { reference: Study['sessions'][number]['reference'] }) {
+function ReferenceMark({
+  reference: ref,
+  openable = true,
+}: {
+  reference: Study['sessions'][number]['reference']
+  openable?: boolean
+}) {
   if (!ref) return <span className="text-subtle">—</span>
   const summary = ref.empty
     ? 'No file changes'
     : plural(ref.files, 'file') + (ref.checkouts > 1 ? ` (${ref.checkouts} branches)` : '')
   if (!ref.flags.length) {
     return (
-      <span className="whitespace-nowrap text-[12.5px] text-muted-fg" title={ref.empty ?? undefined}>
+      <span
+        className="whitespace-nowrap text-[12.5px] text-muted-fg"
+        title={openable ? (ref.empty ?? undefined) : undefined}
+      >
         {summary}
       </span>
     )
   }
-  const flagSummary = ref.flags.map((f) => `${flagName(f.kind)}: ${f.why}`).join('\n')
+  const flagSummary = openable
+    ? ref.flags.map((f) => (f.why ? `${flagName(f.kind)}: ${f.why}` : flagName(f.kind))).join('\n')
+    : undefined
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <span className="whitespace-nowrap text-[12.5px] text-muted-fg">{summary}</span>

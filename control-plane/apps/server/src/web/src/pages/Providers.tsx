@@ -1,22 +1,20 @@
 /**
- * Providers, by type.
+ * Model providers, by catalog type or custom gateway.
  *
- * `docs/provider-types-and-catalog.md`: a provider is a type from the gateway's
- * catalog, an account (its name and credential), a region for Bedrock, and
- * which of the type's models that account has. There is no wire, base URL,
- * billing or capability field here to get wrong, because the type fixes all of
- * them and the gateway's compiler writes them in at publish. The checkboxes are
- * the catalog as the gateway serves it, so a model this form offers is one the
- * gateway knows how to call and price.
+ * `docs/provider-types-and-catalog.md`: a catalog provider fixes its endpoint,
+ * API format, billing basis, pricing, and capabilities; an account adds a
+ * prefix, credential, optional region/endpoint, and enabled models. Provider
+ * order determines priority when a client sends an unprefixed model ID.
  */
-import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
 import {
   config,
   type AliasReport,
   type BareAliasFallback,
   type CredentialBody,
   type CredentialKind,
+  type CustomPreset,
   type Draft,
   type ProviderRow,
   type ProviderType,
@@ -25,16 +23,15 @@ import {
 import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
-import { Input, Select } from '@/components/ui/input'
+import { Input, NO_AUTOFILL_PROPS, SecretInput, Select } from '@/components/ui/input'
 import { Alert, Badge, Field } from '@/components/ui/misc'
 import { Seg } from '@/components/ui/seg'
 import { useConfig, useMutate } from '@/config-state'
 import { useSession } from '@/session'
 import { ConfirmButton } from '@/components/ui/confirm-button'
 import { groupModels } from '@/lib/model-families'
-import { CUSTOM_TYPE, isReady, typeOf } from '@/lib/providers'
+import { billingLabel, CUSTOM_TYPE, defaultProviderKey, isReady, providerTypeLabel, typeOf } from '@/lib/providers'
 import { CustomProviderForm, PRESETS } from '@/pages/CustomProvider'
-import type { CustomPreset } from '@/lib/api'
 import { cn } from '@/lib/utils'
 
 export function Providers() {
@@ -45,31 +42,52 @@ export function Providers() {
   const [notice, setNotice] = useState<string | null>(null)
 
   const canEdit = me?.user.role === 'owner' || me?.user.role === 'admin'
-  if (!draft) return <div className="text-sm text-muted-fg">Loading…</div>
+  if (!draft) {
+    return (
+      <div className="flex flex-col gap-4" aria-busy="true" aria-label="Loading providers">
+        <div className="h-20 animate-pulse rounded-panel border border-border bg-surface" />
+        <div className="h-32 animate-pulse rounded-panel border border-border bg-surface" />
+      </div>
+    )
+  }
+
+  const providers = draft.rows.providers
   const usage = routingUsage(draft)
+
+  function moveProvider(index: number, delta: -1 | 1) {
+    const target = index + delta
+    if (target < 0 || target >= providers.length) return
+    const next = providers.map((p) => p.id)
+    const [moved] = next.splice(index, 1)
+    next.splice(target, 0, moved!)
+    void run(() => config.reorderProviders(next))
+  }
 
   return (
     <div className="flex flex-col gap-6">
-      {gatewayError && <Alert>{gatewayError} — configuration can be read but not changed until it is back.</Alert>}
+      {gatewayError && <Alert>{gatewayError} — configuration is read-only until the gateway is reachable.</Alert>}
       {error && <Alert>{error.message}</Alert>}
       {notice && <Alert>{notice}</Alert>}
 
-      {/* The providers as one collection: a heading panel that owns the add
-          action, and the cards gathered under it at a tighter gap than the
-          page's. */}
       <section className="flex flex-col gap-4" aria-labelledby="providers-heading">
         <Card>
           <header className="flex flex-wrap items-center justify-between gap-3 px-5 py-[18px]">
             <div>
-              <h1 id="providers-heading" className="text-[22px] leading-tight">
-                Routing Model Providers
-              </h1>
-              <p className="mt-1 text-[13px] text-muted-fg">{providerSummary(draft.rows.providers, vocabulary)}</p>
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 id="providers-heading" className="text-[22px] leading-tight">
+                  Model providers
+                </h1>
+                {!canEdit && <Badge>View only</Badge>}
+              </div>
+              <p className="mt-1 text-[13px] text-muted-fg">
+                Connect pay-as-you-go APIs, pass-through subscriptions, or custom gateways
+                {providers.length > 0 ? ` · ${providerSummary(providers, vocabulary)}` : '.'}
+              </p>
             </div>
             {canEdit && vocabulary && (
               <Button onClick={() => setAdding((v) => !v)} variant={adding ? 'outline' : 'primary'}>
                 {!adding && <Plus size={16} aria-hidden />}
-                {adding ? 'Cancel' : 'Add a provider'}
+                {adding ? 'Cancel' : 'Add provider'}
               </Button>
             )}
           </header>
@@ -78,7 +96,7 @@ export function Providers() {
         {adding && vocabulary && (
           <NewProvider
             vocabulary={vocabulary}
-            existing={draft.rows.providers}
+            existing={providers}
             onDone={(problem) => {
               setAdding(false)
               setNotice(problem)
@@ -86,37 +104,51 @@ export function Providers() {
           />
         )}
 
-        {draft.rows.providers.length === 0 && (
+        {providers.length === 0 && !adding && (
           <Card>
-            <CardBody className="text-sm text-muted-fg">
-              No providers yet. A gateway with none refuses every request, so this is the first thing to configure.
+            <CardBody className="flex flex-col items-start gap-3 py-8">
+              <div>
+                <h2 className="text-[15px] font-semibold text-fg">No providers connected yet</h2>
+                <p className="mt-1 text-[13px] text-muted-fg">
+                  Add at least one model provider to route requests, classify signals, or run benchmark studies.
+                </p>
+              </div>
+              {canEdit && vocabulary && (
+                <Button onClick={() => setAdding(true)}>
+                  <Plus size={16} aria-hidden />
+                  Add provider
+                </Button>
+              )}
             </CardBody>
           </Card>
         )}
 
-        {draft.rows.providers.map((provider) => (
+        {providers.map((provider, index) => (
           <ProviderCard
             key={provider.id}
             provider={provider}
+            index={index}
+            total={providers.length}
             type={vocabulary ? typeOf(vocabulary, provider.providerType) : undefined}
             usage={usage}
             canEdit={canEdit && !!vocabulary}
             busy={busy}
+            onMoveUp={() => moveProvider(index, -1)}
+            onMoveDown={() => moveProvider(index, 1)}
             onDelete={() => void run(() => config.deleteProvider(provider.id))}
           />
         ))}
       </section>
 
-      {draft.rows.providers.length > 0 && <BareNames draft={draft} canEdit={canEdit && !!vocabulary} />}
+      {providers.length > 0 && <UnprefixedModelFallback draft={draft} canEdit={canEdit && !!vocabulary} />}
     </div>
   )
 }
 
-/** For each `provider/model`, what routing sends to it: "default", the rules
- * listing it ("rule 2"), and "classifier". */
+/** For each `provider/model`, what routing or classification sends to it. */
 type RoutingUsage = Map<string, string[]>
 
-/** Read from the draft -- what the forms say now, which is what Publish would send. */
+/** Read from the current draft — what Publish would compile. */
 function routingUsage(draft: Draft): RoutingUsage {
   const usage: RoutingUsage = new Map()
   const add = (model: string, tag: string) => usage.set(model, [...(usage.get(model) ?? []), tag])
@@ -124,34 +156,27 @@ function routingUsage(draft: Draft): RoutingUsage {
   draft.rows.rules.forEach((rule, i) => {
     for (const { model } of rule.models) add(model, `rule ${i + 1}`)
   })
-  const classifier = draft.rows.routing?.classifierModel
+  const classifier = draft.rows.classifier.model ?? draft.rows.routing?.classifierModel
   if (classifier) add(classifier, 'classifier')
   return usage
 }
 
-/**
- * "6 providers · 2 ready · 4 need a credential". Readiness needs the catalog, so
- * until the vocabulary has loaded this is only the count.
- */
 function providerSummary(providers: ProviderRow[], vocabulary: Vocabulary | null): string {
   const count = providers.length === 1 ? '1 provider' : `${providers.length} providers`
   if (!vocabulary || providers.length === 0) return count
   const ready = providers.filter((p) => isReady(p, typeOf(vocabulary, p.providerType))).length
   const missing = providers.length - ready
-  return missing === 0
-    ? `${count} · all ready`
-    : `${count} · ${ready} ready · ${missing} ${missing === 1 ? 'needs' : 'need'} a credential`
+  return missing === 0 ? `${count} (${ready} ready)` : `${count} (${ready} ready, ${missing} missing credential)`
 }
 
-/** The credential kinds a transport takes. The server refuses the rest. */
+/** The credential kinds a transport accepts. */
 function kindsFor(transport: string): CredentialKind[] {
   return transport === 'bedrock' ? ['bedrock_bearer', 'aws'] : ['api_key']
 }
 
 /**
- * The catalog's models as toggles, in catalog order. The order they are
- * *enabled* in is kept, because the first provider enabling a model owns its
- * bare name and a person reading the list should see what they chose.
+ * Catalog models as toggles, with search filtering on larger catalogs and an
+ * explicit badge on classifier-only models.
  */
 function ModelPicker({
   type,
@@ -164,11 +189,34 @@ function ModelPicker({
   onChange: (models: string[]) => void
   disabled?: boolean
 }) {
+  const [query, setQuery] = useState('')
+  const decisionOnly = useMemo(() => new Set(type.decision_only_models), [type.decision_only_models])
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return q ? type.models.filter((m) => m.toLowerCase().includes(q)) : type.models
+  }, [query, type.models])
+
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2.5">
+      {type.models.length > 8 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder="Filter models…"
+            className="h-8 max-w-xs text-[13px]"
+            disabled={disabled}
+          />
+          <span className="text-xs text-muted-fg">
+            {selected.length} of {type.models.length} enabled
+          </span>
+        </div>
+      )}
       <div className="flex flex-wrap gap-2">
-        {type.models.map((model) => {
+        {filtered.map((model) => {
           const on = selected.includes(model)
+          const isClassifierOnly = decisionOnly.has(model)
           return (
             <Chip
               key={model}
@@ -177,18 +225,24 @@ function ModelPicker({
               onClick={() => onChange(on ? selected.filter((m) => m !== model) : [...selected, model])}
             >
               <span className="font-mono">{model}</span>
+              {isClassifierOnly && (
+                <span className="ml-1 rounded-tag bg-muted px-1 font-sans text-[10px] text-muted-fg">
+                  classifier only
+                </span>
+              )}
             </Chip>
           )
         })}
+        {filtered.length === 0 && <span className="text-xs text-muted-fg">No models match &ldquo;{query}&rdquo;.</span>}
       </div>
-      <div className="flex gap-2 text-xs">
+      <div className="flex gap-3 text-xs">
         <button
           type="button"
           className="text-muted-fg hover:text-primary"
           disabled={disabled}
           onClick={() => onChange([...type.models])}
         >
-          All
+          Select all
         </button>
         <button
           type="button"
@@ -196,18 +250,13 @@ function ModelPicker({
           disabled={disabled}
           onClick={() => onChange([])}
         >
-          None
+          Clear all
         </button>
       </div>
     </div>
   )
 }
 
-/**
- * What this account calls each enabled model, on a type whose models the
- * customer names: an Azure deployment is named by whoever created it. Blank is
- * the catalog's own id, which is also Foundry's default deployment name.
- */
 function DeploymentNames({
   models,
   names,
@@ -221,16 +270,16 @@ function DeploymentNames({
 }) {
   if (models.length === 0) return null
   return (
-    <Field label="Deployment names" hint="Blank uses the model id as the deployment name.">
+    <Field label="Deployment names" hint="Leave blank to use the model ID as the deployment name.">
       <div className="grid gap-2 sm:grid-cols-2">
         {models.map((model) => (
           <label key={model} className="flex items-center gap-2 text-sm">
             <span className="w-40 shrink-0 truncate font-mono text-muted-fg">{model}</span>
             <Input
+              {...NO_AUTOFILL_PROPS}
               value={names[model] ?? ''}
               placeholder={model}
               disabled={disabled}
-              autoComplete="off"
               onChange={(e) => onChange({ ...names, [model]: e.target.value })}
             />
           </label>
@@ -240,43 +289,41 @@ function DeploymentNames({
   )
 }
 
-/** Only the names for models still enabled, and only non-blank ones. */
 function namesFor(models: string[], names: Record<string, string>): Record<string, string> {
   return Object.fromEntries(models.flatMap((m) => (names[m]?.trim() ? [[m, names[m]!.trim()]] : [])))
 }
 
-/** The inputs for one credential kind. Read back with `credentialFrom`. */
+/** Credential inputs using `<SecretInput>` so browsers never autofill sign-in emails or prompt to save passwords. */
 function CredentialInputs({ kind, required }: { kind: CredentialKind; required: boolean }) {
   if (kind === 'api_key') {
     return (
-      <Field label="API key" hint="Sealed on save. It cannot be read back.">
-        <Input name="key" type="password" autoComplete="off" required={required} />
+      <Field label="API key" hint="Encrypted on save and never shown again.">
+        <SecretInput name="key" required={required} />
       </Field>
     )
   }
   if (kind === 'bedrock_bearer') {
     return (
-      <Field label="Bearer token" hint="Sealed on save. It cannot be read back.">
-        <Input name="token" type="password" autoComplete="off" required={required} />
+      <Field label="Bearer token" hint="Encrypted on save and never shown again.">
+        <SecretInput name="token" required={required} />
       </Field>
     )
   }
   return (
     <div className="grid gap-3 sm:grid-cols-2">
-      <Field label="Access key id">
-        <Input name="accessKey" autoComplete="off" required={required} />
+      <Field label="Access key ID">
+        <Input {...NO_AUTOFILL_PROPS} name="accessKey" required={required} />
       </Field>
-      <Field label="Secret access key">
-        <Input name="secretKey" type="password" autoComplete="off" required={required} />
+      <Field label="Secret access key" hint="Encrypted on save and never shown again.">
+        <SecretInput name="secretKey" required={required} />
       </Field>
-      <Field label="Session token (optional)" hint="Only for a temporary credential. Blank signs without one.">
-        <Input name="sessionToken" type="password" autoComplete="off" />
+      <Field label="Session token (optional)" hint="Only needed for temporary STS credentials.">
+        <SecretInput name="sessionToken" />
       </Field>
     </div>
   )
 }
 
-/** The credential a form holds, or null when its inputs were left blank. */
 function credentialFrom(kind: CredentialKind, form: FormData): CredentialBody | null {
   const str = (k: string) => String(form.get(k) ?? '').trim()
   if (kind === 'api_key') return str('key') ? { kind, key: str('key') } : null
@@ -301,7 +348,7 @@ function KindPicker({
 }) {
   if (kinds.length < 2) return null
   return (
-    <Field label="Kind">
+    <Field label="Authentication type">
       <Select value={kind} onChange={(e) => onChange(e.target.value as CredentialKind)}>
         {kinds.map((k) => (
           <option key={k} value={k}>
@@ -313,14 +360,6 @@ function KindPicker({
   )
 }
 
-/**
- * Pick a type, name the account, give it a credential, tick its models.
- *
- * Two requests rather than one: the provider is created, then its credential
- * is sealed onto it, through the same route the card uses to replace one. A
- * credential that fails to seal leaves the provider in place with none, which
- * the card then says -- rather than a form that swallows the whole attempt.
- */
 function NewProvider({
   vocabulary,
   existing,
@@ -328,29 +367,22 @@ function NewProvider({
 }: {
   vocabulary: Vocabulary
   existing: ProviderRow[]
-  /** Called once the provider exists, with a sentence if its credential did not seal. */
   onDone: (problem: string | null) => void
 }) {
   const { run, busy, error } = useMutate()
-  // No type until one is chosen: everything else on the form is the type's, so
-  // nothing else is shown before it -- and a default would be a choice nobody
-  // made.
   const [typeId, setTypeId] = useState<string | null>(null)
-  const [preset, setPreset] = useState<CustomPreset>('litellm')
+  const [preset, setPreset] = useState<CustomPreset>('openrouter')
   const type = typeId ? typeOf(vocabulary, typeId) : undefined
   const [models, setModels] = useState<string[]>([])
   const [names, setNames] = useState<Record<string, string>>({})
   const kinds = kindsFor(type?.transport ?? 'http')
   const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
-  // The instance name defaults to the type's, which a second account of the
-  // same type cannot take.
-  const taken = existing.some((p) => p.providerKey === typeId)
+  const defaultKey = typeId ? defaultProviderKey(typeId) : ''
+  const taken = Boolean(defaultKey && existing.some((p) => p.providerKey === defaultKey))
 
   function pickType(id: string) {
     const next = typeOf(vocabulary, id)
     setTypeId(id)
-    // Every catalog model by default, except where the customer deploys models
-    // one at a time and the list is what they deployed.
     setModels(next && !next.custom_upstream_ids ? next.models : [])
     setNames({})
     setKind(kindsFor(next?.transport ?? 'http')[0]!)
@@ -375,11 +407,9 @@ function NewProvider({
         try {
           await config.setCredential(id, credential)
         } catch (err) {
-          // The provider exists either way, so the form closes -- submitting it
-          // again would try to create it twice.
           problem =
-            `The provider was added, but its credential was not: ${(err as Error).message}. ` +
-            'Set it on the provider card.'
+            `Added provider, but could not save its credential: ${(err as Error).message}. ` +
+            'You can add it on the provider card.'
         }
       }
     })
@@ -389,11 +419,10 @@ function NewProvider({
   return (
     <Card>
       <CardHeader>
-        <CardTitle>New provider</CardTitle>
+        <CardTitle>Add provider</CardTitle>
         <CardDescription>
-          The type fixes the endpoint, wire, billing and prices, and what each model can do. Its models are served as{' '}
-          <span className="font-mono">name/model</span>, and a bare model name reaches the first provider, top to
-          bottom, that enables it.
+          Models are served as <span className="font-mono">prefix/model</span>. Unprefixed model IDs resolve to the
+          highest-priority provider that enables them.
         </CardDescription>
       </CardHeader>
       <CardBody className="flex flex-col gap-5">
@@ -412,49 +441,49 @@ function NewProvider({
         )}
         {typeId === CUSTOM_TYPE.id && <CustomProviderForm preset={preset} existing={existing} onDone={onDone} />}
         {type && typeId && typeId !== CUSTOM_TYPE.id && (
-          <form className="flex flex-col gap-5" onSubmit={submit}>
+          <form className="flex flex-col gap-5" autoComplete="off" onSubmit={submit}>
             <div className="grid gap-4 sm:grid-cols-2">
               <Field
-                label={taken ? 'Name' : 'Name (optional)'}
+                label={taken ? 'Provider prefix' : 'Provider prefix (optional)'}
                 hint={
                   taken
-                    ? `\`${typeId}\` is taken; a second account of this type needs its own name.`
-                    : `Defaults to ${typeId}. The prefix of every model id it serves.`
+                    ? `\`${defaultKey}\` is already used; choose a distinct prefix for this account.`
+                    : `Defaults to \`${defaultKey}\` (models served as \`${defaultKey}/<model>\`).`
                 }
               >
-                <Input name="providerKey" placeholder={typeId} required={taken} />
+                <Input {...NO_AUTOFILL_PROPS} name="providerKey" placeholder={defaultKey} required={taken} />
               </Field>
               {type.transport === 'bedrock' && (
-                <Field label="Region">
-                  <Input name="region" placeholder="us-east-1" required />
+                <Field label="AWS region">
+                  <Input {...NO_AUTOFILL_PROPS} name="region" placeholder="us-east-1" required />
                 </Field>
               )}
               {type.endpoint_example && (
-                <Field label="Resource address" hint="The resource's address alone, with no path.">
-                  <Input name="endpoint" placeholder={type.endpoint_example} required />
+                <Field label="Resource endpoint" hint="Base resource URL without a path.">
+                  <Input {...NO_AUTOFILL_PROPS} name="endpoint" placeholder={type.endpoint_example} required />
                 </Field>
               )}
             </div>
 
             <Field
-              label="Models"
+              label="Enabled models"
               hint={
                 type.custom_upstream_ids
-                  ? 'The ones deployed on this resource.'
-                  : 'The ones this account has access to.'
+                  ? 'Select the models deployed on this resource.'
+                  : 'Select the models this account can serve.'
               }
             >
               <ModelPicker type={type} selected={models} onChange={setModels} />
             </Field>
             {type.custom_upstream_ids && <DeploymentNames models={models} names={names} onChange={setNames} />}
 
-            <div className="flex flex-col gap-3 rounded-control border border-border px-3 py-3">
+            <div className="flex flex-col gap-3 rounded-control border border-border px-3.5 py-3">
               <div className="text-sm font-medium">
                 Credential{' '}
                 <span className="font-normal text-muted-fg">
                   {type.allow_client_credential
-                    ? "— optional: without one, callers' own subscription credentials are forwarded"
-                    : '— can be set later; until then its models answer 403'}
+                    ? "— optional; without one, callers' own subscription logins are forwarded"
+                    : '— can be added later, though requests to this provider will fail until one is set'}
                 </span>
               </div>
               <KindPicker kinds={kinds} kind={kind} onChange={setKind} />
@@ -474,29 +503,26 @@ function NewProvider({
   )
 }
 
-/** What a group of types is called, by its billing. */
 const BILLING_GROUP: Record<string, string> = {
-  subscription: 'Subscriptions — a plan’s allowance',
-  metered: 'Metered — billed per token',
+  metered: 'Pay-as-you-go — billed per token',
+  subscription: 'Subscriptions — pass-through plan login',
 }
 
-/** The facts that tell two types apart, beyond the name. */
 function typeFacts(type: ProviderType): string {
   return [
     type.custom_upstream_ids
-      ? 'the models you deploy'
+      ? 'your deployed models'
       : type.models.length === 1
         ? '1 model'
         : `${type.models.length} models`,
-    type.transport === 'bedrock' ? 'in an AWS region' : null,
-    type.endpoint_example ? 'at your own resource' : null,
-    type.allow_client_credential ? "or callers' own login" : null,
+    type.transport === 'bedrock' ? 'AWS region' : null,
+    type.endpoint_example ? 'custom resource URL' : null,
+    type.allow_client_credential ? 'pass-through or shared key' : null,
   ]
     .filter(Boolean)
     .join(' · ')
 }
 
-/** Step one: every type in the catalog, by billing, and nothing chosen. */
 function TypePicker({
   types,
   existing,
@@ -508,41 +534,18 @@ function TypePicker({
   onPick: (id: string) => void
   onPickCustom: (preset: CustomPreset) => void
 }) {
-  // In the catalog's order, grouped by billing in the order billings first appear.
-  const billings = [...new Set(types.map((t) => t.billing))]
+  const orderedBillings = ['metered', 'subscription', ...new Set(types.map((t) => t.billing))].filter(
+    (b, idx, arr) => arr.indexOf(b) === idx && types.some((t) => t.billing === b),
+  )
+
   return (
-    <div className="flex flex-col gap-4">
+    <div className="flex flex-col gap-5">
       <div className="text-sm font-medium">Choose a provider type</div>
-      {billings.map((billing) => (
-        <section key={billing} className="flex flex-col gap-2" aria-label={billing}>
-          <div className="text-[12px] font-semibold text-muted-fg">{BILLING_GROUP[billing] ?? billing}</div>
-          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-            {types
-              .filter((t) => t.billing === billing)
-              .map((t) => {
-                const added = existing.filter((p) => p.providerType === t.id).length
-                return (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => onPick(t.id)}
-                    className="flex flex-col items-start gap-1 rounded-control border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary/50 hover:bg-tint-success/30"
-                  >
-                    <span className="flex w-full items-center gap-2">
-                      <span className="font-mono text-[13px] font-medium">{t.id}</span>
-                      {added > 0 && <Badge className="ml-auto">{added === 1 ? 'added' : `${added} added`}</Badge>}
-                    </span>
-                    <span className="text-[12px] text-muted-fg">{typeFacts(t)}</span>
-                  </button>
-                )
-              })}
-          </div>
-        </section>
-      ))}
-      <section className="flex flex-col gap-2" aria-label="custom">
-        <div className="text-[12px] font-semibold text-muted-fg">Your own gateway</div>
+
+      <section className="flex flex-col gap-2" aria-label="Multi-model & custom gateways">
+        <div className="text-[12px] font-semibold text-muted-fg">Multi-model &amp; custom gateways</div>
         <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-          {(Object.keys(PRESETS) as CustomPreset[]).map((preset) => {
+          {(['openrouter', 'litellm', 'other'] as CustomPreset[]).map((preset) => {
             const added = existing.filter((p) => p.providerType === CUSTOM_TYPE.id && p.preset === preset).length
             return (
               <button
@@ -561,18 +564,45 @@ function TypePicker({
           })}
         </div>
       </section>
+
+      {orderedBillings.map((billing) => (
+        <section key={billing} className="flex flex-col gap-2" aria-label={BILLING_GROUP[billing] ?? billing}>
+          <div className="text-[12px] font-semibold text-muted-fg">
+            {BILLING_GROUP[billing] ?? billingLabel(billing)}
+          </div>
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+            {types
+              .filter((t) => t.billing === billing)
+              .map((t) => {
+                const added = existing.filter((p) => p.providerType === t.id).length
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => onPick(t.id)}
+                    className="flex flex-col items-start gap-1 rounded-control border border-border bg-surface px-3.5 py-3 text-left transition-colors hover:border-primary/50 hover:bg-tint-success/30"
+                  >
+                    <span className="flex w-full items-center gap-2">
+                      <span className="text-[13px] font-medium">{providerTypeLabel(t.id)}</span>
+                      {added > 0 && <Badge className="ml-auto">{added === 1 ? 'added' : `${added} added`}</Badge>}
+                    </span>
+                    <span className="text-[12px] text-muted-fg">{typeFacts(t)}</span>
+                  </button>
+                )
+              })}
+          </div>
+        </section>
+      ))}
     </div>
   )
 }
 
-/** Step one, done: the type chosen, and the way back to the list. */
 function ChosenType({
   type,
   preset,
   onChange,
 }: {
   type: ProviderType
-  /** Set for a custom provider, which is told apart by its preset. */
   preset: CustomPreset | null
   onChange: () => void
 }) {
@@ -586,8 +616,8 @@ function ChosenType({
         </>
       ) : (
         <>
-          <span className="font-mono text-[13px] font-medium">{type.id}</span>
-          <Badge>{type.billing}</Badge>
+          <span className="text-[13px] font-medium">{providerTypeLabel(type.id)}</span>
+          <Badge>{billingLabel(type.billing)}</Badge>
           <span className="text-[12px] text-muted-fg">{typeFacts(type)}</span>
         </>
       )}
@@ -598,7 +628,6 @@ function ChosenType({
   )
 }
 
-/** How a sealed credential's kind reads on screen. */
 const KIND_LABEL: Record<CredentialKind, string> = {
   api_key: 'API key',
   bedrock_bearer: 'Bearer token',
@@ -609,16 +638,12 @@ function shortDate(iso: string): string {
   return new Date(iso).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })
 }
 
-/**
- * The one line under a provider's name: its type (only when the name is not
- * already the type -- a second account of a type), billing, region and how
- * many models it serves.
- */
 function providerMeta(provider: ProviderRow, type: ProviderType | undefined): string {
   const count = provider.models.length === 1 ? '1 model' : `${provider.models.length} models`
   if (provider.providerType === CUSTOM_TYPE.id) {
     return [
-      provider.preset ? PRESETS[provider.preset].label : null,
+      provider.preset ? PRESETS[provider.preset].label : 'Custom gateway',
+      'Pay-as-you-go',
       provider.baseUrl?.replace(/^https?:\/\//, ''),
       count,
     ]
@@ -626,8 +651,8 @@ function providerMeta(provider: ProviderRow, type: ProviderType | undefined): st
       .join(' · ')
   }
   return [
-    provider.providerKey !== provider.providerType ? provider.providerType : null,
-    type ? type.billing.charAt(0).toUpperCase() + type.billing.slice(1) : null,
+    providerTypeLabel(provider.providerType),
+    type ? billingLabel(type.billing) : null,
     provider.region,
     provider.endpoint?.replace(/^https:\/\//, ''),
     count,
@@ -636,17 +661,16 @@ function providerMeta(provider: ProviderRow, type: ProviderType | undefined): st
     .join(' · ')
 }
 
-/** Can it serve traffic, and on whose credential: one pill instead of a badge per fact. */
 function ProviderStatus({ provider, type }: { provider: ProviderRow; type: ProviderType | undefined }) {
   const ready = isReady(provider, type)
   const text = provider.credentialSet
-    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'} set` +
+    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'} saved` +
       (provider.credentialSetAt ? ` · ${shortDate(provider.credentialSetAt)}` : '')
     : type?.allow_client_credential
-      ? "Uses caller's login"
+      ? "Pass-through (caller's login)"
       : type?.id === CUSTOM_TYPE.id
-        ? 'No key'
-        : 'Needs a credential'
+        ? 'No API key'
+        : 'Missing credential'
   return (
     <span
       className={cn(
@@ -662,21 +686,27 @@ function ProviderStatus({ provider, type }: { provider: ProviderRow; type: Provi
 
 function ProviderCard({
   provider,
+  index,
+  total,
   type,
   usage,
   canEdit,
   busy,
+  onMoveUp,
+  onMoveDown,
   onDelete,
 }: {
   provider: ProviderRow
+  index: number
+  total: number
   type: ProviderType | undefined
   usage: RoutingUsage
   canEdit: boolean
   busy: boolean
+  onMoveUp: () => void
+  onMoveDown: () => void
   onDelete: () => void
 }) {
-  // `credential` is Edit opened from "Add credential": the same form, brought
-  // to the credential block.
   const [editing, setEditing] = useState<null | 'all' | 'credential'>(null)
   const ready = isReady(provider, type)
 
@@ -684,17 +714,51 @@ function ProviderCard({
     <Card>
       <div className="flex flex-wrap items-center gap-x-3.5 gap-y-2 px-5 py-4">
         <div className="min-w-0">
-          <h2 className="text-[16px] leading-snug">{provider.providerKey}</h2>
+          <div className="flex items-center gap-2">
+            <h2 className="font-mono text-[16px] leading-snug">{provider.providerKey}</h2>
+            {total > 1 && (
+              <span
+                title="Priority order for unprefixed model IDs"
+                className="rounded-tag bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-fg"
+              >
+                #{index + 1}
+              </span>
+            )}
+          </div>
           <p className="text-[13px] text-muted-fg">{providerMeta(provider, type)}</p>
         </div>
         <div className="ml-auto flex items-center gap-1.5">
           <ProviderStatus provider={provider} type={type} />
           {canEdit && !editing && (
             <>
+              {total > 1 && (
+                <div className="ml-1 inline-flex items-center rounded-control border border-border">
+                  <button
+                    type="button"
+                    title={`Move ${provider.providerKey} higher in priority`}
+                    aria-label={`Move ${provider.providerKey} up`}
+                    disabled={busy || index === 0}
+                    onClick={onMoveUp}
+                    className="grid size-7 place-items-center text-muted-fg transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ArrowUp size={14} aria-hidden />
+                  </button>
+                  <button
+                    type="button"
+                    title={`Move ${provider.providerKey} lower in priority`}
+                    aria-label={`Move ${provider.providerKey} down`}
+                    disabled={busy || index === total - 1}
+                    onClick={onMoveDown}
+                    className="grid size-7 place-items-center border-l border-border text-muted-fg transition-colors hover:text-fg disabled:cursor-not-allowed disabled:opacity-35"
+                  >
+                    <ArrowDown size={14} aria-hidden />
+                  </button>
+                </div>
+              )}
               <Button
                 variant="outline"
                 size="sm"
-                className="ml-1.5"
+                className="ml-1"
                 disabled={busy || !type}
                 onClick={() => setEditing('all')}
               >
@@ -715,18 +779,19 @@ function ProviderCard({
 
       {!type && (
         <p className="px-5 pb-4 text-[13px] text-muted-fg">
-          The gateway does not know the type <span className="font-mono">{provider.providerType}</span>, so this
-          provider cannot be edited here or published until it is removed.
+          Unknown provider type <span className="font-mono">{provider.providerType}</span> — remove this provider before
+          publishing.
         </p>
       )}
 
       {editing && type?.id === CUSTOM_TYPE.id ? (
-        <div className="px-5 pb-5">
+        <div className="border-t border-border px-5 py-5">
           <CustomProviderForm
             preset={provider.preset ?? 'other'}
             provider={provider}
             existing={[]}
             onDone={() => setEditing(null)}
+            onCancel={() => setEditing(null)}
           />
         </div>
       ) : editing && type ? (
@@ -742,8 +807,8 @@ function ProviderCard({
           <ModelFamilies provider={provider} type={type} usage={usage} />
           {type && !ready && (
             <div className="mx-5 mb-4 flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-control border border-warn/30 bg-tint-warn/50 px-3 py-2.5 text-[13px]">
-              <span className="font-semibold text-warn">No credential.</span>
-              <span className="text-muted-fg">Requests routed here fail with 403 until one is set.</span>
+              <span className="font-semibold text-warn">Credential required.</span>
+              <span className="text-muted-fg">Requests to this provider will fail until a credential is added.</span>
               {canEdit && (
                 <Button size="sm" className="ml-auto" disabled={busy} onClick={() => setEditing('credential')}>
                   Add credential
@@ -757,16 +822,6 @@ function ProviderCard({
   )
 }
 
-/**
- * The enabled models by family -- "Opus  5.5 · 5 · 4.8" -- with the ones
- * routing sends traffic to picked out in emerald and tagged with the lists
- * naming them (or "classifier"). Everything enabled is listed; routing only decides the
- * emphasis. The full id is each version's tooltip.
- *
- * In catalog order -- newest first -- rather than the order they were enabled
- * in, which after an import or a few edits is no order a reader can use. A
- * model the catalog does not list goes last.
- */
 function ModelFamilies({
   provider,
   type,
@@ -778,7 +833,9 @@ function ModelFamilies({
 }) {
   if (provider.models.length === 0) {
     return (
-      <p className="px-5 pb-4 text-sm text-muted-fg">No models enabled. A provider serving none is never chosen.</p>
+      <p className="px-5 pb-4 text-sm text-muted-fg">
+        No models enabled — enable at least one model so this provider can serve requests.
+      </p>
     )
   }
   const rank = (id: string) => {
@@ -812,10 +869,10 @@ function ModelFamilies({
                       key={tag}
                       title={
                         tag === 'classifier'
-                          ? 'The routing classifier'
+                          ? 'Used as signal classifier'
                           : tag === 'default'
-                            ? "In routing's default list"
-                            : `In routing's ${tag}`
+                            ? 'In default fallback models'
+                            : `Used in routing ${tag}`
                       }
                       className="rounded-tag bg-tint-success px-1 font-sans text-[10.5px] font-semibold text-primary"
                     >
@@ -832,16 +889,6 @@ function ModelFamilies({
   )
 }
 
-/**
- * Everything about one provider in one form: name, region, models, and the
- * credential. Not the type -- the models, the credential kind and the region
- * all depend on it, so a different type is a different provider.
- *
- * The credential is still sealed and never read back: the block shows that one
- * is set, what kind and when, and offers Replace. Save sends the provider and
- * then, if new credential fields were filled, the credential -- two requests,
- * so a refused credential says the provider itself was saved.
- */
 function EditProvider({
   provider,
   type,
@@ -892,7 +939,7 @@ function EditProvider({
       try {
         await config.setCredential(provider.id, credential)
       } catch (err) {
-        throw new Error(`The provider was saved, but the credential was not: ${(err as Error).message}`, {
+        throw new Error(`Saved provider settings, but could not save credential: ${(err as Error).message}`, {
           cause: err,
         })
       }
@@ -901,28 +948,31 @@ function EditProvider({
   }
 
   const credentialLine = provider.credentialSet
-    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'}` +
-      (provider.credentialSetAt ? ` · set ${shortDate(provider.credentialSetAt)}` : '') +
-      ` · sealed under key v${provider.credentialKeyVersion}`
+    ? `${provider.credentialKind ? KIND_LABEL[provider.credentialKind] : 'Credential'} saved` +
+      (provider.credentialSetAt ? ` on ${shortDate(provider.credentialSetAt)}` : '')
     : type.allow_client_credential
-      ? "Optional. Without one, callers' own subscription credentials are forwarded."
-      : 'Required before this provider can serve traffic. Sealed when saved and never shown again.'
+      ? "Optional — without one, callers' own subscription logins are forwarded."
+      : 'Required before this provider can serve requests. Encrypted on save and never shown again.'
 
   return (
-    <form onSubmit={submit} className="border-t border-border">
+    <form onSubmit={submit} autoComplete="off" className="border-t border-border">
       <div className="flex flex-col gap-5 px-5 py-5">
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label="Name" hint="Renaming changes every model id it serves, and the routing lists naming them.">
-            <Input name="providerKey" defaultValue={provider.providerKey} required />
+          <Field
+            label="Provider prefix"
+            hint="Renaming updates every model ID it serves and any routing rules referencing them."
+          >
+            <Input {...NO_AUTOFILL_PROPS} name="providerKey" defaultValue={provider.providerKey} required />
           </Field>
           {type.transport === 'bedrock' && (
-            <Field label="Region">
-              <Input name="region" defaultValue={provider.region ?? ''} required />
+            <Field label="AWS region">
+              <Input {...NO_AUTOFILL_PROPS} name="region" defaultValue={provider.region ?? ''} required />
             </Field>
           )}
           {type.endpoint_example && (
-            <Field label="Resource address" hint="The resource's address alone, with no path.">
+            <Field label="Resource endpoint" hint="Base resource URL without a path.">
               <Input
+                {...NO_AUTOFILL_PROPS}
                 name="endpoint"
                 defaultValue={provider.endpoint ?? ''}
                 placeholder={type.endpoint_example}
@@ -932,7 +982,7 @@ function EditProvider({
           )}
         </div>
 
-        <Field label={`Models · ${models.length} of ${type.models.length}`}>
+        <Field label={`Enabled models (${models.length} of ${type.models.length})`}>
           <ModelPicker type={type} selected={models} onChange={setModels} disabled={busy} />
         </Field>
         {type.custom_upstream_ids && (
@@ -984,106 +1034,195 @@ function EditProvider({
 }
 
 const FALLBACKS: ReadonlyArray<{ value: BareAliasFallback; label: string }> = [
-  { value: 'none', label: 'Never' },
-  { value: 'same_billing', label: 'Same billing' },
+  { value: 'none', label: 'Off' },
+  { value: 'same_billing', label: 'Same billing type' },
   { value: 'any', label: 'Any provider' },
 ]
 
+function fallbackLabel(value: BareAliasFallback): string {
+  return FALLBACKS.find((f) => f.value === value)?.label ?? value
+}
+
 /**
- * Bare model names, and whether one may fall over to a second provider.
- *
- * A client asking for `claude-opus-5` rather than `anthropic/claude-opus-5`
- * reaches the first provider, top to bottom, with it enabled. The policy says
- * what happens when that one answers 429, 529 or 503, or cannot be reached. The
- * resulting table is under it, computed by the gateway.
+ * Lazily computes the resolved bare-alias table through the deduplicated
+ * `validateDraft()` cache only while the user has the preview open.
  */
-/**
- * The bare-name table the gateway's compiler would generate from the draft:
- * which provider each bare model name reaches, and what it falls to.
- *
- * Only the gateway can compute it -- it comes from the enabled models, the
- * providers' order and the catalog -- so this asks for a dry run whenever the
- * draft changes and keeps the table from the last one accepted. A refusal
- * keeps the previous table rather than blanking it, as the Routing page's rank
- * prices do: the draft is often invalid for a moment while it is being edited.
- */
-function useAliasTable(draft: Draft): AliasReport[] | null {
+function useAliasPreview(enabled: boolean): { aliases: AliasReport[] | null; loading: boolean } {
+  const { draft, validateDraft } = useConfig()
   const [aliases, setAliases] = useState<AliasReport[] | null>(null)
-  const key = JSON.stringify(draft.compiled)
+  const [loading, setLoading] = useState(false)
+  const key = draft ? JSON.stringify(draft.compiled) : ''
+
   useEffect(() => {
+    if (!enabled || !draft) return
     let live = true
-    config
-      .validate()
+    setLoading(true)
+    validateDraft()
       .then((report) => {
-        if (live && report.ok) setAliases(report.aliases)
+        if (live && report?.ok) setAliases(report.aliases)
       })
-      .catch(() => {})
+      .finally(() => {
+        if (live) setLoading(false)
+      })
     return () => {
       live = false
     }
-  }, [key])
-  return aliases
+  }, [enabled, key, draft, validateDraft])
+
+  return { aliases, loading }
 }
 
-function BareNames({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
+/**
+ * Compact, collapsed-by-default disclosure for unprefixed model ID resolution
+ * and cross-provider failover.
+ */
+function UnprefixedModelFallback({ draft, canEdit }: { draft: Draft; canEdit: boolean }) {
   const { run, busy } = useMutate()
-  const aliases = draft.rows.aliases
-  const table = useAliasTable(draft)
+  const [open, setOpen] = useState(false)
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [search, setSearch] = useState('')
+  const { aliases: table, loading } = useAliasPreview(open && previewOpen)
+  const handWritten = draft.rows.aliases
+
+  const filteredTable = useMemo(() => {
+    if (!table) return []
+    const q = search.trim().toLowerCase()
+    return q
+      ? table.filter((a) => a.id.toLowerCase().includes(q) || a.options.some((opt) => opt.toLowerCase().includes(q)))
+      : table
+  }, [table, search])
+
   return (
     <Card>
-      <CardHeader>
-        <CardTitle>Bare model names</CardTitle>
-        <CardDescription>
-          A bare name such as <span className="font-mono">claude-opus-5</span> reaches the first provider above that
-          enables it. When that one is rate limited, overloaded or unreachable, it may fall over to another that enables
-          the same model. Same billing never moves a subscription's traffic onto metered credit.
-        </CardDescription>
-      </CardHeader>
-      <CardBody className="flex flex-col gap-4">
-        <Seg
-          tone="primary"
-          options={FALLBACKS}
-          value={draft.rows.bareAliasFallback}
-          onChange={(value) => {
-            if (canEdit && !busy) void run(() => config.setBareAliasFallback(value))
-          }}
-        />
-        {table && table.length > 0 && (
-          <div className="flex flex-col gap-1.5">
-            <div className="text-xs text-muted-fg">
-              Who answers each bare name. The first option serves; the next only on a 429, 529, 503 or an unreachable
-              upstream.
-            </div>
-            {table.map((alias) => (
-              <div key={alias.id} className="flex flex-wrap items-center gap-2">
-                <span className="min-w-44 font-mono text-sm">{alias.id}</span>
-                <span className="text-muted-fg">→</span>
-                {alias.options.map((option, i) => (
-                  <span key={option} className="flex items-center gap-1">
-                    <span className="font-mono text-xs">{option}</span>
-                    {i > 0 && alias.fallback && <Badge tone="primary">fallback: {alias.fallback}</Badge>}
-                    {i === 0 && alias.source === 'hand_written' && <Badge tone="warn">hand-written</Badge>}
-                  </span>
-                ))}
-              </div>
-            ))}
-          </div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full flex-wrap items-center gap-2.5 px-5 py-3.5 text-left transition-colors hover:bg-muted/30"
+      >
+        {open ? (
+          <ChevronDown size={15} className="shrink-0 text-muted-fg" aria-hidden />
+        ) : (
+          <ChevronRight size={15} className="shrink-0 text-muted-fg" aria-hidden />
         )}
-        {aliases.length > 0 && (
-          <div className="flex flex-col gap-2">
-            <div className="text-xs text-muted-fg">
-              Written by hand in an imported document, and taken as written. These forms do not edit them.
-            </div>
-            {aliases.map((alias) => (
-              <div key={alias.id} className="flex flex-wrap items-center gap-2 text-sm">
-                <span className="font-mono">{alias.aliasId}</span>
-                <span className="text-muted-fg">→</span>
-                <span className="font-mono text-xs">{alias.options.map((o) => o.model).join(', ')}</span>
-              </div>
-            ))}
+        <span className="text-[13.5px] font-semibold text-fg">Unprefixed model fallback</span>
+        <Badge tone={draft.rows.bareAliasFallback === 'none' ? 'muted' : 'primary'}>
+          {fallbackLabel(draft.rows.bareAliasFallback)}
+        </Badge>
+        {handWritten.length > 0 && <Badge>{handWritten.length} custom</Badge>}
+        <span className="hidden text-[12.5px] text-muted-fg sm:inline">
+          How model IDs without a <span className="font-mono">provider/</span> prefix resolve and fail over
+        </span>
+        <span className="ml-auto text-[12.5px] font-medium text-muted-fg">{open ? 'Hide' : 'Configure'}</span>
+      </button>
+
+      {open && (
+        <CardBody className="flex flex-col gap-4 border-t border-border pt-4">
+          <p className="text-[13px] text-muted-fg">
+            An unprefixed model ID such as <span className="font-mono">claude-sonnet-5</span> routes to the
+            highest-priority provider above (#1, #2, …) that enables it. When that provider is rate-limited or
+            unavailable, choose whether requests can fall back to lower-priority providers with the same model.{' '}
+            <strong className="font-medium text-fg">Same billing type</strong> keeps subscription traffic off
+            pay-as-you-go API keys.
+          </p>
+
+          <div>
+            <Seg
+              tone="primary"
+              options={FALLBACKS}
+              value={draft.rows.bareAliasFallback}
+              onChange={(value) => {
+                if (canEdit && !busy) void run(() => config.setBareAliasFallback(value))
+              }}
+            />
           </div>
-        )}
-      </CardBody>
+
+          <div className="flex flex-col gap-2.5">
+            <button
+              type="button"
+              aria-expanded={previewOpen}
+              onClick={() => setPreviewOpen((v) => !v)}
+              className="inline-flex w-fit items-center gap-1.5 text-[12.5px] font-medium text-muted-fg transition-colors hover:text-fg"
+            >
+              {previewOpen ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+              {previewOpen ? 'Hide resolved model map' : 'Preview resolved model map'}
+              {table && <span className="text-xs text-muted-fg">({table.length} models)</span>}
+            </button>
+
+            {previewOpen && (
+              <div className="flex flex-col gap-2">
+                {table && table.length > 6 && (
+                  <Input
+                    {...NO_AUTOFILL_PROPS}
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="Filter resolved models or providers…"
+                    className="h-8 max-w-xs text-[13px]"
+                  />
+                )}
+                {loading && !table ? (
+                  <p className="text-xs text-muted-fg">Computing resolved model map…</p>
+                ) : table && table.length > 0 ? (
+                  <div className="max-h-64 overflow-y-auto rounded-control border border-border">
+                    <table className="w-full text-left text-[12.5px]">
+                      <thead className="sticky top-0 bg-surface text-[11.5px] text-muted-fg">
+                        <tr className="border-b border-border">
+                          <th className="px-3 py-1.5 font-medium">Unprefixed model</th>
+                          <th className="px-3 py-1.5 font-medium">Primary provider</th>
+                          <th className="px-3 py-1.5 font-medium">Fallbacks</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredTable.map((alias) => {
+                          const [primary, ...rest] = alias.options
+                          return (
+                            <tr key={alias.id} className="border-b border-border last:border-b-0">
+                              <td className="px-3 py-1.5 font-mono text-fg">{alias.id}</td>
+                              <td className="px-3 py-1.5 font-mono text-fg">
+                                <span className="inline-flex items-center gap-1.5">
+                                  {primary ?? '—'}
+                                  {alias.source === 'hand_written' && <Badge tone="warn">custom</Badge>}
+                                </span>
+                              </td>
+                              <td className="px-3 py-1.5 font-mono text-muted-fg">
+                                {rest.length > 0 ? rest.join(', ') : '—'}
+                              </td>
+                            </tr>
+                          )
+                        })}
+                        {filteredTable.length === 0 && (
+                          <tr>
+                            <td colSpan={3} className="px-3 py-3 text-center text-xs text-muted-fg">
+                              No models match &ldquo;{search}&rdquo;.
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-fg">
+                    Fix draft validation issues or enable models above to preview resolved aliases.
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+
+          {handWritten.length > 0 && (
+            <div className="flex flex-col gap-1.5 rounded-control border border-border bg-muted/20 px-3 py-2.5">
+              <div className="text-xs font-medium text-fg">Custom aliases from imported config</div>
+              {handWritten.map((alias) => (
+                <div key={alias.id} className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-mono text-fg">{alias.aliasId}</span>
+                  <span className="text-muted-fg">→</span>
+                  <span className="font-mono text-muted-fg">{alias.options.map((o) => o.model).join(', ')}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardBody>
+      )}
     </Card>
   )
 }

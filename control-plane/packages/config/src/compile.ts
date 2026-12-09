@@ -23,6 +23,7 @@
  */
 import {
   CUSTOM_PROVIDER_TYPE,
+  effectiveClassifier,
   type AliasRow,
   type ConfigRows,
   type ModelRow,
@@ -132,41 +133,35 @@ export function compile(rows: ConfigRows): CompiledConfig {
       lists.use_subscription_models_first = routing.useSubscriptionModelsFirst
     }
     compiled.routing = lists
+  }
 
-    // A sibling section rather than part of `routing:`, matching the Rust
-    // document. It lives on the same row because an organization has at most
-    // one and it is edited on the same screen.
-    if (routing.classifierModel) {
-      const classifier: Record<string, unknown> = {
-        model: routing.classifierModel,
-        timeout_ms: routing.classifierTimeoutMs,
-      }
-      // Omitted at its default, as the gateway reads an absent kind.
-      if (routing.classifierKind === 'decision') classifier.kind = 'decision'
-      // Omitted when null, which is the gateway's own default -- and the
-      // gateway drops one equal to the default too, so "modified from
-      // default" is a null test on the row and nothing else.
-      if (routing.classifierSystemPrompt !== null) {
-        classifier.system_prompt = routing.classifierSystemPrompt
-      }
-      if (routing.classifierUserTemplate !== null) {
-        classifier.user_template = routing.classifierUserTemplate
-      }
-      // Re-runs are always on. Only the numbers the organization changed are
-      // written; the gateway fills in its own for the rest, so an untouched
-      // row follows the gateway's defaults if they move.
-      const recheck: Record<string, number> = {}
-      if (routing.classifierRecheckEvery !== null) recheck.every = routing.classifierRecheckEvery
-      if (routing.classifierRecheckMax !== null) recheck.max = routing.classifierRecheckMax
-      if (Object.keys(recheck).length > 0) classifier.recheck = recheck
-      compiled.classifier = classifier
+  // Top-level sibling sections (`classifier:` and `signals:`), independent of
+  // `routing:` so an organization can configure and publish signals + a
+  // classifier before turning on live auto-routing.
+  const classifierRow = effectiveClassifier(rows)
+  if (classifierRow?.model) {
+    const classifier: Record<string, unknown> = {
+      model: classifierRow.model,
+      timeout_ms: classifierRow.timeoutMs,
     }
+    if (classifierRow.kind === 'decision') classifier.kind = 'decision'
+    if (classifierRow.systemPrompt !== null) {
+      classifier.system_prompt = classifierRow.systemPrompt
+    }
+    if (classifierRow.userTemplate !== null) {
+      classifier.user_template = classifierRow.userTemplate
+    }
+    const recheck: Record<string, number> = {}
+    if (classifierRow.recheckEvery !== null) recheck.every = classifierRow.recheckEvery
+    if (classifierRow.recheckMax !== null) recheck.max = classifierRow.recheckMax
+    if (Object.keys(recheck).length > 0) classifier.recheck = recheck
+    compiled.classifier = classifier
+  }
 
-    // Every signal the organization has, always -- including none at all,
-    // which is an organization that deleted the seed and must not silently
-    // get it back. A list equal to the seed is dropped by the gateway's own
-    // compiler, which is the one place that knows what the seed is; copying
-    // it here to compare against would be a second definition.
+  if (routing || rows.signals.length > 0) {
+    // When routing is on, even an empty list is emitted (`[]`) so an org that
+    // deleted the seed does not silently get it back; when routing is off and
+    // no signals have been configured yet, `signals:` stays omitted.
     compiled.signals = byPosition(rows.signals).map(compileSignal)
   }
 

@@ -451,12 +451,15 @@ describe('who may', () => {
     expect(await row(owner.orgId)).toMatchObject({ provider: 'docker' })
   })
 
-  it('a member can neither see, choose, nor remove it', async () => {
-    await save(owner, { provider: 'docker' })
-    expect((await shown(member)).statusCode).toBe(403)
+  it('a member can read the setup (without secrets), but cannot choose or remove it', async () => {
+    await save(owner, modal())
+    const readRes = await shown(member)
+    expect(readRes.statusCode).toBe(200)
+    expect(readRes.json().setup).toMatchObject({ provider: 'modal', modalTokenId: TOKEN_ID, hasModalSecret: true })
+    expect(JSON.stringify(readRes.json())).not.toContain(TOKEN_SECRET)
     expect((await save(member, { provider: 'kubernetes' })).statusCode).toBe(403)
     expect((await remove(member)).statusCode).toBe(403)
-    expect(await row(owner.orgId)).toMatchObject({ provider: 'docker' })
+    expect(await row(owner.orgId)).toMatchObject({ provider: 'modal' })
   })
 
   it('another organization sees none of ours, and its changes are its own', async () => {

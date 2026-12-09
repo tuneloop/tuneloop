@@ -197,10 +197,12 @@ describe('reading', () => {
     ])
   })
 
-  it('members and other organizations reach none of it', async () => {
+  it('members can read recipe status, while only admins save or rebuild; other organizations reach none of it', async () => {
     await setup(owner.orgId, owner.userId)
     await version(owner.orgId, 'acme/web', 1)
-    expect((await shown(member)).statusCode).toBe(403)
+    const readRes = await shown(member)
+    expect(readRes.statusCode).toBe(200)
+    expect(repoOf(readRes.json(), 'acme/web')).toMatchObject({ repo: 'acme/web' })
     expect((await save(member, { repo: 'acme/web', dockerfile: DOCKERFILE, install: '' })).statusCode).toBe(403)
     expect((await again(member, 'acme/web')).statusCode).toBe(403)
     await setup(rival.orgId, rival.userId)

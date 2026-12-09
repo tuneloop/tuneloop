@@ -30,7 +30,7 @@ import {
   transient,
 } from '../benchmarks/parts'
 import { Changes, Replay, SettingsFacts, replayTail, type ReplayRun } from '../benchmarks/replay-parts'
-import { getCachedRun, setCachedRun } from './cache'
+import { deleteCachedRun, getCachedRun, setCachedRun } from './cache'
 import { LiveCalls } from './LiveCalls'
 import { RunProgress, runStatusLabel, runTone, shortLabel, shortModel } from './parts'
 
@@ -99,8 +99,11 @@ export function RunPage({
         })
         .catch((e) => {
           if (!active) return
-          if (e instanceof ApiError && e.status === 404) setMissing(true)
-          else {
+          if (e instanceof ApiError && e.status === 404) {
+            deleteCachedRun(id, studyId)
+            setR(null)
+            setMissing(true)
+          } else {
             setFailure(e as Error)
             if (transient(e)) timer = window.setTimeout(load, POLL_MS)
           }

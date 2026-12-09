@@ -139,12 +139,23 @@ export function resolveMetricScope(
 }
 
 /**
- * Read studies. A study replays sessions from everyone in its range, and its
- * pages show what each person asked, so this is the right to read every
- * session, no wider.
+ * Read studies. Every member may view the organization's studies and aggregate
+ * leaderboards; per-session prompts, patches, and replay transcripts are gated
+ * individually by `canOpenSession`.
  */
 export function canReadStudies(viewer: Viewer): boolean {
-  return canReadAllSessions(viewer)
+  return atLeast(viewer.role, 'member')
+}
+
+/** Cancel or add configs/sessions to an existing study: its creator, or an admin. */
+export function canManageStudy(viewer: Viewer, study: { createdBy: string }): boolean {
+  return canEditConfig(viewer) || study.createdBy === viewer.userId
+}
+
+/** Whose sessions a viewer below admin may open; null for one who opens every session. */
+export function sessionVisibilityOf(viewer: Viewer): { userId: string; teamId: string | null } | null {
+  if (canReadAllSessions(viewer)) return null
+  return { userId: viewer.userId, teamId: isTeamLead(viewer) ? viewer.teamId! : null }
 }
 
 /** Edit providers, models, routing, and publish. */
