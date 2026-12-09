@@ -687,13 +687,17 @@ class Antigravity:
         self, model: str, *, effort: str | None, session: str | None, limit: int, cwd: str, name: str = ""
     ) -> str:
         q = shlex.quote
+        sync = (
+            f'if [ "${{HOME:-/root}}" != /root ] && [ -d {GEMINI_CONFIG} ]; then '
+            f'mkdir -p "$HOME/.gemini" && cp -rf {GEMINI_CONFIG}/. "$HOME/.gemini/"; fi && '
+        )
         feed = (
             "python3 -c 'import json,sys; "
             'print(json.dumps({"event":"user","message":{"content":open(sys.argv[1]).read()}}))\' '
             f"{MESSAGE}"
         )
         return _reaped(
-            f"cd {q(cwd)} && {feed} | {_timed(limit, name)}agy "
+            f"{sync}cd {q(cwd)} && {feed} | {_timed(limit, name)}agy "
             "--input-format stream-json --output-format stream-json "
             "--dangerously-skip-permissions --disable-slash-commands "
             f"--settings {self._dir()}/settings.json "

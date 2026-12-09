@@ -418,6 +418,8 @@ def test_antigravity_command_streams_message_as_ndjson_resumes_conversation_and_
     first = AGY.command(
         "bedrock/claude-opus-5-5", effort="high", session=None, limit=1800, cwd="/Users/dev/app", name="cell_1"
     )
+    assert 'if [ "${HOME:-/root}" != /root ] && [ -d /root/.gemini ]; then ' in first
+    assert 'cp -rf /root/.gemini/. "$HOME/.gemini/"' in first
     assert "--input-format stream-json --output-format stream-json" in first
     assert "--dangerously-skip-permissions" in first
     assert "--settings /tr/agy/settings.json" in first
@@ -557,6 +559,8 @@ def test_antigravity_hook_rewrites_commands_and_stand_in_reads_and_cleans_result
         assert "pod-1 Running" in post_cmd["overwriteResult"]
 
         # 3. Missing outside file read_file playback + clean PostToolUse overwriteResult
+        #    When len(rows) == asked (2 == 2), omit `of N` so a partial read doesn't claim EOF;
+        #    when len(rows) < asked (2 < 10), include `of 2` since EOF was reached.
         missing = str(tmp_path / "outside.txt")
         decisions["/read"] = lambda b: {"decision": "respond", "text": "alpha\nbeta\n"}
         read_ev = {
@@ -567,7 +571,16 @@ def test_antigravity_hook_rewrites_commands_and_stand_in_reads_and_cleans_result
         pre_read = run_hook(read_ev)
         assert pre_read["decision"] == "allow" and pre_read["overwrite"]["Path"] != missing
         post_read = run_hook({**read_ev, "hookEventName": "PostToolUse"}, "after")
-        assert "1: alpha\n2: beta" in post_read["overwriteResult"]
+        assert post_read["overwriteResult"] == "Showing lines 1-2\n1: alpha\n2: beta"
+
+        eof_ev = {
+            "hookEventName": "PreToolUse",
+            "cwd": str(tmp_path),
+            "toolCall": {"id": "c3", "name": "read_file", "args": {"Path": missing, "StartLine": 1, "EndLine": 10}},
+        }
+        run_hook(eof_ev)
+        post_eof = run_hook({**eof_ev, "hookEventName": "PostToolUse"}, "after")
+        assert post_eof["overwriteResult"] == "Showing lines 1-2 of 2\n1: alpha\n2: beta"
     finally:
         srv.shutdown()
 
@@ -589,6 +602,8 @@ def test_antigravity_tools_instructions_and_relay_paths_are_recognized():
     # Antigravity read_file numbered lines and edit_file / write_file simulation
     lines, total = session.numbered_lines("Showing lines 1-2 of 5\n1: first\n2: second\n", "antigravity")
     assert (lines, total) == ([(1, "first"), (2, "second")], 5)
+    lines_no_total, total_none = session.numbered_lines("Showing lines 1-2\n1: first\n2: second\n", "antigravity")
+    assert (lines_no_total, total_none) == ([(1, "first"), (2, "second")], None)
 
     write_call = session.Call(
         "1", "write_file", "file_write", {"Path": "/r/a.txt", "Content": "hello world"}, "", False, 0, None, 0
@@ -632,7 +647,7 @@ def test_antigravity_tools_instructions_and_relay_paths_are_recognized():
         "systemInstruction": {
             "parts": [
                 {
-                    "text": "<user_rules>\nThe following are user-defined rules:\n<RULE[user_global]>\nAlways use worktrees.\n</RULE[user_global]>\n</user_rules>"
+                    "text": "<user_rules>\nThe following are user-defined rules:\n<RULE[user_global]>\nAlways use worktrees.\n</RULE[user_global]>\n<RULE[style]>\nPrefer terse diffs.\n</RULE[style]>\n</user_rules>"
                 }
             ]
         },
@@ -641,8 +656,13 @@ def test_antigravity_tools_instructions_and_relay_paths_are_recognized():
     found = instructions.of(gemini_body)
     assert found == [
         {
-            "path": f"{harness.GEMINI_CONFIG}/config/rules/user_global.md",
+            "path": f"{harness.GEMINI_CONFIG}/GEMINI.md",
             "kind": "antigravity_user",
             "text": "Always use worktrees.\n",
-        }
+        },
+        {
+            "path": f"{harness.GEMINI_CONFIG}/config/rules/style.md",
+            "kind": "antigravity_user",
+            "text": "Prefer terse diffs.\n",
+        },
     ]

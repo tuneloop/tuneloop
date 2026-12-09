@@ -20,7 +20,7 @@ _TRAILING = re.compile(r"[ \t]+\n")
 _NUMBERED = re.compile(r"^\s*(\d+)(?:\t|→)(.*)$")
 _OPENCODE_LINE = re.compile(r"^(\d+): ?(.*)$")
 _OPENCODE_END = re.compile(r"\(End of file - total (\d+) lines\)")
-_AGY_HEADER = re.compile(r"^Showing lines \d+-\d+ of (\d+)\b")
+_AGY_HEADER = re.compile(r"^Showing lines \d+-\d+(?: of (\d+))?\b")
 # A Fernet token: version byte 0x80 and then a timestamp, in base64.
 _ENCRYPTED = "gAAAAA"
 
@@ -231,7 +231,7 @@ def numbered_lines(text: str, source: str) -> tuple[list[tuple[int, str]], int |
     elif source == "antigravity" or _AGY_HEADER.match(text):
         rows = text.rstrip("\n").split("\n")
         if rows and (m := _AGY_HEADER.match(rows[0])):
-            total = int(m.group(1))
+            total = int(m.group(1)) if m.group(1) else None
             rows = rows[1:]
         pattern = _OPENCODE_LINE
     else:

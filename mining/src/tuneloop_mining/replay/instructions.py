@@ -100,7 +100,11 @@ def of(body) -> list[dict]:
         out, seen = [], set()
         for m in _AGY_RULE.finditer(block.group(1)):
             safe = re.sub(r"[^A-Za-z0-9_.-]", "_", m.group(1).strip()) or "rule"
-            path = f"{harness.GEMINI_CONFIG}/config/rules/{safe}.md"
+            path = (
+                f"{harness.GEMINI_CONFIG}/GEMINI.md"
+                if safe == "user_global"
+                else f"{harness.GEMINI_CONFIG}/config/rules/{safe}.md"
+            )
             content = m.group(2).strip()
             if path not in seen and content:
                 seen.add(path)
@@ -108,6 +112,10 @@ def of(body) -> list[dict]:
         if out:
             return out
     return []
+
+
+def _always_on_rule(text: str) -> str:
+    return text if text.lstrip().startswith("---\n") else f"---\ntrigger: always_on\n---\n\n{text}"
 
 
 def placed(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
@@ -124,11 +132,16 @@ def placed(task: task_mod.ReplayTask, read, home: str | None) -> dict[str, str]:
                 continue
             path = f"{harness.CLAUDE_CONFIG}/{path[len(own) :]}"
         elif f.get("kind") == "antigravity_user":
+            gemini = f"{home}/.gemini" if home else harness.GEMINI_CONFIG
             base = os.path.basename(path) or "rule.md"
-            path = f"{harness.GEMINI_CONFIG}/config/rules/{base}"
+            is_global = base in ("GEMINI.md", "user_global.md")
+            path = f"{gemini}/GEMINI.md" if is_global else f"{gemini}/config/rules/{base}"
         data = read(f["blob"]) if f.get("blob") else None
         if path and path not in out and data is not None:
-            out[path] = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+            text = data.decode("utf-8", "replace") if isinstance(data, bytes) else data
+            if f.get("kind") == "antigravity_user" and os.path.basename(path) != "GEMINI.md":
+                text = _always_on_rule(text)
+            out[path] = text
     return out
 
 

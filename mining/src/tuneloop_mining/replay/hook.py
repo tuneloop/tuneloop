@@ -320,11 +320,9 @@ def _agy_pre(event: dict, tool_call: dict) -> dict:
             rows = text.splitlines()
             last = first + max(0, len(rows) - 1)
             numbered = "\n".join(f"{first + idx}: {row}" for idx, row in enumerate(rows))
-            formatted = (
-                f"Showing lines {first}-{last} of {last}\n{numbered}"
-                if rows
-                else f"Showing lines {first}-{first} of 0\n"
-            )
+            asked = limit if limit is not None else 800
+            header = f"Showing lines {first}-{last}" + (f" of {last}" if len(rows) < asked else "")
+            formatted = f"{header}\n{numbered}" if rows else f"Showing lines {first}-{first} of 0\n"
             with open(_agy_stash_path(call_id), "w") as f:
                 json.dump({"shown": shown, "result": formatted}, f)
             return {"decision": "allow", "overwrite": {path_key: shown}}
