@@ -5,7 +5,8 @@
  * `fmt.ts`, for sides rather than models.
  */
 import type { Harness } from '@/lib/api'
-import { HARNESS_LABEL } from '@/lib/harnesses'
+// Relative, not `@/`: the unit tests import this module without the app's aliases.
+import { HARNESS_LABEL } from '../../lib/harnesses'
 
 export { HARNESS_LABEL }
 
