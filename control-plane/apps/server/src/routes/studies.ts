@@ -33,9 +33,11 @@
  *   null until a prep makes one. `…/reference/patches/:n` is the nth patch
  *   as text, read when the session's prep names it.
  *
- * Making and cancelling need `canEditConfig`, as a routing draft does: a study
- * is routing that runs on the organization's providers and bills to it.
- * Reading needs `canReadStudies`: a study replays everyone's sessions.
+ * Any signed-in role (`canReadStudies`) can view studies and create studies
+ * scoped to the sessions they may open (with a lower run cap and `force`
+ * restricted to `canEditConfig`). Cancelling or adding to a study requires
+ * `canManageStudy` (its creator or an admin), and per-session prompts, patches,
+ * and replay transcripts respect `canOpenSession`.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { z } from 'zod'
@@ -47,6 +49,7 @@ import {
   StudyRefused,
   addStudyConfigs,
   addStudySessions,
+  canEditConfig,
   canManageStudy,
   canReadStudies,
   cancelStudy,
@@ -182,6 +185,9 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
     const body = parseOr400(createSchema, request.body, reply)
     if (!body) return
+    if (body.force && !canEditConfig(v)) {
+      return reply.code(403).send({ error: 'only owners and admins can disable run reuse' })
+    }
     try {
       const study = await createStudy(deps.db, deps.validator, {
         orgId: v.orgId,

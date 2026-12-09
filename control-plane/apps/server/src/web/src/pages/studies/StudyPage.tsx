@@ -606,13 +606,13 @@ export function StudyPage({
                           </td>
                         ) : null}
                         {showPrepCol ? (
-                          <td className={td} title={s.prepError ?? undefined}>
+                          <td className={td} title={s.openable !== false ? (s.prepError ?? undefined) : undefined}>
                             <Pill tone={runTone(s.prep)}>{prepStatusLabel(s.prep)}</Pill>
                             {s.prepProgress ? <PrepProgress progress={s.prepProgress} /> : null}
                           </td>
                         ) : null}
                         <td className={td}>
-                          <ReferenceMark reference={s.reference} />
+                          <ReferenceMark reference={s.reference} openable={s.openable !== false} />
                         </td>
                         {study.configs.map((c) => {
                           const run = s.runs[c.id]
@@ -696,19 +696,30 @@ export function StudyPage({
   )
 }
 
-function ReferenceMark({ reference: ref }: { reference: Study['sessions'][number]['reference'] }) {
+function ReferenceMark({
+  reference: ref,
+  openable = true,
+}: {
+  reference: Study['sessions'][number]['reference']
+  openable?: boolean
+}) {
   if (!ref) return <span className="text-subtle">—</span>
   const summary = ref.empty
     ? 'No file changes'
     : plural(ref.files, 'file') + (ref.checkouts > 1 ? ` (${ref.checkouts} branches)` : '')
   if (!ref.flags.length) {
     return (
-      <span className="whitespace-nowrap text-[12.5px] text-muted-fg" title={ref.empty ?? undefined}>
+      <span
+        className="whitespace-nowrap text-[12.5px] text-muted-fg"
+        title={openable ? (ref.empty ?? undefined) : undefined}
+      >
         {summary}
       </span>
     )
   }
-  const flagSummary = ref.flags.map((f) => `${flagName(f.kind)}: ${f.why}`).join('\n')
+  const flagSummary = openable
+    ? ref.flags.map((f) => (f.why ? `${flagName(f.kind)}: ${f.why}` : flagName(f.kind))).join('\n')
+    : undefined
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       <span className="whitespace-nowrap text-[12.5px] text-muted-fg">{summary}</span>

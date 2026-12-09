@@ -147,22 +147,25 @@ def _pick_sql(scope: dict | None) -> tuple[str, dict]:
     join = ""
     pred = ""
     extra: dict = {}
-    user_id = scope.get("userId") if isinstance(scope, dict) else None
-    team_id = scope.get("teamId") if isinstance(scope, dict) else None
-    if isinstance(user_id, str) and user_id:
-        join = "left join api_keys k on k.org_id = s.org_id and k.id = s.key_id "
-        extra["scope_user"] = user_id
-        if isinstance(team_id, str) and team_id:
-            extra["scope_team"] = team_id
-            pred = (
-                "and (coalesce(k.user_id = %(scope_user)s, false) or exists ("
-                "select 1 from team_memberships stm "
-                "where stm.org_id = k.org_id and stm.user_id = k.user_id and stm.team_id = %(scope_team)s "
-                "and (stm.valid_from is null or stm.valid_from <= s.started_at) "
-                "and (stm.valid_to is null or stm.valid_to > s.started_at))) "
-            )
+    if scope is not None:
+        user_id = scope.get("userId") if isinstance(scope, dict) else None
+        team_id = scope.get("teamId") if isinstance(scope, dict) else None
+        if not isinstance(user_id, str) or not user_id.strip():
+            pred = "and false "
         else:
-            pred = "and coalesce(k.user_id = %(scope_user)s, false) "
+            join = "left join api_keys k on k.org_id = s.org_id and k.id = s.key_id "
+            extra["scope_user"] = user_id
+            if isinstance(team_id, str) and team_id.strip():
+                extra["scope_team"] = team_id
+                pred = (
+                    "and (coalesce(k.user_id = %(scope_user)s, false) or exists ("
+                    "select 1 from team_memberships stm "
+                    "where stm.org_id = k.org_id and stm.user_id = k.user_id and stm.team_id = %(scope_team)s "
+                    "and (stm.valid_from is null or stm.valid_from <= s.started_at) "
+                    "and (stm.valid_to is null or stm.valid_to > s.started_at))) "
+                )
+            else:
+                pred = "and coalesce(k.user_id = %(scope_user)s, false) "
     sql = (
         "insert into study_sessions (org_id, study_id, session_id) "
         "select %(org)s, %(id)s, m.session_id "

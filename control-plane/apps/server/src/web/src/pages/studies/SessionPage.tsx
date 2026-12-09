@@ -90,6 +90,7 @@ export function SessionPage({
   }
 
   const bySignals = isSignalStudy(study)
+  const canOpen = s.openable !== false
 
   return (
     <div className="flex flex-col gap-6">
@@ -97,9 +98,13 @@ export function SessionPage({
         <PageHead
           trail={trail}
           title={
-            <span className="line-clamp-2" title={s.firstPrompt ?? undefined}>
-              {s.title || s.sessionId}
-            </span>
+            canOpen ? (
+              <span className="line-clamp-2" title={s.firstPrompt ?? undefined}>
+                {s.title || s.sessionId}
+              </span>
+            ) : (
+              <span className="italic text-muted-fg">Teammate session</span>
+            )
           }
           chips={error && transient(error) ? <Reconnecting /> : null}
           facts={[
@@ -114,26 +119,39 @@ export function SessionPage({
             `Prep: ${prepStatusLabel(s.prep)}`,
           ]}
           actions={
-            <SessionLink id={s.sessionId} className="text-[13px] font-medium">
-              View original session →
-            </SessionLink>
+            canOpen ? (
+              <SessionLink id={s.sessionId} className="text-[13px] font-medium">
+                View original session →
+              </SessionLink>
+            ) : null
           }
         />
-        <OnThisPage
-          sections={[
-            ['bmRuns', 'Runs'],
-            ['bmReference', 'Original changes'],
-          ]}
-        />
+        {canOpen ? (
+          <OnThisPage
+            sections={[
+              ['bmRuns', 'Runs'],
+              ['bmReference', 'Original changes'],
+            ]}
+          />
+        ) : null}
       </div>
 
-      {s.prepError ? <Alert>Session preparation failed: {s.prepError}</Alert> : null}
+      {!canOpen ? (
+        <Alert tone="info">
+          Prompts, original file diffs, and replay transcripts for this session are only visible to its owner, their
+          team lead, or an organization admin. Aggregate run scores and costs remain visible below.
+        </Alert>
+      ) : null}
+
+      {canOpen && s.prepError ? <Alert>Session preparation failed: {s.prepError}</Alert> : null}
 
       <Card id="bmRuns" className="scroll-mt-4 overflow-hidden">
         <CardHeader>
           <CardTitle className="text-[16px]">Runs</CardTitle>
           <CardDescription>
-            Baseline first · click any row to inspect its rubric grade, pairwise comparisons, replay timeline, and diff
+            {canOpen
+              ? 'Baseline first · click any row to inspect its rubric grade, pairwise comparisons, replay timeline, and diff'
+              : 'Baseline first · scores, durations, and spend across each configuration'}
           </CardDescription>
         </CardHeader>
         <div className="overflow-x-auto">
@@ -153,11 +171,15 @@ export function SessionPage({
               {study.configs.map((c, i) => {
                 const run = s.runs[c.id]
                 const evalCost = run ? run.costs.support + run.costs.grade : null
+                const clickable = Boolean(canOpen && run)
                 return (
                   <tr
                     key={c.id}
-                    className={cn('align-top [&:last-child>td]:border-b-0', run && 'cursor-pointer hover:bg-muted')}
-                    onClick={run ? () => onRun(run.id) : undefined}
+                    className={cn(
+                      'align-top [&:last-child>td]:border-b-0',
+                      clickable && 'cursor-pointer hover:bg-muted',
+                    )}
+                    onClick={clickable ? () => onRun(run!.id) : undefined}
                   >
                     <td className={td}>
                       <div className="flex flex-wrap items-center gap-1.5">
@@ -188,7 +210,7 @@ export function SessionPage({
                     <td className={cn(td, 'max-w-[420px] text-[12.5px]', run?.status === 'error' && 'text-danger')}>
                       {run?.progress ? (
                         <RunProgress progress={run.progress} />
-                      ) : run?.reason ? (
+                      ) : canOpen && run?.reason ? (
                         run.reason
                       ) : (
                         <span className="text-subtle">—</span>
@@ -218,13 +240,15 @@ export function SessionPage({
         </div>
       </Card>
 
-      <Section
-        id="bmReference"
-        title="Original session changes"
-        sub="File changes replayed from the original session — used as the grading reference for each run"
-      >
-        <Reference study={study.id} session={s} />
-      </Section>
+      {canOpen ? (
+        <Section
+          id="bmReference"
+          title="Original session changes"
+          sub="File changes replayed from the original session — used as the grading reference for each run"
+        >
+          <Reference study={study.id} session={s} />
+        </Section>
+      ) : null}
     </div>
   )
 }

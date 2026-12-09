@@ -23,9 +23,11 @@
  *   an edit of the Dockerfile and scripts, a new version queued to build. `POST /api/sandbox/recipe/again`: ask
  *   the agent to write it again (`recipe.ts` in the store).
  *
- * Owners and admins only (`canEditConfig`), as GitHub is: a member's request
- * is a 403, and another organization's setup is never in reach, since every
- * query is the viewer's own organization's.
+ * Any signed-in member (`canReadConfig`) may read `GET /api/sandbox` and
+ * `GET /api/sandbox/recipe` (which never expose secrets) so `Benchmarks` can
+ * display sandbox readiness. Saving or deleting sandbox setup or editing
+ * recipes requires `canEditConfig` (owners and admins only), and every query
+ * is scoped to the viewer's own organization.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'

@@ -10,8 +10,9 @@
  * server is still the authority -- the UI hides what a role may not do as a
  * courtesy, and the route refuses it as the rule.
  */
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ApiError, auth, type Me } from '@/lib/api'
+import { clearStudyCaches } from '@/pages/studies/cache'
 
 interface SessionState {
   me: Me | null
@@ -22,26 +23,41 @@ interface SessionState {
 
 const SessionContext = createContext<SessionState | null>(null)
 
+function viewerScopeKey(me: Me | null): string {
+  return me ? `${me.org?.id ?? ''}:${me.user.id}:${me.user.role}:${me.user.team?.id ?? ''}` : ''
+}
+
 export function SessionProvider({ children }: { children: ReactNode }) {
   const [me, setMe] = useState<Me | null>(null)
   const [loading, setLoading] = useState(true)
+  const scopeRef = useRef('')
+
+  const applyMe = useCallback((next: Me | null) => {
+    const nextKey = viewerScopeKey(next)
+    if (scopeRef.current && scopeRef.current !== nextKey) {
+      clearStudyCaches()
+    }
+    scopeRef.current = nextKey
+    setMe(next)
+  }, [])
 
   const refresh = useCallback(async () => {
     try {
-      setMe(await auth.me())
+      applyMe(await auth.me())
     } catch (err) {
       // A 401 is the ordinary signed-out answer, not a failure to report.
-      if (err instanceof ApiError && err.status === 401) setMe(null)
+      if (err instanceof ApiError && err.status === 401) applyMe(null)
       else throw err
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [applyMe])
 
   const signOut = useCallback(async () => {
     await auth.logout()
-    setMe(null)
-  }, [])
+    clearStudyCaches()
+    applyMe(null)
+  }, [applyMe])
 
   useEffect(() => {
     void refresh()
