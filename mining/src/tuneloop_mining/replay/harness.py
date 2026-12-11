@@ -602,9 +602,6 @@ class Antigravity:
 
     name = "antigravity"
     version = ANTIGRAVITY_VERSION
-    # What a config that names no effort starts agy with: CONNECT.md's. agy's own, through a gateway, is a 1,024-token
-    # thinking budget, which the gateway reads as `low`, and its `/effort` refuses every gateway model (AL-343).
-    EFFORT = "high"
     BLOCKED_TOOLS = (
         "^(ask_question|search_web|read_url_content|browser_.*|open_browser_url|"
         "read_browser_page|list_browser_pages|capture_browser_.*|click_browser_pixel|execute_browser_javascript)$"
@@ -710,7 +707,7 @@ class Antigravity:
             f"--settings {self._dir()}/settings.json "
             + (f"--conversation {q(session)} " if session else "")
             + f"--model {q(model)} "
-            + f"--effort {q(effort or self.EFFORT)}",
+            + (f"--effort {q(effort)}" if effort else ""),
             name,
         )
 

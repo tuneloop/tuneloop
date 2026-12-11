@@ -336,8 +336,8 @@ not in the table. It reads its models from the relay's Gemini model listing,
 which names the candidate alone: agy keeps only the first 32 models a gateway
 lists, and with `AGY_LLM_GATEWAY_MODELS` instead it holds `tuneloop-auto` and
 GPT to 4,096 output tokens with no thinking (AL-343). A config that names no
-effort starts it at `--effort high`, as CONNECT.md does; its own default through
-a gateway reads as `low`.
+effort leaves agy at its own, as with every harness: through a gateway, a
+1,024-token thinking budget, which the gateway reads as `low`.
 
 | | Claude Code 2.1.318 | Codex 0.166.0 | opencode 1.19.5 | pi 1.5.0 |
 |---|---|---|---|---|

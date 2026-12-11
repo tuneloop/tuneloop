@@ -439,8 +439,7 @@ def test_antigravity_command_streams_message_as_ndjson_resumes_conversation_and_
         name="cell_1",
     )
     assert "--conversation c3b66b04-872b-4fbe-a3a4-058a026ef20a" in later
-    # agy's own through a gateway is a 1,024-token budget, read as `low` (AL-343): what CONNECT.md starts it with
-    assert "--effort high" in later
+    assert "--effort" not in later, "no effort named: agy's own, as every harness's"
 
 
 def test_antigravity_parses_stream_json_session_reply_and_failures():
