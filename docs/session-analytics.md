@@ -7,10 +7,11 @@ one-time import of a developer's existing sessions is the one other way in
 `~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
 document is the plan of record.
 
-Status (2026-11-29):
+Status (2026-12-11):
 - **Built:** E0; E2; E3's Sessions tab, with the block partition but without
   the rest of the analysis; E4 (merged 2026-11-29, PR #245,
-  [artifacts.md](artifacts.md)); E5's driver and sandboxes (the `mining/`
+  [artifacts.md](artifacts.md)), deployed with the fixes its deploy turned up
+  (#248, merged 2026-11-30); E5's driver and sandboxes (the `mining/`
   service), on Modal, Docker and Kubernetes; E6's line matching, as part of
   E4.
 - **Built, then removed (2026-11-17):** E7, with the Benchmarks tab, datasets
@@ -22,24 +23,35 @@ Status (2026-11-29):
   [task-replay.md](task-replay.md)), which stays.
 - **Local session import** (merged 2026-11-20,
   [local-session-import.md](local-session-import.md)): a developer's existing
-  Claude Code, Codex, pi and opencode sessions, and the repos they ran in,
-  uploaded once into a deployment, so a first study can run before anything
-  has been captured (§2).
+  Claude Code, Codex, pi and opencode sessions, and Antigravity's since
+  2026-12-09 (#294), and the repos they ran in, uploaded once into a
+  deployment, so a first study can run before anything has been captured
+  (§2).
 - **E4, in short:**
   - PR and ticket links, the Artifacts tab and cost per artifact, polled
     rather than sent by webhooks.
-  - Content match, on a reference made for every recent session.
-  - Being deployed to `tuneloop-router` on 2026-11-29. Its exits aren't yet
-    recorded as met (E4 below).
-  - Follow-ups: AL-307 to AL-313.
-- **Metrics** (started 2026-12-01, [metrics.md](metrics.md)): teams (people
-  only, dated memberships, a team-lead role) and the Metrics tab, one metric
-  at a time: cost per shipped artifact, then time to ship, which metrics.md
-  §5 defines, since enterprise has only a mock of it (§2). Defect rate
-  follows; churn is not ported for now. Both are E6's ledger readers.
-- **Not started:** E1 (deferred, §5); E3's analysis beyond the block
-  partition (segments, outcomes, enrichment); E6's ledger readers (churn,
-  defect rate), now part of metrics.md.
+  - Content match, on a reference made for every recent session, and for an
+    older one that opened a PR merged after it started (#253).
+  - Its exits aren't yet recorded as met (E4 below).
+  - Follow-ups done: AL-308 (#252), AL-311 (#260) and AL-313 (#249). Open:
+    AL-307, AL-309, AL-310 and AL-312.
+- **Enrichment** (AL-308, #252, merged 2026-12-01, [artifacts.md](artifacts.md)
+  §13): enterprise's ticket runs, the owner's open tickets and review
+  inference, in an idle pass behind Settings → Analysis, off by default.
+  Enterprise's session enrichment (use case, complexity, intent, decisions
+  and the rest) is not ported (artifacts.md §11).
+- **Metrics** ([metrics.md](metrics.md)): teams (people only, dated
+  memberships, a team-lead role) and the Metrics tab, merged on 2026-12-03
+  as #259 with #260–#264 and deployed the same day; follow-ups #267–#272.
+  Cost per shipped
+  artifact; time to ship, which metrics.md §5 defines, since enterprise has
+  only a mock of it (§2); and defect rate (metrics.md §6), which E6 planned
+  as a ledger reader and which is built on git blame instead (E6 below).
+  Churn is not ported.
+- **Deferred indefinitely (decided 2026-12-11):** E1, the start-context
+  hook; and E3's analysis beyond the block partition (segments, outcomes
+  and enterprise's session enrichment), with the viewer features that need
+  it.
 - **Not recorded as met:** E2's coverage and parity exits, and E5's exit.
   E7's exit and next steps went with E7.
 
@@ -56,8 +68,9 @@ Here, the gateway already sees every model call. So:
   rows and their blobs, for every agent the gateway serves. The exception is
   a developer's sessions from before the deployment existed, imported once
   from their machine (§2).
-- **Git state comes from the agent where it sends it, and from a small
-  `SessionStart` hook where it doesn't.** That means Claude Code, today.
+- **Git state comes from what the agent sends** (§6). A small
+  `SessionStart` hook for Claude Code was planned (E1) and is deferred
+  indefinitely.
 - **Linkage, attribution and replay run on the rebuilt sessions,** with GitHub
   and Jira reached from the server.
 
@@ -81,20 +94,25 @@ Here, the gateway already sees every model call. So:
 - **A `SessionStart` hook is added for Claude Code,** for the session's git
   state. Codex sends the same facts in `x-codex-turn-metadata.workspaces` on
   every turn and needs no hook (§6).
+  - Revised on 2026-12-11: deferred indefinitely, with E1. A session's
+    start is what its agent sends, and mining reads its worktrees from
+    the session's own calls (AL-230).
 - **Identity is the gateway key.** Every key belongs to one user. No header
   carries an email.
 - **No job queue until there is an event to queue.** Session analysis runs from
   a worker that sweeps for idle sessions. The queue was to be chosen at E4,
   when webhooks brought the first real events (open decision 8). E4 polls
   GitHub and Jira instead (decided 2026-11-28, [artifacts.md](artifacts.md)),
-  so it brings none.
+  so it brings none. The work since is rows claimed with a lease too (open
+  decision 8).
 - **Task Replay v2 was ported, then removed on 2026-11-17 in favour of
   studies (E7). Bench (one task per merged PR) was never ported.**
 - **Not ported:** skills, instructions and CLAUDE.md snapshots, tool health
   and tool-error advice, recurring themes and insights, kitchen-sink detectors,
   sharing and access requests, and enterprise's own auth. The control plane's
   sign-in, orgs and invites stay. Time to Ship is a demo mock in enterprise
-  (`apps/server/src/mock/time-to-ship.ts`), so there is nothing to port.
+  (`apps/server/src/mock/time-to-ship.ts`): only its panels and response
+  shape were ported, and [metrics.md](metrics.md) §5 defines the durations.
 
 ## 3. What the two codebases look like
 
@@ -102,9 +120,9 @@ Here, the gateway already sees every model call. So:
 |---|---|---|
 | Server | Fastify, `pg` (`control-plane/apps/server`) | Fastify, `pg` (`apps/server`) |
 | UI | React 19 + Vite (`control-plane/apps/server/src/web`) | Vanilla TS single-page app (`apps/server/src/client`) |
-| Jobs | No queue: workers claim rows with a lease (`router sessions`, the mining service, the control plane's import loop); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
+| Jobs | No queue: workers claim rows with a lease (`router sessions`, the mining service, and the control plane's import, analysis and enrichment loops, GitHub and Jira polls and defect sweep); `router classify` is a one-off Job | `pg-boss` in Postgres (`apps/worker`) |
 | Tenancy | Multi-org: `org_id` on users, keys and requests | **Single-tenant: no `org_id` in any migration** |
-| Migrations | Gateway ledger `migrations/` (001–071 on 2026-11-29); control-plane ledger `packages/store/migrations` (001–018) | `packages/store/migrations` (001–045) |
+| Migrations | Gateway ledger `migrations/` (001–076 on 2026-12-11); control-plane ledger `packages/store/migrations` (001–025) | `packages/store/migrations` (001–045) |
 
 Three consequences shape every milestone:
 
@@ -123,15 +141,20 @@ Three consequences shape every milestone:
    `sessions` (028), and `router mine` wrote `datasets` (029) before mining
    moved to Python. The mining, replay and study tables after them followed.
    The control-plane ledger holds sign-in, invites, providers, credentials,
-   signals, routing and the import's uploads (`session_uploads`, 016). The
+   signals, routing, the import's uploads (`session_uploads`, 016), teams
+   (019), onboarding (024) and the classifier (`org_classifier`, 025). The
    import loop runs in the control plane but writes the gateway ledger's
    `sessions` and `session_blobs`, as it writes `routing_drafts`.
    - Artifact, block and attribution tables are in the gateway ledger (071),
      because both the control plane and the mining service write them.
    - The control plane writes the session side and the PR and ticket records;
      the mining service writes references and content match.
-   - Only Jira's connection (`org_jira`) and the commit identity are in the
-     control-plane ledger (018), because only the control plane reads them.
+   - Enrichment's tables, `org_analysis` and `session_enrichment` (074, 075),
+     are in the gateway ledger too, beside `session_analysis`.
+   - Jira's connection (`org_jira`) and the commit identity (018), and the
+     defect tables (`defects`, `defect_queue`, `org_defect_sweeps`, 020–023),
+     are in the control-plane ledger, because only the control plane reads
+     them.
 
 ## 4. Milestones
 
@@ -181,6 +204,9 @@ overlap before relying on it.
   key.
 
 ### E1 — Session start context
+
+**Deferred indefinitely (decided 2026-12-11).** None of it is built; E4
+and E5 landed without it (§5). The plan is kept below as it stood.
 
 Ship it before attribution and replay need it (E5). Like capture, it only
 records sessions from the day it's installed.
@@ -274,12 +300,14 @@ unchanged.
   differently** (`crates/core/src/session`): a request as the client sent it,
   in the client's format; a response as the provider sent it, in the
   upstream's format.
-  - **Read** (`read.rs`): a reader per client format, Messages and Responses,
-    turns a request's history into format-neutral items. Responses items are
-    grouped back into the messages they amount to. What an agent injects
-    (developer messages, Codex's environment and AGENTS.md) is context, shown
-    as system events. Side calls are recognised again from the body with the
-    turn reader, because older rows mis-tag a suggestion's tool loop.
+  - **Read** (`read.rs`): a reader per client format, Messages, Responses
+    and, since 2026-12-09, Gemini's `generateContent`, which Antigravity
+    sends (`gemini.rs`, #293), turns a request's history into format-neutral
+    items. Responses items are grouped back into the messages they amount
+    to. What an agent injects (developer messages, Codex's environment and
+    AGENTS.md) is context, shown as system events. Side calls are recognised
+    again from the body with the turn reader, because older rows mis-tag a
+    suggestion's tool loop.
     Provider-held state is handled whenever a request carries it: input after
     `previous_response_id` or `conversation` is a delta on what was rebuilt up
     to the turn it names, and a turn not in capture is a `history_gap`. Prod
@@ -359,8 +387,10 @@ unchanged.
     09-24/25 it keyed one by a coarser `session-id`; that history is not
     rebuilt into these shapes.
   - **Tool vocabularies:** Claude Code's, Codex's, opencode's and pi's, ported
-    from enterprise's `actions.ts`. pi arrives labelled `Anthropic` (its SDK's
-    user agent). Any other client's tools are left unclassified.
+    from enterprise's `actions.ts`, and Antigravity's
+    (`session/antigravity.rs`, #293), which enterprise doesn't have. pi
+    arrives labelled `Anthropic` (its SDK's user agent). Any other client's
+    tools are left unclassified.
 - **Session end.** There is no end event, so a session is rebuilt once it has
   been quiet for `--idle-minutes` (30), and again whenever it resumes and goes
   quiet again. Any number of workers can run: a claim is a lease taken with
@@ -433,12 +463,20 @@ unchanged.
       blocks and links (`session_analysis`, `usage_facts`, `blocks`; see
       [artifacts.md](artifacts.md) §3).
     - The drawer shows the session's PRs and tickets as chips.
-    - The rest of the analysis (segments, outcomes, enrichment) is not
-      started.
+  - **Since 2026-12-01 (AL-308, [artifacts.md](artifacts.md) §13):**
+    `enrich-session`'s ticket runs, the owner's open tickets and review
+    inference, in an idle pass, off until an admin turns it on. Its session
+    enrichment (use case, complexity, autonomy, intent, decisions, success,
+    features) is not ported; routing's signals stand in for work type and
+    complexity (artifacts.md §11).
+  - **Deferred indefinitely (decided 2026-12-11):** the rest of the
+    analysis, that is segments, outcomes and the session enrichment.
   - **List:** Session (named by the first prompt, which the rebuild records by
     enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
     Date and Cost; the time window, a search of the first prompt, and a person
-    filter for owners and admins. Keyset paged.
+    filter for owners and admins. Keyset paged. That is the list as built on
+    2026-10-27; its layout since #298 (2026-12-09) is in
+    [sessions-ux.md](sessions-ux.md).
   - **Drawer:** enterprise's, ported (`control-plane/apps/server/src/web/src/sessions/`).
     Transcript, Files and Summary tabs; the main thread and each subagent as
     threads, with the spawn banner and the link back; the turn stepper,
@@ -455,46 +493,58 @@ unchanged.
     a branch returned to (pi's `/tree`) shows again, and a branch that had a
     compaction of its own is left whole. The rebuild decides it and marks
     each such event `abandoned` in the document (`mark_abandoned`), so the
-    viewer and task mining read one answer.
-  - **Who sees what:** owners and admins every session; a member only those
-    run on their own keys. Others' sessions are a 404. Enterprise's teams,
+    viewer and the mining service read one answer.
+  - **Who sees what:** owners and admins every session, and may narrow the
+    list to a team or a person; a team lead their team's sessions (the
+    owner's team when the session started) and their own; a member only
+    those run on their own keys. Others' sessions are a 404. Teams came with
+    [metrics.md](metrics.md) §2 (control-plane migration 019); enterprise's
     shares and access requests are not ported.
-  - **Not yet, all needing the analysis:**
+  - **Deferred with the analysis, which each needs** (artifacts.md §11):
     - blocks in the viewer and the "View by" filter;
     - the Outcomes, Complexity and Work type columns and facets;
-    - intent and decisions;
-    - per-turn served model and cost (the document carries them; enterprise's
-      viewer does not show them).
+    - intent and decisions, which only enterprise's session enrichment
+      writes.
+  - **Not built, though it needs no analysis:** per-turn served model and
+    cost (the document carries them; enterprise's viewer does not show
+    them).
 - **Exit:**
   - A session run through the gateway appears in the list within the idle
     timeout plus one analysis run.
   - Its viewer shows turns, tool calls, subagents, blocks, cost, and the
-    served model for each turn.
+    served model for each turn. Blocks in the viewer went with the
+    deferral (2026-12-11).
   - A second org cannot see it (an isolation test).
 
 ### E4 — GitHub, Jira, the Artifacts tab, cost per artifact
 
 **Built (merged 2026-11-29, PR #245) as [artifacts.md](artifacts.md) plans
-it,** which supersedes the plan below wherever they differ. Being deployed
-to `tuneloop-router` the same day.
+it,** which supersedes the plan below wherever they differ. Deployed to
+`tuneloop-router` with the fixes its deploy turned up (#248, merged
+2026-11-30).
 
 - **What it is:**
   - The control plane's analysis loop: blocks, usage rows, PR links from tool
     calls, and ticket keys in a session's commits.
-  - Its GitHub and Jira polls, Settings → Jira, and a commit-identity field.
-  - The Artifacts tab: PRs and tickets, cost per merged PR and per closed
-    Jira item.
+  - Its GitHub and Jira polls, the GitHub and Jira panels (Settings →
+    Integrations since #296), and a commit-identity field (Settings → Your
+    account).
+  - The Artifacts tab: PRs and tickets and their cost. Cost per merged PR
+    and per closed Jira item are on the Metrics tab since 2026-12-03
+    ([metrics.md](metrics.md) §4).
   - The mining service's references for every recent session, which give way
     to studies, with each line's step.
   - Content match: enterprise's PR attribution, run on those references.
 - **Follow-ups:**
   - AL-307: ticket links from Jira MCP and `acli` calls, and branch names.
-  - AL-308: enterprise's LLM layers.
-  - AL-309: several tickets per PR.
-  - AL-310: links added and removed by hand.
-  - AL-311: unconverted spend.
-  - AL-312: Jira Data Center.
-  - AL-313: a background-task notification is never a user turn.
+    Open.
+  - AL-308: enterprise's LLM layers. Done (#252, artifacts.md §13).
+  - AL-309: several tickets per PR. Open.
+  - AL-310: links added and removed by hand. Open.
+  - AL-311: unconverted spend. Done (#260, metrics.md §4).
+  - AL-312: Jira Data Center. Open.
+  - AL-313: a background-task notification is never a user turn. Done
+    (#249).
 
 How it differs from the plan below:
 - **No webhooks.** GitHub and Jira are both polled, since a deployment may
@@ -504,8 +554,9 @@ How it differs from the plan below:
   reference rather than on edit-tool inputs. The cost number is published
   with it. That is the change "inferred links will change it", below,
   waited for.
-- **Tickets, for now, come only from keys in PRs and commits.** The rest of
-  `jira-ticket` and enterprise's LLM layers follow.
+- **Tickets come from keys in PRs and commits,** and, with enrichment on,
+  from enterprise's LLM layers (ticket runs and the owner's open tickets,
+  artifacts.md §13). The rest of `jira-ticket` is AL-307.
 - **The cost queries are enterprise's, ported exactly.**
 
 - **Port the GitHub App and its pieces:**
@@ -544,7 +595,8 @@ How it differs from the plan below:
     organization's GitHub account. Its permissions are read-only (`contents`,
     `metadata`, `pull_requests`). It subscribes to no events and has no
     webhook: GitHub refuses a hook URL it cannot reach (localhost), even one
-    switched off, so E4 adds it on the App's settings page, without a new App. The
+    switched off. E4 was to add one on the App's settings page, without a
+    new App; it polls instead (above), so the App still has none. The
     repos it reaches are the ones chosen when installing it. Being private,
     it installs only on its owner, so one organization is one GitHub account.
     github.com only; the web and API bases are settings, for GitHub Enterprise
@@ -594,8 +646,9 @@ How it differs from the plan below:
 
 ### E5 — The replay driver, as a shared engine
 
-Port `eval/taskreplay/mine/snapshot.py` and `snapshot_driver.py`. They are the
-engine for Task Replay (E7) and, later, shell-aware attribution (E6b).
+Port `eval/taskreplay/mine/snapshot.py` and `snapshot_driver.py`. They were
+the engine for Task Replay (E7, removed 2026-11-17), and since E4 they make
+the references that shell-aware attribution (E6b) reads.
 Designed and built 2026-10-29 (`mining/`). Prod runs the mining service on
 the cluster with Modal sandboxes (decided 2026-10-30), and the Kubernetes
 provider was shelved then. It was taken up again on a second cluster,
@@ -607,7 +660,8 @@ built on Kubernetes yet (AL-303), so a prep there installs its repo by the
 rules.
 
 - **A Python service, `mining/`,** for everything after the rebuild:
-  candidates, snapshots, drafts, verify, freeze and agent replay. Enterprise's
+  snapshots, agent replay and references, and, until 2026-11-17, task
+  mining's candidates, drafts, verify and freeze. Enterprise's
   mining and replay code is Python (about 17,000 lines with tests), and our
   session documents are a port of its `Session` model, so its code reads them
   with small changes. Modal's first-class SDK is Python too. Rust keeps what
@@ -633,8 +687,8 @@ rules.
      The driver replays every call before the task, resetting where the
      evidence pins the tree (snap points, below), and the sandbox is
      snapshotted. The task's own calls then run in the same sandbox; what they
-     changed is a code task's reference. Benchmarks start from the task
-     snapshot.
+     changed is a code task's reference. Task replay (E7, removed) started
+     from the task snapshot.
 - **Snapshots are each provider's own,** behind one interface (`start(ref)`,
   `exec`, files in and out, `snapshot() -> ref`). An organization uses one
   provider, and rerunning its snapshots elsewhere is possible since they are
@@ -685,7 +739,6 @@ rules.
   named here (`modal_registry_secret`, migration 036): its credentials never
   leave Modal. Ours is public, so a secret goes only with an image of their
   own (migration 037).
-  A dataset can be created once GitHub is connected and a mode is chosen.
 - **Exit:**
   - A task snapshot started again gives the tree the driver left: the same
     files, the same `start` tag.
@@ -707,13 +760,22 @@ rules.
 
 ### E6 — Line attribution, churn, defect rate
 
-**Re-planned (2026-11-28), and its matching built in E4 (2026-11-29).** The
-`pr-attribution` job and its ledger moved to E4 ([artifacts.md](artifacts.md)
-§5–6). There, a session's lines come from
-its replay's reference, which counts shell edits, so E6a and E6b become one
-step. A line's repo and repo-relative path come with the reference, so they
-no longer wait on `session_context`. What remains here is churn and defect
-rate, read from that ledger. The plan below stood until then.
+**Re-planned (2026-11-28), and built otherwise than planned:**
+
+- **Line matching was built in E4 (2026-11-29).** The `pr-attribution` job
+  and its ledger moved to E4 ([artifacts.md](artifacts.md) §5–6). There, a
+  session's lines come from its replay's reference, which counts shell
+  edits, so E6a and E6b become one step. A line's repo and repo-relative
+  path come with the reference, so they no longer wait on `session_context`.
+- **Defect rate was built in [metrics.md](metrics.md) §6** (#262–#264,
+  merged with #259 on 2026-12-03; follow-ups #267–#272), not as a reader of
+  that ledger. A bug's origin is the PR or commit that last wrote the lines
+  its fix removed, found by git blame at the commit before the fix, and the
+  rate is read over every merged PR, with no AI split. The ledger is read
+  only for the session that wrote the origin's lines, and for a PR's agent.
+- **Churn is not ported** (decided 2026-12-01, metrics.md).
+
+The plan, as it stood until 2026-11-28:
 
 - **E6a: port it as it is.**
   - `authored-lines` (edit-tool inputs only), the `pr-attribution` job, the
@@ -938,7 +1000,11 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 
 ## 5. Order
 
-E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
+As first planned: E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
+
+As it happened: E5 came before E4 (only E4's App and mirror went first, for
+mining); E6's line attribution was built inside E4, without E1; and E7 was
+built, then removed on 2026-11-17.
 
 - E1's data is not retroactive, and it was first planned alongside E2 for
   that reason. Deferred on 2026-10-26: what the gap costs is the uncommitted
@@ -948,7 +1014,7 @@ E0 → E2 → E3 → E1 → E4 → E5 → E6a → E6b → E7.
   its start state in a header with no hook. Its first consumer is E5, so it
   only has to land before that. E5 and E7 landed without it: mining reads
   the start from the wire, and the worktrees from the session's own calls
-  (AL-230).
+  (AL-230). Deferred indefinitely on 2026-12-11.
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
 - E4 landed on 2026-11-29 with E6's line matching (E6a and E6b as one step)
@@ -965,8 +1031,12 @@ Measured on 2026-10-22 against the local gateway (spool `2026-10-22.tlr`).
 | Claude Code 2.1.308 | ✓ | — | — | short SHA | ✓ | file names | Prompt text; moved three times between 2.1.263 and 2.1.308 |
 | opencode 1.18.30 | ✓ | ✓ | — | — | — | — | `<env>` in the system prompt |
 | pi | ✓ | — | — | — | — | — | Last line of the system prompt |
+| Antigravity | ✓ | | | | | | `<user_information>` in `systemInstruction`: `Command Working Directory`, else the first of `Active Workspaces` |
 
 Notes:
+- Antigravity's row is not from the 2026-10-22 measurement. It is what the
+  rebuild reads (`crates/core/src/session/git.rs`, #293): the working
+  directory alone. Whether Antigravity sends more is not recorded here.
 - pi's user-agent is `Anthropic/JS`, so the gateway labels its harness
   "Anthropic JS".
 - Codex 0.163 bodies carry no `tools` key; tools arrive in an
@@ -977,7 +1047,7 @@ Notes:
 
 ## 7. Open decisions
 
-Still open on 2026-11-29: 2, 3, 6, 7 and 8.
+Still open on 2026-12-11: 2, 6, 7 and 8.
 
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
@@ -985,8 +1055,9 @@ Still open on 2026-11-29: 2, 3, 6, 7 and 8.
    are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
    sessions are rebuilt, keep the rebuilt form and expire raw bodies after N
    days?
-3. **Untracked files in the start context.** A list only, or the contents of
-   small text files too?
+3. ~~**Untracked files in the start context.**~~ Moot since 2026-12-11: E1,
+   which would have sent them, is deferred indefinitely. The question was a
+   list only, or the contents of small text files too.
 4. ~~**Task Replay sandboxes.**~~ Decided 2026-10-29: both, behind one
    interface, each provider's own snapshots (E5). Open within it: who pays for
    in-cluster sandboxes when one deployment hosts many organizations.
@@ -1007,17 +1078,31 @@ Still open on 2026-11-29: 2, 3, 6, 7 and 8.
 7. **Capture durability.** The 1024-entry capture queue drops records when it
    fills, and the cluster spool sits on temporary pod storage. Neither
    mattered while capture fed routing analysis. Both matter once capture is
-   the only copy of a session. Both still hold on 2026-11-28: the queue is
+   the only copy of a session. Both still hold on 2026-12-11: the queue is
    1024 deep and drops when full, and the spool is an `emptyDir`. Since PR
    #118 the gateway drains the spool before it exits, which covers a clean
    stop only.
-8. **A job queue, at E4.** GitHub and Jira webhooks are the first real events,
-   and Task Replay runs need concurrency limits and timeouts. Neither forced
-   it: the webhooks aren't built, and study runs and the import's uploads
-   are rows claimed with a lease, the runs capped by the sandbox limit. On
-   2026-11-28 E4 chose polling over webhooks ([artifacts.md](artifacts.md)),
-   so E4 forces no queue either. This stays open for whatever first brings
-   real events. What was found when this was deferred (2026-10-26):
+8. **A job queue** (first planned for E4). GitHub and Jira webhooks were to be
+   the first real events, and Task Replay runs need concurrency limits and
+   timeouts. Neither forced it: the webhooks aren't built, and study runs and
+   the import's uploads are rows claimed with a lease, the runs capped by the
+   sandbox limit. On 2026-11-28 E4 chose polling over webhooks
+   ([artifacts.md](artifacts.md)), so E4 forces no queue either. This stays
+   open for whatever first brings real events. How the work since E4 is done
+   (2026-12-11), all without a queue:
+   - **GitHub and Jira are polled** every 10 minutes, each organization
+     claimed as a row (`github_polls`, `org_jira.claimed_at`).
+   - **The analysis loop and the enrichment pass** claim sessions as rows
+     under a lease (`session_analysis`, `session_enrichment`).
+   - **The defect sweep** claims organizations as rows (`org_defect_sweeps`)
+     and queues the closed bugs it finds in a table, `defect_queue`. A trace
+     that fails is tried again an hour later, five times at most, then a day
+     after the last when its row is one to retry ([metrics.md](metrics.md)
+     §6).
+   - **The mining service** claims references and content match as rows under
+     a lease too.
+
+   What was found when this was deferred (2026-10-26):
    - **Redis** exists, but only for the gateway's prefix and pin tables. It is
      set up as a throwaway cache (no snapshots, no append-only file, no
      volume) and is optional: with `REDIS_URL` unset, a single gateway keeps
