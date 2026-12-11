@@ -3320,6 +3320,16 @@ fn outbound_for(
             }
             None => client_body,
         }
+    } else if resolved.translate.is_none() && resolved.wire == Wire::GeminiGenerateContent {
+        // The same for Gemini, which reads every signature it is sent: another
+        // model's reasoning, carried back in `thoughtSignature`, is a 400 to it.
+        match tuneloop_core::gemini::replace_gateway_signatures(client_body) {
+            Some(rewritten) => {
+                stripped = Bytes::from(rewritten);
+                &stripped
+            }
+            None => client_body,
+        }
     } else {
         client_body
     };
@@ -6448,6 +6458,106 @@ providers:
             .request_headers
             .get("x-goog-api-key")
             .is_some_and(|v| v.contains("redacted")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_native_relay_replaces_a_carried_signature_and_records_the_clients_bytes()
+    {
+        // An agy session that moved to Gemini from Claude still holds Claude's
+        // reasoning, carried in `thoughtSignature` as base64 of
+        // `tuneloop:anthropic:{...}`. Google answers it with 400 "Corrupted
+        // thought signature" (AL-336), so the upstream gets the stand-in.
+        use tower::ServiceExt;
+
+        let seen: Arc<std::sync::Mutex<Vec<Bytes>>> = Arc::default();
+        let seen_up = seen.clone();
+        let stub = Router::new().fallback(move |body: Bytes| {
+            let seen_up = seen_up.clone();
+            async move {
+                seen_up.lock().unwrap().push(body);
+                (
+                    [(http::header::CONTENT_TYPE, "text/event-stream")],
+                    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":10,\"candidatesTokenCount\":1,\"totalTokenCount\":11}}\r\n\r\n",
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: gemini\n    wire: openai_chat_completions\n    base_url: http://127.0.0.1:{port}/v1beta/openai\n    strip_path_prefix: /v1\n    credential: {{kind: api_key, key: {{v: 1, nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    models:\n      - id: gemini-4-neon\n        upstream_id: gemini-4-neon\n        other_wires:\n          - {{wire: gemini_generate_content, base_url: \"http://127.0.0.1:{port}\"}}\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("provider-gemini-key".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        // base64 of `tuneloop:anthropic:{"provider":"bedrock","model":
+        // "us.anthropic.claude-opus-5-5","signature":"EqQB","thinking":"plan"}`.
+        let carrier = "dHVuZWxvb3A6YW50aHJvcGljOnsicHJvdmlkZXIiOiJiZWRyb2NrIiwibW9kZWwiOiJ1cy5hbnRocm9waWMuY2xhdWRlLW9wdXMtNS01Iiwic2lnbmF0dXJlIjoiRXFRQiIsInRoaW5raW5nIjoicGxhbiJ9";
+        let sent = serde_json::to_vec(&serde_json::json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "read /a"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
+                    "thoughtSignature": carrier
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "read_file", "response": {"output": "hi"}}
+                }]},
+                {"role": "user", "parts": [{"text": "and now?"}]}
+            ]
+        }))
+        .unwrap();
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("/v1beta/models/gemini/gemini-4-neon:streamGenerateContent?alt=sse")
+            .header("x-goog-api-key", TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(sent.clone()))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+
+        let upstream: serde_json::Value = {
+            let calls = seen.lock().unwrap();
+            serde_json::from_slice(&calls[0]).unwrap()
+        };
+        assert_eq!(
+            upstream["contents"][1]["parts"][0]["thoughtSignature"],
+            "skip_thought_signature_validator"
+        );
+        assert_eq!(
+            upstream["contents"][1]["parts"][0]["functionCall"]["name"],
+            "read_file"
+        );
+
+        let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.in_flight.request_body, Bytes::from(sent));
         server.abort();
     }
 
