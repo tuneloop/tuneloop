@@ -1,6 +1,6 @@
 # First-Run Admin Onboarding UX
 
-Status: **design** (2026-12-04).
+Status (2026-12-11): **built.** #273 (immediate gateway reconcile, `PUBLIC_GATEWAY_URL`), #274 (store, migration 024, routes), #275 (first-run signup, shell, Steps 1–2), #276 (Steps 3–4, first-study banner) and #277 (Gateway quickstart, README) merged on 2026-12-04. Follow-ups merged on 2026-12-05: #279 (Welcome screen), #280 (repo-bundle grace window), #281 (searched model picked on connect), #282 (newer model versions ranked first), #285 (Claude Code `settings.json` snippet) and #286 (show-once gateway key). Antigravity joined the harness lists with #293 and #294 (2026-12-09). Below is the design, with what the build changed noted where it applies.
 
 A guided, full-screen onboarding flow for an admin bringing up `tuneloop-router` for the first time, focused on reaching a running **whole-session replay study** on the user's own coding-agent sessions with minimal setup friction.
 
@@ -13,15 +13,15 @@ A guided, full-screen onboarding flow for an admin bringing up `tuneloop-router`
 - Our primary target persona is a developer/admin bringing up the full stack locally on their machine via `docker compose` (`README.md`, "With Docker Compose"), though the same flow must also behave cleanly on a fresh self-hosted Kubernetes deployment.
 - **Session replay (studies)** — re-running real coding-agent sessions under candidate models to see how they perform on your own workloads — is our core value proposition.
 
-### Why change today's flow
-Today (`README.md`, steps 1–5), a new user who opens `http://localhost:4400` lands on an empty dashboard with six top-level tabs and has to manually discover and sequence five steps across three tabs before seeing value:
+### Why the flow changed
+Before onboarding (`README.md`, steps 1–5, until #277), a new user who opened `http://localhost:4400` landed on an empty dashboard with six top-level tabs and had to discover and sequence five steps across three tabs before seeing value:
 1. Fill out a four-field SaaS-style organization registration form.
 2. Add a provider, manually tick catalog models, and know to click **Publish** on `Gateway`.
 3. Configure `Benchmarks → Sandboxes`, pick a "Mining model", and save (which implicitly mints a Mining key).
 4. Go to `Sessions → Import transcripts from your machine` and run the CLI.
 5. Go back to `Benchmarks → + New study`, choose sessions, models, and baseline, and start a study.
 
-Every infrastructure chore sits *in front* of the user's own data, and internal concepts (`Publish`, `Mining model`, `Mining key`, `Drafts`, support model roles) are exposed before the user has run a single replay.
+Every infrastructure chore sat *in front* of the user's own data, and internal concepts (`Publish`, `Mining model`, `Mining key`, `Drafts`, support model roles) were exposed before the user had run a single replay.
 
 ### Design goals
 1. **Sessions first, configuration just-in-time:** Get the user's existing local transcripts into Tuneloop in Step 1 so they immediately see and pick from their own work before entering API keys or touching infrastructure settings.
@@ -46,6 +46,9 @@ Fresh Install (0 orgs)
   │
   ▼
 Full-Screen Onboarding View (no main app nav; "Skip setup →" always available)
+  │
+  ▼
+[Welcome]  (#279; shown while nothing is imported; import token pre-minted behind it)
   │
   ├─► [Step 1: Get Started — Import Local Sessions]  (Primary path)
   │     • Shows ready-to-copy `npx` command immediately
@@ -75,15 +78,15 @@ Full-Screen Onboarding View (no main app nav; "Skip setup →" always available)
   │     ▼
   │   Land on `/benchmarks?study=<id>` with first-study orientation banner
   │
-  └─► [Secondary Link on Step 1: "Point coding agents at our gateway instead"]
+  └─► [Secondary link on Welcome and Step 1: "Point coding agents at our gateway instead"]
         │
         ▼
       [Step B1: Connect Providers]  (Allows subscription pass-through + per-token keys; auto-publishes)
         │
         ▼
       [Step B2: Connect Your Coding Agent]
-        • Auto-mints a `tl_sk_…` gateway key
-        • Copy-paste setup tabs for Claude Code, Codex, opencode, pi + docs links
+        • Mints a `Default` `tl_sk_…` gateway key only if the user has none (#286)
+        • Copy-paste setup tabs for Claude Code, Codex, opencode, pi, Antigravity + docs links
         • Non-blocking "Listening for first request…" indicator
         • Primary CTA: "Done — Go to Tuneloop" → marks complete, lands on `/sessions`
 ```
@@ -95,13 +98,13 @@ Full-Screen Onboarding View (no main app nav; "Skip setup →" always available)
 ### 3.0 Minimal First-Run Admin Account (`Auth.tsx`)
 When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
 - **Form fields:** Only **Email** and **Password** (minimum 12 characters).
-- **Defaults:** `orgName` defaults to `"Personal"` (or `"Default"` — editable anytime under `Settings`), and `name` is omitted. We keep real user + organization creation rather than a container-log generated password so ownership, keys, and `docs/control-plane.md`'s multi-org invariants stay untouched without forcing users to grep `docker compose logs`.
+- **Defaults:** `orgName` defaults to `"Personal"` (an owner renames it under `Settings`), and `name` is omitted. We keep real user + organization creation rather than a container-log generated password so ownership, keys, and `docs/control-plane.md`'s multi-org invariants stay untouched without forcing users to grep `docker compose logs`.
 - **Copy:**
   - Heading: `Set up your admin account`
-  - Description: `Creates your local admin account on this Tuneloop instance.`
+  - Description: `Creates your admin account on this Tuneloop instance.` (#279 dropped "local")
   - Submit button: `Continue`
 - Submitting signs the user in as `owner` and transitions directly into the full-screen onboarding view.
-- *(Note: When `anyOrgs === true`, `Auth.tsx` behaves as today: leads with Sign in, and its secondary "Create an organization" form keeps the Organization Name field for multi-org hosts.)*
+- *(Note: When `anyOrgs === true`, `Auth.tsx` behaves as before: leads with Sign in, and its secondary "Create an organization" form keeps the Organization Name field for multi-org hosts.)*
 
 ### 3.1 Onboarding Shell (Full-Screen View)
 - Replaces the main app shell (`header` + 6-tab `nav` + `footer` in `App.tsx`) whenever the signed-in viewer is an `owner` or `admin` and their organization's onboarding status is `in_progress`.
@@ -109,32 +112,30 @@ When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
 - **Top bar:**
   - Left: Tuneloop logo + `tuneloop` wordmark.
   - Center: Compact step progress (`1. Import` · `2. Sessions` · `3. Models` · `4. Run`, or 2-step indicator on the Gateway branch). Clicking any completed earlier step navigates back to it without losing state.
-  - Right: Explicit `Skip setup` button (`variant="ghost"`). Clicking marks onboarding `skipped` and opens the main app, which displays a subtle `Finish setup` button in the masthead (see §3.7).
+  - Right: Explicit `Skip setup` button (`variant="ghost"`). Clicking marks onboarding `skipped` and opens the main app, which displays a subtle `Finish setup` button in the masthead (see §3.8).
 
-### 3.2 Step 1 — Welcome & Import Local Transcripts
-- **Hero messaging:**
-  - Title: `Welcome to Tuneloop`
-  - Body: `Tuneloop replays your coding agent sessions with different models, so you can see how models perform on your own workloads.`
+### 3.2 Welcome, then Step 1 — Import Local Transcripts
+- **Welcome screen (#279, `WelcomeStep.tsx`):** a screen of its own before Step 1, shown while nothing has been imported, with the step progress hidden until the user picks a track. It carries the hero messaging (`Welcome to Tuneloop` / `Tuneloop replays your coding agent sessions with different models, so you can see how models perform on your own workloads.`), `Let's go →` into Step 1, and the secondary link to the Gateway branch (§3.7).
 - **Primary card — `Import transcripts from your machine`:**
-  - **Immediate CLI command:** No "Make my import command" click required. On mount, the UI fetches `GET /api/import/client` and mints one import token (`POST /api/import/tokens`), caching `{ token, server, client }` in `sessionStorage` keyed by `user.id` so refreshing the browser reuses the same command instead of minting orphan tokens. A small `Regenerate token` link is available if needed.
+  - **Immediate CLI command:** No "Make my import command" click required. While the Welcome screen shows, the UI fetches `GET /api/import/client` and mints one import token (`POST /api/import/tokens`) in the background (`lib/onboarding-import-token.ts`), caching `{ token, server, client }` in `sessionStorage` keyed by `user.id` and sharing one in-flight mint, so refreshing the browser or clicking through mid-mint reuses the same command instead of minting orphan tokens. A small `Regenerate token` link is available if needed. The command needs Node 22+ on the host. A Docker fallback for hosts without it was built (3d49951) and removed (dde9d0a): it hit a read-only `$HOME` npm cache, `node:22-slim` has no `git`, and the container's repo paths aren't the host's.
   - **Primary copyable command:**
     ```sh
     npx -y <server>/api/import/client/tuneloop-import-<hash>.tgz --server <server> --token <token>
     ```
   - **Privacy & scope reassurance (directly below the command):**
-    - On localhost (`localhost` / `127.0.0.1`): `Reads Claude Code, Codex, opencode, and pi transcripts and git repos from this machine and uploads them to your local Docker volumes. Nothing leaves your machine.`
-    - On non-localhost origins (self-hosted K8s): `Reads Claude Code, Codex, opencode, and pi transcripts and git repos from your machine and uploads them to your Tuneloop server (<origin>).`
+    - On a local Docker install (a `localhost` / `127.0.0.1` origin and a deployment offering Docker sandboxes, #280): `Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repos on this machine and stores them in your local Docker volumes. Nothing leaves your machine.`
+    - Otherwise (e.g. self-hosted K8s): `Reads Claude Code, Codex, opencode, pi, and Antigravity transcripts and git repos on your machine and uploads them to this Tuneloop instance (<origin>).`
   - **Helpful flags (compact expandable disclosure):**
     - `Preview or narrow what gets imported`: shows `--dry-run` (preview without uploading), `--since 14` (days), `--dir ~/work/repo`, `--harness claude-code,codex`, `--limit 20`.
   - **Live import poller & progression:**
-    - Starts polling `GET /api/import/status` every 2 seconds as soon as Step 1 is active (and immediately on window `focus`), independent of whether the user clicked the `Copy` button or copied manually from the terminal.
+    - Starts polling `GET /api/onboarding/status` every 2 seconds as soon as Step 1 is active (and immediately on window `focus`), independent of whether the user clicked the `Copy` button or copied manually from the terminal.
     - **States:**
       1. *Idle (`uploads = 0`, `sessions = 0`):* Subtle pulsing dot — `Waiting for import command to run…` (`Continue` button disabled).
       2. *Uploading / parsing in progress (`uploadsPending > 0` or `runnableSessions > 0` while counts are still changing):* Live status banner — `Imported 14 sessions across 2 repos (3 still processing…)` (`Continue` enabled once `runnableSessions >= 1` and `reposImported >= 1`).
-      3. *Upload received, 0 runnable sessions (`sessionsImported > 0`, `runnableSessions = 0` or `reposImported = 0`):* Actionable warning — explains why (e.g. sessions ran outside a git repository, or `--no-repos` was passed) and suggests importing from a git-backed project directory (`--dir ~/path/to/repo`) or switching to the Gateway capture path below.
+      3. *Upload received, 0 runnable sessions (`sessionsImported > 0`, `runnableSessions = 0` or `reposImported = 0`):* With runnable sessions but no repos yet, Step 1 keeps showing progress for 30 seconds after the last upload, timed by the server's clock, so repo bundles still streaming don't flash this warning (#280). Then an actionable warning — explains why (e.g. sessions ran outside a git repository, or `--no-repos` was passed) and suggests importing from a git-backed project directory (`--dir ~/path/to/repo`) or switching to the Gateway capture path below.
     - **No abrupt auto-jump:** Even once sessions arrive, the user clicks **`Continue →`** so we never yank the screen away mid-upload while git repo bundles are still streaming.
 - **Secondary option (small muted text below the card):**
-  - `Don't have local transcripts yet? Point your coding agents at our gateway to capture sessions going forward →` (switches to the Gateway Capture quickstart in §3.6).
+  - `Don't have local transcripts yet? Point your coding agents at our gateway to capture sessions going forward →` (switches to the Gateway Capture quickstart in §3.7).
 
 ### 3.3 Step 2 — Choose Sessions to Replay
 - **Goal:** Pick a fast, high-signal set of sessions for a first study without blind mystery presets.
@@ -143,7 +144,7 @@ When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
   2. **`3 most recent sessions`** — Pre-selects up to 3 newest runnable sessions (hidden or disabled if fewer than 2 runnable sessions exist).
   3. **`Choose sessions`** — Opens the full searchable `SessionChooser` table (`q` search over title and opening prompt, repo, harness, turn count, date, estimated original cost) for hand-picking 1 to N sessions.
 - **Smart preset filtering:**
-  - When auto-picking for the `1` or `3` presets, prefer runnable imported sessions with **≥ 2 user turns** if available (falling back to any runnable session if all imported sessions are 1-turn), so a trivial single-turn question isn't chosen ahead of real coding work when better candidates exist.
+  - When auto-picking for the `1` or `3` presets, prefer runnable sessions that made **at least one tool call**, newest first, falling back to the rest (`pickPresetSessions`, `lib/onboarding-sessions.ts`), so a question with no tool use isn't chosen ahead of real coding work when better candidates exist. (The design said ≥ 2 user turns; the build counts tool calls.)
 - **Always show what's selected:**
   - Directly beneath the preset options, render the concrete **Selected Session Card(s)** even in preset mode:
     - Session title (or opening prompt preview), repository badge (`owner/repo` or local folder), harness badge (`Claude Code`, `Codex`, `opencode`, `pi`), turn count, original model (`claude-sonnet-5`, etc.), and relative timestamp.
@@ -164,14 +165,14 @@ Combines provider setup and study model selection into one cohesive screen witho
       - **Multi-family gateways:** `OpenRouter`, `LiteLLM`, `AWS Bedrock` (highlighted as `One key unlocks multiple model families`), `Azure`, `Custom Gateway`.
       - **Direct vendor APIs:** `Anthropic`, `OpenAI`, `Gemini`, `Together`, `Fireworks`, etc. (driven dynamically from the gateway's vocabulary).
   - **Streamlined credential save (no double model ticking):**
-    - For standard catalog providers (`Anthropic`, `OpenAI`, `Gemini`, `Bedrock`, `Together`, `Fireworks`): user enters their API key (plus AWS region/secret for Bedrock) and clicks `Connect`. **All catalog models for that provider type are enabled automatically** on the provider row (`models: [...type.models]`) with an auto-generated provider name if left blank (e.g. `anthropic`, `openai`).
+    - For standard catalog providers (`Anthropic`, `OpenAI`, `Gemini`, `Bedrock`, `Together`, `Fireworks`): user enters their API key (plus AWS region/secret for Bedrock) and clicks `Connect`. **All catalog models for that provider type are enabled automatically** on the provider row, less its decision-only models (`defaultEnabledCatalogModels`, `lib/onboarding-models.ts`), with an auto-generated provider name if left blank (e.g. `anthropic`, `openai`).
     - For `Azure`: asks for endpoint, API key, and which models/deployment names they have deployed.
     - For `OpenRouter` / `LiteLLM` / `Custom`: uses the existing `/api/config/custom/models` fetch flow (`CustomProvider.tsx`) to verify the key against the upstream endpoint and enable models from its live model list.
   - Connected providers appear as compact green-badged chips (`✓ Anthropic connected`, `✓ OpenRouter connected · + Add another provider`).
 
 - **Part B — Pick Models to Try & Baseline:**
   - Unlocked/active as soon as ≥ 1 provider is connected.
-  - **`Models to try` (multi-select chips/search):** User picks **1 to 8 candidate models** from their connected providers.
+  - **`Models to try` (multi-select chips/search):** User picks **1 to 8 candidate models** from their connected providers. A model found through the search and connected through its provider is selected here once the provider saves, unless it becomes the baseline or the list is full (#281).
   - **`Compare against (Baseline)`:**
     - Inspects `usualModel` across the sessions chosen in Step 2 (matching canonical model IDs across connected providers—e.g. a Claude Code session on `claude-opus-5` matches `anthropic/claude-opus-5` or `bedrock/claude-opus-5`).
     - **Case 1 — Original model is served by a connected provider:** Pre-selects it automatically (`Baseline: anthropic/claude-opus-5 (original session model)`) with a dropdown to change it if desired.
@@ -238,12 +239,12 @@ Entered when the user clicks *"Point your coding agents at our gateway to captur
   - Clicking `Continue →` auto-publishes the gateway config (`POST /api/config/publish`). *(If they only added pass-through or named providers, named model IDs work immediately; auto-routing via `tuneloop-auto` remains an optional follow-up on the `Gateway → Routing` tab.)*
 
 - **Step B2 — Connect Your Coding Agent:**
-  - Automatically mints a gateway API key (`POST /api/keys` with `name: "Default"`, cached in `sessionStorage` so reload doesn't mint duplicates) and displays it with a `Copy` button and a one-time-display note.
-  - **Tabbed harness setup instructions** (`Claude Code` | `Codex` | `opencode` | `pi`), adapted from `deploy/CONNECT.md` with the deployment's real gateway URL (`http://localhost:4318` under local `docker compose`) and the freshly minted `tl_sk_…` key pre-interpolated into copyable snippets, plus links to full client docs (`docs/clients.md` / `deploy/CONNECT.md`).
+  - Mints a gateway API key (`POST /api/keys` with `name: "Default"`) only when the user has no active gateway key (`lib/onboarding-gateway-key.ts`, #286), and displays it once with a `Copy` button. The raw key lives in component memory alone, never `sessionStorage`. Coming back to B2 (a reload, or `Skip setup` then `Finish setup`) with a key already held shows that key's prefix and a `<your-gateway-key>` placeholder in the snippets, and `Mint new key` mints a fresh one on request.
+  - **Tabbed harness setup instructions** (`Claude Code` | `Codex` | `opencode` | `pi` | `Antigravity`, the last since #293), adapted from `deploy/CONNECT.md` with the deployment's real gateway URL (`http://localhost:4318` under local `docker compose`) and the freshly minted `tl_sk_…` key pre-interpolated into copyable snippets, plus links to full client docs (`docs/clients.md` / `deploy/CONNECT.md`). The Claude Code tab also gives a `~/.claude/settings.json` `env` block, which overrides shell exports, and sets `ANTHROPIC_API_KEY` only when no Claude subscription provider is connected (#285).
   - **Live connection check (non-blocking):**
     - Polls every 3 seconds for any captured request on the org (`requests` count > 0, or a lightweight `hasCapturedTraffic` field on onboarding status).
     - Shows `Listening for your first request…` → flips to `✓ Connected! Received your first request.` as soon as they send `"hi"` from their agent.
-  - **Primary CTA:** `Done — Go to Tuneloop` (always enabled — the user does not have to send a test prompt to finish). Marks onboarding `completed` and lands on `/sessions` (where an empty-state note reminds them that completed sessions will appear here and can be replayed under `Benchmarks`).
+  - **Primary CTA:** `Done — Go to Tuneloop` (always enabled — the user does not have to send a test prompt to finish). Marks onboarding `completed` and lands on `/sessions?welcome=gateway` (where a banner reminds them that completed sessions will appear here and can be replayed under `Benchmarks`).
 
 ### 3.8 Skip & Resume Behavior
 - Clicking **`Skip setup`** at any time calls `POST /api/onboarding/skip` (`status = 'skipped'`) and reveals the normal full application shell.
@@ -326,6 +327,7 @@ ON CONFLICT (org_id) DO NOTHING;
      }
      ```
      *Note on `gatewayOrigin`:* Under `docker-compose.yml`, `TUNELOOP_GATEWAY_URL` inside the `control-plane` container is `http://gateway:4318` (Docker internal DNS), whereas the user's host terminal reaches `http://localhost:4318`! Expose an optional `PUBLIC_GATEWAY_URL` env var (set to `http://localhost:4318` in `docker-compose.yml`, or derived on loopback when `TUNELOOP_GATEWAY_URL` is `http://gateway:4318`) so Step B2's copy-paste snippets never hand out `http://gateway:4318` to a host shell.
+     *Added by #280:* `serverNow` and `imports.lastUploadAt`, read in one query so the repo-bundle grace window (§3.2) runs on the database's clock, and `offersDocker` (`SANDBOX_PROVIDERS` names `docker`), which gates the local-Docker privacy copy.
    - `POST /api/onboarding/skip` (`canEditConfig`): sets `status = 'skipped'`.
    - `POST /api/onboarding/complete` (`canEditConfig`): sets `status = 'completed'`.
    - `POST /api/onboarding/resume` (`canEditConfig`): sets `status = 'in_progress'` (or handled via `/onboarding` route in the SPA).
@@ -338,7 +340,7 @@ When the user connects providers in Step 3, `miningModels(db, orgId)` returns al
      - **Tier 1 (Strong mid-tier workhorses — best cost/quality balance for prep, simulator & grading):** `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-5.6-sol`, `gemini-4-carbon`, `gemini-3.1-pro-preview`, `deepseek-v4-pro`, `qwen3.8-max`, `kimi-k3.1-pro`, `glm-5.3`.
      - **Tier 2 (Frontier heavyweights — great quality, higher cost, used if no Tier 1 model is enabled):** `claude-opus-*`, `claude-fable-*`, `gpt-6*-astra`, `gemini-4-argon`, `muse-wonder-*`.
      - **Tier 3 (Fast/lightweight models — fallback only when nothing in Tier 1–2 is available):** `*-flash*`, `*-lite*`, `*-mini*`, `*-luna*`, `claude-haiku-*`.
-   - Match by canonical model suffix (so `openrouter/anthropic/claude-sonnet-5` or `bedrock/claude-sonnet-5` matches `claude-sonnet-5`). If none match known patterns (e.g. a custom local model), fall back to the baseline model or first candidate model.
+   - Match by canonical model suffix (so `openrouter/anthropic/claude-sonnet-5` or `bedrock/claude-sonnet-5` matches `claude-sonnet-5`). If none match known patterns (e.g. a custom local model), fall back to the baseline model or first candidate model. Within a tier, a newer version of a model family ranks first (`compareVersionDesc`, #282).
 
 2. **`judges[]` (pairwise judge panel):**
    - Per `SandboxPanel.tsx`, judges favour their own model family's output.
@@ -356,6 +358,7 @@ In onboarding, two places hit the gateway right after writing rows:
 **Mitigation (do both):**
 - **Publish early:** Step 3 and Step B1 publish the gateway config as soon as the user clicks `Continue →`, before Step 4 / Step B2 renders.
 - **Immediate gateway reconcile endpoint:** Add `POST /internal/config/reconcile` on `crates/gateway/src/app.rs` (authenticated by the existing `TUNELOOP_CONFIG_KEY`-derived internal bearer token already used by `/internal/config/validate`). Calling it triggers an immediate in-process reconcile pass (`store.reconcile()`). Have `POST /api/config/publish`, `POST /api/keys`, and `PUT /api/sandbox` fire-and-forget (or `await` with a short timeout) `validator.reconcile()` when `validator` is configured. That eliminates the 0–30 second `401` cold-start window across the entire product—not just onboarding.
+- **As built (#273):** the endpoint wakes the gateway's reconcile loop and answers once a pass that began after the call has finished (`ReconcileTrigger::now`, `crates/gateway/src/reconcile.rs`). The control plane awaits it after publishing, minting or revoking a key, saving or deleting the sandbox setup, and creating a study, and logs a failure rather than failing the request. The 30-second pass stays as the fallback.
 
 ### 5.5 Component Reuse Map
 Avoid duplicating existing forms and validation logic in `control-plane/apps/server/src/web/src/`:
@@ -375,7 +378,8 @@ Avoid duplicating existing forms and validation logic in `control-plane/apps/ser
 
 - **Browser reload mid-onboarding:**
   - `org_onboarding.status` stays `in_progress`.
-  - Import token (Step 1) and gateway key (Step B2) are cached in `sessionStorage` so reloads don't mint extra keys; if `sessionStorage` was cleared (new browser window), a fresh token can be minted cleanly.
+  - The import token (Step 1) is cached in `sessionStorage` so reloads don't mint extra tokens; if `sessionStorage` was cleared (new browser window), a fresh token can be minted cleanly.
+  - The gateway key (Step B2) is never stored (#286): a reload finds the user's active key and shows its prefix rather than minting another.
   - Connected providers (saved as config rows) and imported sessions (saved in `sessions`) are read from the server on load, so resuming picks up with existing data intact.
 - **Zero local transcripts on the user's machine:**
   - If the user runs the CLI and 0 transcripts exist, or if they run Tuneloop on a clean VM, the secondary link (`Point your coding agents at our gateway…`) is visible from the start on Step 1.
@@ -392,31 +396,33 @@ Avoid duplicating existing forms and validation logic in `control-plane/apps/ser
 
 ## 7. Implementation Plan (Stacked PRs)
 
+*Built as planned: PR 1 to PR 5 are #273 to #277, merged on 2026-12-04, with the follow-ups in the status line. Where the build differs from the plan, it is noted below.*
+
 Following repository conventions (worktrees off `origin/main`, red→green route/store tests first, UI copy table confirmed before landing UI PRs):
 
-1. **PR 1 — Gateway immediate reconcile + public gateway URL plumbing:**
+1. **PR 1 (#273) — Gateway immediate reconcile + public gateway URL plumbing:**
    - Add `POST /internal/config/reconcile` on `crates/gateway` behind the internal bearer token, wire `Validator.reconcile()` in `@tuneloop/cp-config`, and invoke it from `POST /api/config/publish`, `POST /api/keys`, and `PUT /api/sandbox`.
    - Add `PUBLIC_GATEWAY_URL` (`http://localhost:4318` in `docker-compose.yml`) so control-plane onboarding snippets show the host-reachable gateway URL rather than `http://gateway:4318`.
 
-2. **PR 2 — Onboarding store, migration `024_onboarding.sql`, and backend routes:**
+2. **PR 2 (#274) — Onboarding store, migration `024_onboarding.sql`, and backend routes:**
    - Migration `024_onboarding.sql` with backfill marking existing active orgs `completed`.
    - Optional `orgName` default on `POST /api/auth/signup`; `onboardingStatus` exposed on `GET /api/auth/me`.
    - Auto-complete onboarding inside `createStudy`.
    - `GET /api/onboarding/status`, `POST /api/onboarding/skip`, `POST /api/onboarding/complete`, `POST /api/onboarding/resume` with full route + isolation tests (`routes/onboarding.test.ts`).
 
-3. **PR 3 — Minimal first-run signup + Onboarding shell + Step 1 (Import) & Step 2 (Choose Sessions):**
+3. **PR 3 (#275) — Minimal first-run signup + Onboarding shell + Step 1 (Import) & Step 2 (Choose Sessions):**
    - Streamlined two-field `Auth.tsx` when `anyOrgs === false`.
    - Full-screen `<Onboarding />` container in `App.tsx` + `Skip setup` + masthead `Finish setup` button when skipped.
-   - Step 1 (immediate CLI command with `sessionStorage` token cache, local-Docker privacy copy, Node 22 Docker fallback, live `GET /api/onboarding/status` poller).
-   - Step 2 (`1 recent` / `3 recent` / `Choose sessions` presets, ≥2-turn preference, inline selected session cards).
+   - Step 1 (immediate CLI command with `sessionStorage` token cache, local-Docker privacy copy, Node 22 Docker fallback, live `GET /api/onboarding/status` poller). The Docker fallback was removed in dde9d0a (§3.2), and the Welcome screen came after, in #279.
+   - Step 2 (`1 recent` / `3 recent` / `Choose sessions` presets, ≥2-turn preference, inline selected session cards). Built with a preference for sessions that made tool calls instead (§3.3).
 
-4. **PR 4 — Step 3 (Providers & Models), Step 4 (Review & Run), and Post-Run Welcome:**
+4. **PR 4 (#276) — Step 3 (Providers & Models), Step 4 (Review & Run), and Post-Run Welcome:**
    - Step 3 provider tiles + model search, auto-enabling catalog models on save, custom/OpenRouter/LiteLLM support, subscription-provider filtering, baseline auto-match + skippable nudge, auto-publish on continue.
    - Deterministic `miningModel` and cross-family `judges[]` auto-selection (`lib/onboarding-models.ts` + unit tests).
    - Step 4 consolidated Review & Run screen (Docker/Modal toggle, expandable judging/prep/rubrics editor, cost & Docker runtime callout, one-click `Run Study`).
    - Dismissible first-study orientation banner on `StudyPage.tsx` (`?welcome=1`).
 
-5. **PR 5 — Secondary Gateway Capture Quickstart (Steps B1 & B2) + README update:**
+5. **PR 5 (#277) — Secondary Gateway Capture Quickstart (Steps B1 & B2) + README update:**
    - Step B1 provider setup (including subscription pass-through types) + auto-publish.
-   - Step B2 auto-minted gateway key + copy-paste tabs for `Claude Code`, `Codex`, `opencode`, and `pi` + non-blocking live request poller + completion handoff to `/sessions`.
+   - Step B2 auto-minted gateway key + copy-paste tabs for `Claude Code`, `Codex`, `opencode`, and `pi` + non-blocking live request poller + completion handoff to `/sessions`. Since then the key is minted only when the user has none and is never stored (#286), and an `Antigravity` tab joined (#293).
    - Simplify `README.md` ("With Docker Compose") to reflect the guided first-run onboarding flow.
