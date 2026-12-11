@@ -1,18 +1,36 @@
 # Session grading
 
-Status (2026-11-13): built under AL-212 (PR #150, merged 2026-11-10), a
+Status (2026-12-11): built under AL-212 (PR #150, merged 2026-11-10), a
 commit per step of the order of work below. It covers pieces 5 to 8 of
 [session-config-replay.md](session-config-replay.md) for studies
 ([studies.md](studies.md)): the grader's inputs, the session grader, the
 pairwise judge, and results. See [Implementation notes](#implementation-notes)
 for the calls made while building. Studies in prod have been graded, judged
-and rated since 2026-11-11. What [Later](#later) lists is not built.
+and rated since 2026-11-11. What [Later](#later) lists is not built. Since
+then:
 
-Each study run is graded as a task replay's cell is, then judged pairwise
+- the judge's budget scales with its evidence (AL-267, #195);
+- tests and gates are off for studies: a run is scored by its grader alone
+  (AL-277, #210);
+- task replay, the task grader, its rubrics and `replay/judging.py` were
+  removed with task mining (#213, 2026-11-17), so this machinery now serves
+  studies alone;
+- each study keeps its own grading and judging rubrics, copied from the
+  defaults when it is made and editable then (#240, migration 070;
+  [studies.md](studies.md), "Grading");
+- a decision list the model can't give is empty, not a failed prep (AL-326,
+  #284; "The decision list (step 2)" below);
+- the study page's results were reworked in #290
+  ([benchmarks-ux.md](benchmarks-ux.md)).
+
+Each study run is graded in its own sandbox at its end, then judged pairwise
 against the other configs' runs of the same session. The two combine into one
-rating per config. Most of the machinery is task replay's (`replay/grader.py`,
-`rubrics.py`, `score.py`, `pairwise.py`, `judging.py`), with a session's
-reference and rubric in place of a task's.
+rating per config. The machinery came from task replay and stays where it was:
+the grader's Claude Code run and the trace it reads (`replay/grader.py`), the
+rubrics' arithmetic (`rubrics.py`), the score (`score.py`), and the judge's
+budget and the ratings (`pairwise.py`). What is the session's own is in
+`study/`: the session grader (`grade.py`), the pairwise judge (`judge.py`),
+and queueing, judging and rating a study's pairs (`judging.py`).
 
 ## Decisions (the user's, 2026-11-10)
 
@@ -29,27 +47,29 @@ reference and rubric in place of a task's.
 - **One decision list per session,** extracted once from the prod transcript
   when the session is prepped. Every run of the session is graded against the
   same list.
-- **Grades and judging combine as they do today:** each run's grade and the
-  pairwise verdicts go into one Bradley–Terry fit, the combined Elo.
+- **Grades and judging combine as they did for task replay:** each run's
+  grade and the pairwise verdicts go into one Bradley–Terry fit, the combined
+  Elo.
 - **No noise floor for now.** Each config runs once per session.
 - **The grader is Claude Code (`claude -p`) in the run's own sandbox,** after
-  the verifier, where a cell's grader runs today.
+  the verifier, where a task cell's grader ran.
 - **The pages look as they do for task replay:** a run page gets the cell
   page's Grade and Judge sections, and a study page gets the dataset page's
-  results.
+  results. (Those pages went with task replay in #213; the study page's
+  results have their own layout since #290: [benchmarks-ux.md](benchmarks-ux.md).)
 
 ## Must handle: several worktrees
 
 A whole session often changes more than one worktree or branch: the
-developer makes one per change, and the candidate makes its own. Today each
-side keeps only one place's changes:
+developer makes one per change, and the candidate makes its own. Before
+AL-212 each side kept only one place's changes:
 
-- **The run's patch:** `changes.py pick` considers every worktree and branch
-  that is new or moved, and keeps only the one with the most files changed.
-- **The reference:** the driver's `reference.patch` is of the one checkout the
-  calls changed most (`driver.py`, `task.json`'s `checkout`).
-- **The judge:** `pairwise.prepare` makes one worktree per side and applies
-  that side's one patch to it.
+- **The run's patch:** `changes.py pick` considered every worktree and branch
+  that was new or moved, and kept only the one with the most files changed.
+- **The reference:** the driver's `reference.patch` was of the one checkout
+  the calls changed most (`driver.py`, `task.json`'s `checkout`).
+- **The judge:** `pairwise.prepare` made one worktree per side and applied
+  that side's one patch to it (now `study/judge.py` `prepare`).
 
 That fit a task, which works in one place. Under these decisions a run is
 graded on the whole outcome, so a dropped worktree would mis-grade it.
@@ -63,8 +83,9 @@ graded on the whole outcome, so a dropped worktree would mis-grade it.
   isolated subagent's worktree is left out and flagged.
 - **The run's patch:** `pick` keeps a patch per branch (and per detached
   worktree) with changes, read as the driver reads the reference's (AL-219),
-  labelled the same way, not only the largest. The verifier's tests still run
-  in one tree, the one with the most changes, as today (my call). After each
+  labelled the same way, not only the largest. The verifier's tests, when
+  they run (off for studies since AL-277), run in one tree, the one with the
+  most changes (my call). After each
   agent run the cell runs `changes.py follow`, so a branch the candidate
   deletes in a later run keeps its last tip, as the reference's does. A patch
   from a tree no commit holds (a base with starting work laid over it, or
@@ -87,7 +108,7 @@ worktree from its own repo's checkout.
 ## Inputs (piece 5)
 
 Everything comes from what the run and the prep kept, as the task grader and
-judge read a cell's today (`grader.inputs`, `pairwise.side`).
+judge read a cell's (now `study/grade.py` `inputs` and `study/judge.py` `side`).
 
 **Per run:**
 
@@ -112,7 +133,7 @@ judge read a cell's today (`grader.inputs`, `pairwise.side`).
 - `decisions.json`: the decision list (below).
 - `session.txt` (my call): the prod session's conversation, user and
   assistant messages only, for what the developer asked and said. The grader
-  reads it with its tools, as it reads a task's history today.
+  reads it with its tools, as it read a task's history.
 - `/tr/attached/`: the images and files the developer sent (AL-215), every
   one of the session's, whether or not the run sent its message.
   `session.txt` points at each file where the developer sent it, and the
@@ -137,18 +158,21 @@ transcript. One structured call, kept on the prep beside the reference.
   be in the outcome. A candidate that never made the mistake meets it.
 
 The grader marks each decision honoured, violated or not applicable, with
-evidence. Like a review's findings today, these are counted in the arithmetic
-(`rubrics.compose`), not scored by the model.
+evidence. Like a review task's findings were, these are counted in the
+arithmetic (`rubrics.compose`), not scored by the model.
 
 ## The session grader (piece 6)
 
 It runs at the end of each study run, in its sandbox, after the verifier, as a
-cell's grader phase does (`cell.py`, `grader.run`): Claude Code on the study's
-grader model, its calls through the relay as the run's `grader` part, with
-`--max-budget-usd` and a timeout.
+task cell's grader phase did: `cell.run` calls the grader phase its caller
+passes (`study/grade.py` `phase`), which asks Claude Code (`grader.ask`) on the
+study's grader model, its calls through the relay as the run's `grader` part,
+with `--max-budget-usd` and a timeout.
 
-**A session rubric** in `rubrics.py`, with labels as today (the model picks a
-label, the host scores it):
+**A session rubric** in `rubrics.py`, with labels as the task rubrics had them
+(the model picks a label, the host scores it). These are the defaults; since
+#240 each study is graded by its own copy ([studies.md](studies.md),
+"Grading"):
 
 - **Outcome:** does the final tree do what the reference does? This is the
   reference patches against the run's, read in the worktrees. It has the
@@ -159,7 +183,8 @@ label, the host scores it):
   additions or omissions? This is `_SCOPE_CODE`, as every rubric has it.
 - **Quality:** correctness and tests, as the implement rubric asks them.
 
-The score is composed with the verifier's gates as a cell's is (`score.py`).
+The score is composed with the verifier's gates as a task cell's was
+(`score.py`).
 For now it is the grader's alone (`score.SESSION_GATES`, AL-277): no gates,
 no fail-on-base, no files_touched.
 A session with an empty reference is graded on decisions, scope and what it
@@ -167,11 +192,13 @@ told the user (my call).
 
 ## The pairwise judge (piece 7)
 
-As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
+As task replay's was, with configs as the sides: `study/judging.py` queues,
+judges and rates, `study/judge.py` is the judge, and `pairwise.py` keeps the
+budget and the ratings.
 
 - **Queued** when a study's runs have all ended: every pair of configs' runs
   on each session, the baseline's included. A and B and the judge are drawn
-  per pair, as today.
+  per pair, as task replay drew them.
 - **Run** in a fresh sandbox from the session's snapshot with the harness
   image mounted, as its runs had, with no network. The session snapshot is tagged `start`, so a
   worktree at `start` with a side's patches applied works as it does for a
@@ -193,8 +220,9 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
   the developer's images and files at `/tr/attached/` (the path both sides'
   runs had them at, so each side's `conversation.txt` names a file the judge
   can read), and `JUDGE.md` with a session pair rubric (outcome, decisions,
-  scope, quality).
-- **Kept** in a `study_comparisons` table (my call): it mirrors
+  correctness, tests and scope; answers, decisions, support and scope for an
+  empty reference), the study's own criteria since #240.
+- **Kept** in a `study_comparisons` table (my call): it mirrors task replay's
   `replay_comparisons`, keyed by study runs instead of cells.
 - **Rated** when no comparison is left: one pool per study, overall only (my
   call). A session has no single task type to slice by. The study is `done`
@@ -202,17 +230,19 @@ As task replay's (`judging.py`, `pairwise.py`), with configs as the sides:
 
 ## Results (piece 8)
 
-The dataset page's results, with configs as the sides:
+What the dataset page computed, with configs as the sides. Where the study
+page shows it (its Results card and Quality vs. cost chart since #290) is in
+[benchmarks-ux.md](benchmarks-ux.md).
 
-- **Leaderboard:** each config's combined, pairwise and per-run Elo, with
+- **Ratings:** each config's combined, pairwise and per-run Elo, with
   intervals, its mean grade, and its cost and time per session.
-- **Quality against cost:** the same chart, one point per config.
+- **Quality against cost:** one point per config.
 - **The verdict:** each candidate against the baseline, with the interval. The
   dataset page's Routing section (rules per task type) doesn't carry over: a
   study already is the rule (my call).
-- **Run page:** the Grade section (the rubric's criteria with evidence, the
-  decisions marked, the gates) and the Judge section (each comparison from
-  this run's side), as the cell page has them.
+- **Run page:** the grade (the rubric's criteria with evidence, the decisions
+  marked, the gates) and each comparison from this run's side, as the cell
+  page had them.
 
 ## Order of work
 
@@ -241,13 +271,15 @@ confirmed.
   the record (`record` now keeps each HEAD), the old tip, or the commit it
   was made at.
 - `agent.patch` is still the place with the most files, and the tests and
-  fail-on-base run there, so task replay grades as before. The labels are in
+  fail-on-base run there when tests are on (off for studies since AL-277), so
+  task replay graded as before until it was removed (#213). The labels are in
   the cell's `detail.verifier.patches`, each patch a blob,
   `verifier/patches/<file>`.
 
 **The decision list (step 2).**
 
-- `study/decisions.py`: one structured call, effort medium, over the prod
+- `study/decisions.py`: one structured call (the `record_decisions` tool,
+  named `decisions` before AL-326), effort medium, over the prod
   conversation as `conversation()` renders it: the developer's messages
   headed by `[turn N]`, the agent's text, AskUserQuestion and ExitPlanMode
   with the answers, and calls the developer refused, with what they said.
@@ -258,7 +290,14 @@ confirmed.
 - Each decision is `{id, turn, decided, made}`. A turn the session doesn't
   have is kept as null; one with nothing decided is dropped.
 - Kept in `session_prep.decisions` (051). Prep VERSION 3, so live studies'
-  sessions are prepped again. A model that gives no list fails the prep.
+  sessions are prepped again. A model that gave no list failed the prep, and
+  a prep that fails for good fails its session's runs. Since AL-326 (#284) a
+  model error other than an outage leaves the list empty, with a line in the
+  worker's log, and the prep goes on (`worker._prep`); an outage
+  (`llm.Unavailable`) still fails the prep, which is tried again.
+  `Model.structured()` also reads a tool input whose array or object came
+  back as a JSON string, and asks once more, with the error as the tool's
+  result, when the input doesn't fit the tool's schema.
 
 **The grader (step 3).**
 
@@ -273,7 +312,7 @@ confirmed.
   nothing it is about", so a run that never built a part loses under
   outcome, not twice.
 - Gates: a session whose reference has patches is gated as an implement cell
-  is (changed files, existing tests). An empty one is gated on output only.
+  was (changed files, existing tests). An empty one is gated on output only.
   Both are off for now, with the tests they read (AL-277).
 - `cell.run` takes the grader phase as `grade`, and `SESSION_LIMITS.grade` is
   now true. The study's grader gets the reference and decisions on its
@@ -288,13 +327,16 @@ confirmed.
 - `study_comparisons` (051). Ratings go to `replay_ratings` under pool
   `study:<id>` rather than a table of their own (my call), with the baseline
   config as the anchor and overall scope only.
-- Only graded runs are sides, as task replay judges only graded cells.
+- Only graded runs are sides, as task replay judged only graded cells.
 - A place's worktree is made at `start` for the session's own checkout as it
   started; otherwise at `base` when the repo has it, else `start`. A patch
   that doesn't apply whole is applied with `--reject` and noted
-  (`detail.patch_notes`), as task replay does.
+  (`detail.patch_notes`), as task replay did.
 - The judge's version is its own hash (prefixed `s`), so a change to the task
-  judge's rules doesn't re-judge studies.
+  judge's rules didn't re-judge studies. Since #240 it hashes the study's own
+  judging, its rules and each rubric's criteria (`judge.version`): a study
+  with edited criteria judges its pairs again, while the defaults hash as
+  before, so their comparisons are still read.
 - `studies` gained `judging` and `rated_at`. A study with nothing to compare
   is rated and done in the same pass. Each move commits with its work (review
   of #150): a study turns `judging` in the same transaction that queues its
@@ -302,7 +344,7 @@ confirmed.
   and `done` in the one that saves its ratings, so a rating that fails leaves
   it judging, to be rated again. Cancelling a judging study cancels its
   queued comparisons; one cancelled while judging is not rated (my call;
-  task replay rates what it judged).
+  task replay rated what it judged).
 
 **The pages (step 5).**
 
@@ -313,7 +355,8 @@ confirmed.
   baseline's is shown beside it. Each bootstrap resample is anchored on the
   baseline, so the interval is the distance from it.
 - Configs are named `Baseline` and `#n label`, as the configs table numbers
-  them.
+  them. On a study of models alone they are `Baseline (<model>)` and the
+  model (#290, `pages/studies/results.ts` `configNames`).
 
 ## Later
 

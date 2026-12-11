@@ -1,12 +1,28 @@
 # Studies: a rule, the sessions it touches, and a run of each under each config
 
-Status (2026-11-13): built in PR #143, merged 2026-11-10, and running in prod
+Status (2026-12-11): built in PR #143, merged 2026-11-10, and running in prod
 since then. See [Implementation notes](#implementation-notes) for the calls
-the design left open, and [benchmarks-ux.md](benchmarks-ux.md) for the Dec 2026
-Benchmarks tab UX overhaul. It covers pieces 2 to 4 of
+the design left open. It covers pieces 2 to 4 of
 [session-config-replay.md](session-config-replay.md). Grading, judging and
 results (pieces 5 to 8) are in [session-grading.md](session-grading.md),
-built under AL-212.
+built under AL-212. Built since, each in its section below:
+
+- reusing runs (AL-245, #182), sessions chosen by hand (AL-258, #187),
+  effort (AL-270, #201) and a run's progress (AL-268, #204), all 11-13 to
+  11-16; a prep's progress (AL-274, #212, 11-17);
+- on main with #196 (2026-11-20): studies of models alone (#205), adding to a
+  study (AL-286, #216), the study's steps (AL-295, #230; AL-296, #231) and
+  the live call list (AL-297, #232);
+- each study's own grading and judging (#240, 11-20);
+- Kubernetes sandboxes (#239, 11-27);
+- Antigravity as a fifth harness (#292 to #295, migration 076, 12-09);
+- the tab opened to every role, each study held to the sessions its maker
+  may open (#297, 12-09).
+
+Task mining and the old Benchmarks tab were removed in #213 (2026-11-17), so
+studies are the only replay. The tab's pages were reworked in #290 and #299;
+their layout is in [benchmarks-ux.md](benchmarks-ux.md), and this doc keeps
+the decisions.
 
 - **One action.** A study is created with its sessions (chosen by hand, a
   number to pick at random, or both) and its run settings. It then picks its
@@ -15,12 +31,13 @@ built under AL-212.
   ([draft-routing-configs.md](draft-routing-configs.md)).
 - **A shorter pipeline.** Runs go session snapshot (with the harness image
   mounted) → run.
-  Task mining's later stages are not used.
-- **Two paths** (built 2026-11-16: docs/local-session-import.md, piece 9 and
-  Status, step 5). A whole-session study, models to try against a baseline
-  model with no rule entries, runs each model as itself with no draft, needs
-  no signals, classifier or published routing, and is the dialog's first
-  form. A rule with entries, as below, is the advanced path.
+  Task mining's later stages were never used, and task mining is gone (#213).
+- **Two paths** (#205, on main with #196 on 2026-11-20:
+  docs/local-session-import.md, piece 9 and Status, step 5). A whole-session
+  study, models to try against a baseline model with no rule entries, runs
+  each model as itself with no draft, needs no signals, classifier or
+  published routing, and is the dialog's first form. A rule with entries, as
+  below, is the advanced path.
 
 ## What a study is
 
@@ -50,8 +67,9 @@ built under AL-212.
 - **Effort** (AL-270): the effort the baseline's runs start their harness
   at, and the one every candidate's do ("Effort", below).
 - **Run settings:** the simulated user's, the environment agent's and the
-  grader's models, and how many runs go at once. They are the Run models
-  dialog's, without effort, which is each config's own.
+  grader's models, each the organization's mining model unless set, and how
+  many runs go at once (the organization's `max_sandboxes` unless set, at
+  most 32). Effort is not one of them: it is each config's own.
 - **Grading:** what its grader and judge are told and asked, a copy of the
   mining service's defaults with any criteria the user edited, fixed once the
   study is made ("Grading", below).
@@ -72,11 +90,12 @@ built under AL-212.
   published routing sends them. So the arms of a study differ only where the
   rule says, and a config is what publishing the rule as the whole routing
   would serve.
-- **A config with no entries is its one model** (2026-11-16): it runs as that
-  model, as a one-model baseline does, with no draft, and its identity is
-  `model:<m>`. One equal to a one-model baseline, at the baseline's effort, is
-  left out, as one equal to the base is with a current-routing baseline; the
-  baseline's model at another effort is a config of its own.
+- **A config with no entries is its one model** (#205, on main 2026-11-20):
+  it runs as that model, as a one-model baseline does, with no draft, and
+  its identity is `model:<m>`. One equal to a one-model baseline, at the
+  baseline's effort, is left out, as one equal to the base is with a
+  current-routing baseline; the baseline's model at another effort is a
+  config of its own.
 - **Nothing stands behind Everything else.** Its list is the one model, with
   no fallback. A request that model can't serve, such as a long-context turn
   past a small window, fails visibly, as it would if the config were
@@ -86,10 +105,13 @@ built under AL-212.
   its own. A turn it can't serve goes to Everything else, as any rule's does.
 - **The block's other settings are the published ones**: `model_id`, the
   horizon, the switch threshold, the cooldown and the rest of the EV
-  settings. Rank prices are written when the draft is validated, and
-  `use_subscription_models_first` is off, as for every draft.
+  settings. With no routing published, a study with entries and a one-model
+  baseline starts its drafts from `model_id: tuneloop-auto`, the other
+  settings at their defaults (#291). Rank prices are written when the draft
+  is validated, and `use_subscription_models_first` is off, as for every
+  draft.
 - **Two entries that overlap without nesting** are refused by the validator
-  (`AmbiguousRules`, `crates/core/src/routing.rs:1324`). The study is not
+  (`AmbiguousRules`, `crates/core/src/routing.rs:1351`). The study is not
   made, and the error names both rules.
 - **The base routing is the baseline's alone.** With a current-routing
   baseline, the baseline runs the published routing block, with the study's
@@ -113,10 +135,14 @@ built under AL-212.
   twice, and the dialog shows it as "same as baseline". Since the base's
   default may name several models and a config's names one, few
   combinations are. At another effort it is a config of its own.
-- **Limits:**
+- **Limits** (`study-rule.ts`):
   - at most 8 configs besides the baseline;
-  - at most 1,000 runs (sessions × configs, the baseline included), the same
-    limit a replay run has on cells (`MAX_CELLS`).
+  - at most 1,000 runs (sessions × configs, the baseline included,
+    `MAX_STUDY_RUNS`), the limit task replay had on a run's cells;
+  - a study made by someone below admin: at most 100 runs
+    (`MAX_NON_ADMIN_STUDY_RUNS`), kept when sessions or configs are added
+    to it later, and its maker has at most 2 studies selecting, running or
+    judging at once (`MAX_NON_ADMIN_ACTIVE_STUDIES`, a 409) (#297).
 
   These are guards. Cost and combinations are still deferred work.
 
@@ -129,15 +155,17 @@ or null for the harness's own default. The New study dialog starts both at
 
 - **Each config keeps its own** (`study_configs.effort`, migration 058). A
   run's claim reads it into the cell's settings, and the cell starts every
-  agent run with it, as a replay cell does: `--effort` for Claude Code,
+  agent run with it (`replay/harness.py`): `--effort` for Claude Code,
   `model_reasoning_effort` (and its subagents') for Codex, `--variant` for
-  opencode, `--thinking` for pi. Claude Code's subagents are sent it too,
-  and pinned Codex 0.166 sends `max` as given (both checked against a stub,
-  2026-11-16).
+  opencode, `--thinking` for pi, `--effort` for Antigravity's `agy` (#295).
+  Claude Code's subagents are sent it too, and pinned Codex 0.166 sends
+  `max` as given (both checked against a stub, 2026-11-16).
 - **One rung for every harness, and for the whole run.** The harness asks
   every turn at it, whatever model the turn routes to, and the gateway
-  rounds it to the rungs that model declares (`rung_for`). A different
-  effort per routed model would be routing's to set, not the harness's.
+  rounds it to the rungs that model declares (`rung_for`). A custom
+  provider's model declares none, so it gets the effort unrounded
+  ([custom-providers.md](custom-providers.md)). A different effort per
+  routed model would be routing's to set, not the harness's.
 - **Efforts make no configs.** Candidates differ by what they route; the
   efforts only set how each config is asked.
 - **The harness's own default isn't neutral,** which is why the dialog
@@ -195,8 +223,8 @@ when it is and fixed from then on, wording and weights alike. The user's calls
   by, which `grade.json` carries (`score.check_grader`). **Its pairs are
   judged by its own judging** (`Judged.judging`, `Comparison.judging`).
 - **What it changed is marked** (`changed: {grading, judging}`), for its
-  Grading tab's "Default" or "Changed for this study". A study made before
-  has none, and reads as the default.
+  Grading tab's "Default" or "Customized for this study" (#299). A study
+  made before has none, and reads as the default.
 - **Reuse follows the grading, not the judging** ("Reusing runs"). A
   comparison is reused only under the same judging: `judge.version` hashes
   the judging's rules and criteria the way it hashed the code's, so the
@@ -228,20 +256,24 @@ when it is and fixed from then on, wording and weights alike. The user's calls
 
 ## Picking sessions
 
-The mining worker claims a `selecting` study with a lease, as it claims a
+The mining worker claims a `selecting` study with a lease, as it claimed a
 dataset, and works through it a few sessions at a time:
 
 1. **Pick** the sessions it was given by hand first, then sessions at random
    from `tr_mineable_sessions(org, since, until)`
    (`migrations/042_dataset_filters.sql:35`): session start in the range,
    rebuilt, and not synthetic. Only sessions whose `source` is a harness that
-   replay runs are picked (`claude-code`, `codex`, `opencode`, `pi`), and none
-   the study already picked.
+   replay runs are picked (`claude-code`, `codex`, `opencode`, `pi`, and
+   `antigravity` since #295; `study/db.py` `HARNESSES`), and none the study
+   already picked. A study made by someone below admin picks at random only
+   from the sessions its maker may open, their own and, for a team lead,
+   their team's at the session's start (`studies.settings.scope`,
+   `study/db.py` `_pick_sql`; #297).
 2. **Label** their turns with
    `router labels --org … --sessions … --drafts <config>,…`, the base's
    draft first with a current-routing baseline. The labels come back as
-   today, and for each turn, so does the list each draft's routing picks
-   (`Routing::list_for`). The classifier and the routing are the gateway's
+   without drafts, and for each turn, so does the list each draft's routing
+   picks (`Routing::list_for`). The classifier and the routing are the gateway's
    own, so there is no second implementation of either to drift.
 3. **Keep** a session when both hold:
    - some turn is routed to a different list of models under some candidate
@@ -271,19 +303,21 @@ Notes:
   one-model baseline of another model, that touches nearly every session.
 - **Labelling spends the organization's classifier** on turns that no request
   labelled before. The study records what it spent.
-- **A study with no draft labels nothing** (2026-11-16): models alone
+- **A study with no draft labels nothing** (#205): models alone
   against a one-model baseline. Each session's turns come from its document,
   every one touched, so its exposure is 1 and nothing is spent.
-- **`build_draft` moves to core** (`crates/gateway/src/reconcile.rs:451`), so
-  `router labels` builds a draft's `Routing` exactly as the gateway serves
-  it.
+- **A draft's `Routing` is built in core** (`RoutingDraft::build`,
+  `crates/core/src/store.rs:473`), the one definition the gateway serves it
+  by (`build_drafts`, `crates/gateway/src/reconcile.rs:490`), so
+  `router labels` builds it exactly as the gateway serves it.
 - **The `--drafts` answer is a key of its own** in `router labels`' JSON,
   present only when drafts are asked for. The pinned fixture
-  (`mining/tests/fixtures/router_labels.json`) and the segmenter's reading are
-  unchanged.
+  (`mining/tests/fixtures/router_labels.json`) was unchanged, and so was the
+  task segmenter's reading until #213 removed it (`labels.py` reads it
+  now).
 - **A publish while sessions are being picked** moves no config, since the
   configs and the base are frozen drafts. It can change the classifier that
-  labels the rest, as it can while a dataset mines. That is the accepted
+  labels the rest, as it could while a dataset mined. That is the accepted
   classifier noise.
 - **An organization that can't be labelled** (`router labels` answers
   `refused`) fails the study with the reason. The dialog checks for this
@@ -302,8 +336,9 @@ chosen from a search list in the dialog.
   random ones alone, so it may be 0 (057 relaxes its check). Before 057 a
   study had no chosen sessions, so the old rows read the same.
 - **Refused when a study can't run one,** with a 400 that names each and why:
-  no such session (another organization's included), not rebuilt yet, a
-  replay's own (`synthetic`), or run in a harness replay doesn't run. These
+  no such session (another organization's included, and, for a maker below
+  admin, one they may not open: #297), not rebuilt yet, a replay's own
+  (`synthetic`), or run in a harness replay doesn't run. These
   are `tr_mineable_sessions`' conditions and the harness check, without the
   range. Nothing is written.
 - **Anywhere in time.** The range is the random picks' alone.
@@ -313,8 +348,8 @@ chosen from a search list in the dialog.
 - **Kept touched or not.** Only a start that won't resolve (`no_start`)
   drops one, since then it can't run. An untouched one runs every config the
   same way as the baseline, which costs runs and shows as 0 touched turns.
-- **Counted in the limits:** (chosen + random) × configs is at most 1,000
-  runs.
+- **Counted in the limits:** (chosen + random) × configs is at most the
+  study's run limit (1,000, or 100 below admin: "Limits", above).
 - **The read's `sessionsWanted`** is chosen + random, so "kept / wanted"
   still reads as before; `sessionsChosen` is the chosen count, and each kept
   session says whether it was chosen.
@@ -323,26 +358,32 @@ chosen from a search list in the dialog.
 
 Every run goes **session snapshot (with the harness image mounted) → run**,
 split between the
-two loops the way task mining and replay split today:
+two loops the way task mining and replay split:
 
-- **The mining worker** claims a kept session's prep, as it claims a task's
+- **The mining worker** claims a kept session's prep, as it claimed a task's
   snapshot. It makes the session snapshot and the prep. It has to be this
   loop, because only the mining Deployment mounts the repo mirrors
   (`deploy/k8s/mining.yaml`) that a session snapshot's checkout is built
   from.
 - **The replay loop** (`python -m tuneloop_mining replay`) claims a queued
-  run once its session's prep is ready, as it claims a cell. It is held to
-  the organization's `max_sandboxes` and the study's parallel setting, builds
+  run once its session's prep is ready, as it claimed a cell. It is held to
+  the organization's `max_sandboxes` and the study's parallel setting, makes
   or waits for the organization's harness image, and runs.
 
-- **The session snapshot, as today:** `image.session_snapshot`, claimed
-  through `tr_session_snapshots` by its key (`worker._session_snapshot`). Two
-  sessions that start the same way share one.
+- **The session snapshot, as task mining made it:**
+  `image.session_snapshot`, claimed through `tr_session_snapshots` by its
+  key (`worker._session_snapshot`). Two sessions that start the same way
+  share one.
 - **The harness image, mounted into the session snapshot's sandbox**
   (AL-284, [sandbox-images.md](sandbox-images.md)).
-  - Built once per organization, provider and harness bundle, from
-    `replay/harness.Dockerfile`, when a study starts (`harness_image.prebuild`,
-    while its sessions are prepped); a run that finds none builds it then.
+  - Made once per organization, provider and harness bundle, when a study
+    starts (`harness_image.prebuild`, while its sessions are prepped); a run
+    that finds none makes it then.
+  - Pulled on Docker and Kubernetes: the image CI publishes for the bundle
+    (`ghcr.io/tuneloop/harness`, AL-288). Docker builds it from
+    `replay/harness.Dockerfile` only when the pull fails; Kubernetes, which
+    has no image builder, only pulls. Modal builds it in the organization's
+    workspace (`harness_image.PULLS`, `BUILDS`).
   - Every config and every repeat of a session starts from the same snapshot
     with the same harness image, so the sandbox is byte-identical across arms,
     which is what a comparison needs.
@@ -357,8 +398,8 @@ two loops the way task mining and replay split today:
       developer gave);
     - the environment agent's captured calls.
   - The session's calls are classified first (`outside.classify`). Its
-    findings are kept per session (`db.findings`), so a session that task
-    mining already classified isn't asked again.
+    findings are kept per session and version (`db.findings`), so a session
+    already classified isn't asked again.
   - The test command is `prep.tests_of`'s guess from the checkout's root
     markers, with its baseline at the start. No verifier picks tests. For
     now a study's runs run no tests (`SESSION_LIMITS.tests`, AL-277), so
@@ -373,7 +414,8 @@ two loops the way task mining and replay split today:
   - Its reference, below, made last. A replay that can't finish (a sandbox
     failure, `snapshot.RunError`) fails the prep, which is tried again, as
     any prep failure is.
-- **The run** is the cell, with the session's prep in place of a frozen task:
+- **The run** is the cell (`replay/cell.py`), the engine task replay ran,
+  with the session's prep in place of a frozen task:
   - no history, since it starts where the session started;
   - the session's own harness (`sessions.source`);
   - the config's served id as the candidate model, or the one-model
@@ -385,8 +427,8 @@ two loops the way task mining and replay split today:
     simulated user's answers besides, so an answer never takes a later
     message's run nor goes unsent after the last (AL-243). `ANSWERS_BLOCKED`
     bounds the answers, and `(turns) × ANSWERS_BLOCKED` the runs. The
-    simulated user may still end sooner. This replaces the cell's `MAX_RUNS`
-    of 8. A candidate that finished and only offers more (a PR, a deploy,
+    simulated user may still end sooner. This replaced a task cell's 8 agent
+    runs. A candidate that finished and only offers more (a PR, a deploy,
     more changes) is not answered: the simulated user moves on or ends.
   - once no message is left, the final decision reads both sessions
     (AL-264). It may nudge a candidate that has changed nothing where the
@@ -408,25 +450,27 @@ two loops the way task mining and replay split today:
     candidates cheaper than their support, so the comparison graded them on
     less of the session than the run beside them.
   - generous time limits, since a whole session is longer than a task: 2
-    hours per agent run (the cell's is 30 minutes) and a 24-hour sandbox (the
-    cell's is 3 hours). Each is one constant. No session is dropped for its
-    length. The lease stays at 3 hours: it is renewed after every agent run,
-    so it outlasts any one run.
+    hours per agent run (a task cell's was 30 minutes) and a 24-hour sandbox
+    (a task cell's was 3 hours), in `cell.SESSION_LIMITS`. No session is
+    dropped for its length. The lease is 4 hours (`STUDY_RUN_LEASE_S`): it
+    is renewed after every agent run, so it outlasts any one run.
 
   - the verifier phase runs: the candidate's patches, and the tests on the
     final tree, which piece 5 hands the grader. For now it takes the patches
-    only (AL-277): the grader is told the tests weren't run. The task grader does not run:
-    the session grader replaces it ([session-grading.md](session-grading.md)).
+    only (AL-277): the grader is told the tests weren't run. The session
+    grader runs in place of the task grader, which #213 removed
+    ([session-grading.md](session-grading.md)).
 
-  Per-run files are written as today. The candidate makes its own worktrees,
-  branches and commits.
+  Per-run files are written as a task cell's were. The candidate makes its
+  own worktrees, branches and commits.
 
 ### The session's reference
 
 What a run is graded against (the user, 2026-11-10): the prod session's own
 changes, rebuilt by replaying its calls. It replaces comparing each run with
 a fresh re-run of the original. The prep (`study/prep.py`'s `reference`)
-runs task mining's snapshot step over the **whole main thread**:
+runs the snapshot step task mining used (`snapshot.py`) over the **whole
+main thread**:
 
 - `build_plan` over the span the prep already drafts, from its first turn to
   its last, from the session's start. Every call replays in order: shell
@@ -455,8 +499,8 @@ runs task mining's snapshot step over the **whole main thread**:
   install's leftovers) is laid over the base, so it is no branch's. Each label has its checkout
   (null for a branch no checkout has), branch, `from`, `base`, files, and its
   own landing evidence (`snapshot.evidence`). Patches are kept whatever the
-  session's labels; task mining keeps one only for its code types, of one
-  checkout, and is unchanged. A session that changed nothing gets an empty
+  session's labels; task mining kept one only for its code types, of one
+  checkout. A session that changed nothing gets an empty
   reference saying why (`empty`). Each label also names its repo (`repo`): a
   session's other repos are checkouts too (below), and each patch's landing
   evidence and coverage come from its own repo's mirror.
@@ -509,8 +553,9 @@ that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
   skip=True)` leaves out and lists rather than dropping the session: some
   Codex programs and calls (`_unread`, `write_stdin` that types input), and
   the calls of a subagent in a worktree of its own. The rest still replays.
-- `still_wrong` and `start_missing`, task mining's other start gates, can't
-  fire with nothing before the session, but are kept as flags if they do.
+- `still_wrong` and `start_missing`, the other start gates task mining had,
+  can't fire with nothing before the session, but are kept as flags if they
+  do.
 - `missing_ref` (AL-214), a session's own: refs its git commands named that
   the snapshot lacks, from git's own words when a command that succeeded when
   recorded fails replayed (`snapshot.missing_refs`), with the steps. It
@@ -518,9 +563,8 @@ that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
   (`docs/replay-git-gaps.md` §1): never pushed, or deleted with no pull
   request.
 
-A flag lists at most 12 steps. Task mining's `start_gate`, reasons and drops
-are unchanged; `verdict` returns the same flags for a task and drops it on
-any.
+A flag lists at most 12 steps. `verdict` still drops a task on any flag, but
+since #213 only a study's prep calls it, with no task type.
 
 **Baseline from task snapshots in prod:** 63 ok, 36 dropped (14 misfit, 9
 unlanded, 7 diverged, 4 still wrong, the rest unreplayable calls). The 18
@@ -536,7 +580,7 @@ and freeze stages.
   Section 3 of [replay-git-gaps.md](replay-git-gaps.md), the candidate's run,
   still applies.
 - These stages stayed in the code for the Benchmarks tab, until it was
-  removed (2026-11-17).
+  removed (#213, 2026-11-17).
 
 ### The session's title
 
@@ -553,8 +597,8 @@ and the study, session and run pages.
 - **What the model reads:** the session's conversation from its main
   thread's first turn (`decisions.conversation`), each agent reply cut to
   600 characters and the whole cut in the middle to 12,000. One low-effort
-  call (`titles.of_session`), with the prompt the Benchmarks tab's task
-  titles use, reworded for a whole session.
+  call (`titles.of_session`), with the prompt task titles used
+  (`titles.write`), reworded for a whole session.
 - **Kept in `session_titles`** (migration 052), beside `sessions`, since the
   gateway's rebuild owns that row. The row is also the claim: its `title` is
   null while a try is under way. `produced_by` names the prompt's version.
@@ -598,7 +642,7 @@ input format.
   the same paths, and `session.txt` points at them
   ([session-grading.md](session-grading.md)).
 - **Not done:** the simulated user and the environment agent never see the
-  images; the task-mining path (Benchmarks tab) doesn't carry them.
+  images.
 
 ### The session's other repos
 
@@ -688,14 +732,13 @@ primary.
   there at its start.
 - **Left as it was:** a second checkout of the start's own repo elsewhere
   (a folder named like it outside its root) is no other repo.
-- **Known gap: classify-calls' cache is shared with task mining**
-  (`tr_call_classes`, per session and VERSION, whatever the checkouts).
-  Whichever classifies a session first, the other reuses its answers: a
-  session in both a dataset and a study can have a call reading another
-  repo kept as a recording in the study's runs, or left unrecorded in task
-  replay's. Studies alone are consistent: every prep of a session finds the
+- **Known gap: classify-calls' cache is per session and VERSION, whatever
+  the checkouts** (`tr_call_classes`). Every prep of a session finds the
   same checkouts, unless the organization starts mirroring another repo
-  between two preps.
+  between two preps; then a call reading it keeps the answer it was given
+  before. Until #213 the cache was shared with task mining too, so a session
+  in both a dataset and a study could have a call reading another repo kept
+  as a recording in the study's runs, or left unrecorded in task replay's.
 
 ### Files a checkout ignores
 
@@ -755,6 +798,10 @@ memories existed (AL-269).
   index reads that file; each memory file the session read stays a
   stand-in, and one it never read is asked about as any file the sandbox
   lacks.
+- **Antigravity's rules too** (#295): the `<user_rules>` block of its first
+  request's system instruction is read the same way
+  (`replay/instructions.py`), each rule laid in as the run's `GEMINI.md`
+  (the user's global one) or a file under `.gemini/config/rules/`.
 - **Not covered:** a session whose Claude Code showed no index (no
   `MEMORY.md` yet) keeps Claude Code's own memory folder; Codex, opencode
   and pi have instruction files of their own, still missing.
@@ -768,8 +815,9 @@ made, unless it was cancelled or failed. The user's calls (2026-11-18):
   models on one entry are a way of making each combination, not what the
   study is. So the pages show its configs, never its rule, and configs can be
   added with entries no config has yet (a `coding:review` entry on a study of
-  `coding:plan` ones). `studies.rule` stays the rule it was made with, unread
-  by the pages.
+  `coding:plan` ones). `studies.rule` stays the rule it was made with. The
+  pages read it only to tell a study of models alone from one routed by
+  signals (`isSignalStudy`, #290).
 - **Add sessions** takes sessions chosen by hand (from any time, kept touched
   or not, as a new study's are) and how many more to pick at random from the
   study's own range. A session it dropped before is taken back as chosen; one
@@ -778,7 +826,7 @@ made, unless it was cancelled or failed. The user's calls (2026-11-18):
   it makes, less those the study runs already (the same identity) and any that
   is its baseline. The dialog previews which, by `runsAlready` and
   `sameAsBaseline`. The limits are the study's as a whole: 8 configs besides
-  the baseline, 1,000 runs.
+  the baseline, and 1,000 runs (100 for a study made below admin).
 - **Configs are refused for a study whose runs were made at older versions**
   of the prep or the grading than the mining service makes runs at now: new
   runs would be compared with them on another script, reference or rubric.
@@ -854,12 +902,15 @@ The dialog shows it before anything is made:
 
 - **Agents:** a mean session cost × sessions × configs (the baseline
   included). The mean weighs the chosen sessions at their own `cost_usd` and
-  the random ones at the mean of those that could be picked (in the range and
-  in a replayable harness): `meanSessionCost` in `study-rule.ts`, which the
-  study page uses too until a session is kept.
-- **Support agents and grading:** the organization's means per cell from
-  replay so far (`planningOf`, `replay.ts:183`), × runs. When it has no
-  replays yet, the tile says so.
+  the random ones at the mean of those that could be picked (in the range, in
+  a replayable harness, and below admin, among the sessions the maker may
+  open): `meanSessionCost` in `study-rule.ts`, which the study page uses too
+  until a session is kept.
+- **Support agents and grading:** the organization's mean grader cost and
+  mean support cost per study run, over its study runs that came out ok
+  (`supportMeans`, `studies.ts:693`; `planningOf` over replay cells before
+  #213), × runs. When it has none yet, the estimate says the agents' cost is
+  all it covers.
 
 Touched sessions may run longer than the range's mean, so the study page
 re-estimates from the kept sessions' own costs as they are picked, and shows
@@ -896,7 +947,7 @@ until the lease lapses, up to 4 hours. Instead, a `progress_at` gone three
 minutes stale marks the run quiet on its pages. A write is
 dropped once the claim is no longer the worker's (`note_progress`). A write
 that fails is left for the next one and never becomes the run's error. Only
-study runs write it; a replay cell has no `Progress` to write.
+study runs write it; a task replay cell had no `Progress` to write.
 
 The control plane reads `progress` only while the run is `running`. What an
 ended run last wrote stays in the row, unread.
@@ -915,12 +966,13 @@ Tool results aren't in it: they reach the model only inside the next call.
 (`replay/relay.py`) streams each reply back to the harness. After each part
 has gone on, it feeds the part to a `Tap` (`replay/tap.py`), which reads the
 harness's own wire: Messages for Claude Code, pi and OpenCode, Responses for
-Codex, or a reply sent whole as JSON (Claude Code's retry without
-streaming). The relay stamps each call with when it ended. A refusal is
-stamped but not read. The tap never raises and holds at most one line of
-the stream: a Responses stream's events that restate the request are passed
-over unparsed. It runs in the mining worker, so it reads the same under
-Docker and Modal; nothing of it runs in the sandbox or the gateway.
+Codex, Gemini `generateContent` for Antigravity (#295), or a reply sent whole
+as JSON (Claude Code's retry without streaming). The relay stamps each call
+with when it ended. A refusal is stamped but not read. The tap never raises
+and holds at most one line of the stream: a Responses stream's events that
+restate the request are passed over unparsed. It runs in the mining worker,
+so it reads the same under Docker, Modal and Kubernetes; nothing of it runs
+in the sandbox or the gateway.
 
 **Written with the progress, apart from it.** `Progress` adds the run's
 count of model calls (`model_calls`; a token count isn't one) and its latest
@@ -993,7 +1045,9 @@ the times the mining service didn't keep):
   provider, with `started_at`, `finished_at` and `how` (`pull`, or `build` on
   Modal or after a pull failed, set as the build starts). Its provider says
   where it is kept: one made before the study is "already on this machine"
-  on Docker, "already in your Modal workspace" on Modal (AL-299).
+  on Docker, "already in your Modal workspace" on Modal (AL-299). Kubernetes
+  pulls one too (#239), but the step is read only for Docker and Modal
+  (`HARNESS` in `study-steps.ts`), so a Kubernetes study shows none.
 - **Base image** (Docker only): the `base` step of the first recipe request
   below (`recipe_requests.steps`, `{since, until, pulled}`). `pulled: false`
   is a base already on the engine: skipped.
@@ -1031,12 +1085,14 @@ the times the mining service didn't keep):
 
 A request claimed again (a lapsed lease) starts its `steps` over. None of the
 image steps show for an organization that can't run the agent, or a study
-whose sessions start in no repo.
+whose sessions start in no repo. The agent runs only on a provider that
+builds images, Docker or Modal (`recipe_job.writes`), so on Kubernetes a
+study's steps start at its preps.
 
 ## Storage: migration 049
 
-Gateway ledger, as datasets and replay runs are: the control plane creates the
-rows and the mining service works them. The migration is
+Gateway ledger, as datasets and replay runs were: the control plane creates
+the rows and the mining service works them. The migration is
 `migrations/049_studies.sql`, listed in `MIGRATIONS`
 (`crates/core/src/store.rs`). It holds:
 
@@ -1045,7 +1101,9 @@ rows and the mining service works them. The migration is
   sessions wanted, the range, the run
   settings, the status (`selecting` → `running` → `done`; `failed`;
   `cancelled`; `judging` comes between running and done since 051), the
-  shortfall, labelling spend, and the picking's lease.
+  shortfall, labelling spend, the picking's lease, and who made it
+  (`created_by`). Its `settings` JSON also holds its grading (`rubrics`,
+  #240) and, for a study made below admin, its maker's `scope` (#297).
 - **`study_configs`**: the baseline and each combination, each on a draft or
   (the one-model baseline) a model, with what each entry took, a label and a
   position.
@@ -1074,45 +1132,88 @@ rows and the mining service works them. The migration is
   progress").
 - **063** adds `mining_versions`, the prep and grade versions the replay loop
   makes runs at ("Adding to a study").
+- **064 to 066** are the harness image (`harness_images`) and the repos'
+  sandbox images ([sandbox-images.md](sandbox-images.md)); 066 adds
+  `study_sessions.repo`, the repo a kept session starts in, which its study
+  asks the recipe agent for and its prep waits on.
+- **067** adds the times a study's steps read (`harness_images.started_at`,
+  `finished_at` and `how`; `recipe_requests.steps`;
+  `sandbox_recipes.started_at`; `session_prep.started_at`), and **068**
+  `study_comparisons.started_at` ("A study's steps").
+- **069** adds `study_runs.recent_calls` ("Its live call list").
+- **070** adds `mining_defaults`, the grading and judging a new study starts
+  from ("Grading").
+- **071** adds `session_references`, every recent session's reference, which
+  a study's prep reuses ("Every session's reference";
+  [artifacts.md](artifacts.md) §5).
+- **076** lets `study_runs.harness` be `antigravity` (#295).
 
 ## Control plane
 
 ### API
 
-Every query is scoped by organization. Making and cancelling a study need
-`canEditConfig`, since that makes and retires drafts. Reading needs
-`canReadStudies` (named `canMineDatasets` until 2026-11-17), the right to read every session.
+Every query is scoped by organization. Who may do what is
+`packages/store/src/policy.ts`'s, opened to every role in #297 (until then
+making and cancelling a study needed `canEditConfig`, and reading it the
+right to read every session):
+
+- **Reading and making studies:** every role, member and up
+  (`canReadStudies`, named `canMineDatasets` until 2026-11-17). A study's
+  drafts are made and retired with it, whoever makes it.
+- **Cancelling a study, or adding sessions or configs to it:** its maker, or
+  an owner or admin (`canManageStudy`); 403 otherwise.
+- **A maker below admin** (a member, or a team lead) is held to the
+  sessions they may open (`sessionVisibilityOf`: their own, and a team
+  lead's team's). Chosen sessions outside them are refused as no such
+  session, random picks are drawn from them (`studies.settings.scope`), and
+  the study's runs are capped lower ("Limits", above). Re-running existing
+  runs (`force`) is refused (403).
+- **Every role sees every study's configs, results and per-session scores.**
+  A kept session the viewer can't open (`canOpenSession`) comes with
+  `openable: false` and without its title, first prompt, prep error, the
+  reference's reason for being empty, its flags' reasons and its runs'
+  reasons for stopping. Its run's page, blobs and transcript, and its
+  reference, are 404s.
 
 - **`GET /api/studies/options?since&until`** returns:
   - the published signals a rule may name, each `llm` signal with its
-    declared values (`publishedSignals`, `datasets.ts:345`);
-  - the models offered, from `miningModels` (`sandbox.ts:149`), as Run models
-    offers them;
-  - the default run settings (`runOptions`' defaults);
-  - how many sessions in the range could be picked, and their mean cost;
-  - `planningOf`'s means;
-  - `unready`, a sentence or null: nothing published, no working Mining key,
-    no sandbox setup, or no repos;
-  - `unreadySignals`, a sentence or null: what routing by signals, or a
-    current-routing baseline, needs besides, a routing and a classifier;
+    declared values (`publishedSignals`, `studies.ts:715`);
+  - the models offered, from `miningModels` (`sandbox.ts:160`);
+  - the published routing's lists (`base`), for a current-routing baseline;
+  - the default run settings (`defaults`: parallel runs, the support models,
+    `rubrics`);
+  - how many sessions in the range could be picked, and their mean cost,
+    among those the viewer may open when below admin;
+  - `supportMeans`' means (`planning`);
+  - the limits (`limits`: configs, and runs at the viewer's cap);
+  - `unready`, a sentence or null: nothing published, no sandbox setup, no
+    mining model or its key, or no repos;
+  - `unreadySignals`, a sentence or null: what routing by signals needs
+    besides, a published classifier (#291; it needed a published routing
+    too before);
   - `defaults.rubrics`: the grading and judging a study starts from
     (`mining_defaults`), null until the mining service has started.
 - **`POST /api/studies`** takes
-  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}, rubrics?: {grading: {session, session_answer}, judging: {session, session_answer}}}`
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}, force?, rubrics?: {grading: {session, session_answer}, judging: {session, session_answer}}}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
   baseline runs; without it, the published routing's. `sessions` is how many
   to pick at random (0 or more), and `chosen` the session ids chosen by hand.
   An effort left out or null is the harness's own; one that isn't a rung is
   a 400.
   - It is a **400** when the body is malformed, when an entry's `match` fails
-    `checkFilters` (`datasets.ts:377`: an `llm` signal takes only its
+    `checkFilters` (`signal-filters.ts:24`: an `llm` signal takes only its
     declared values, and a header signal printable text), when the rule has
     no Everything else (nor an entry for all signals) or both, when a model
     is not offered, when a list a run routes
     on names a model the Mining key can't be served, when `base` comes with a
     one-model baseline, when it asks for no sessions at all, when a chosen
     session is one a study can't run, or when a limit is passed.
-  - It is a **409** for an organization that is `unready`.
+  - It is a **403** for `force` below admin.
+  - It is a **409** for an organization that is `unready`; for a study that
+    routes by signals while `unreadySignals` says why not; for a
+    current-routing baseline with no routing published; for edited rubrics
+    before the mining service has written its defaults; and for a maker
+    below admin who has 2 studies live already.
   - It is a **422** with the validator's errors, naming the combination
     refused.
   - It is a **503** when the validator is unreachable.
@@ -1136,8 +1237,8 @@ Every query is scoped by organization. Making and cancelling a study need
   - how many sessions were dropped, and why;
   - the spend so far, and the re-estimate.
 - **`POST /api/studies/:id/cancel`** marks the study `cancelled`, cancels its
-  queued runs (a running one stops at its next lease renewal, as a cell
-  does), and retires its drafts.
+  queued runs and comparisons (a running run stops at its next lease
+  renewal), and retires its drafts.
 - **`GET /api/studies/:id/options`** is what adding to a study can take
   (AL-286): the New study options over its range, how many sessions in it the
   study hasn't picked (`sessionsLeft`), and why configs can't be added
@@ -1151,11 +1252,16 @@ Every query is scoped by organization. Making and cancelling a study need
   the validator, as making a study is.
 - **`GET /api/study-runs/:id`** returns one run for its page: its study,
   session and config, how it ended, its costs, its `detail`, the names of
-  its blobs, and its progress while it runs. **`GET /api/study-runs/:id/blob?name=`** reads one of them as
+  its blobs, its progress and latest calls while it runs, and its
+  `siblings`: each of the study's configs, in order, with its run of the
+  same session.
+  `?study=<id>` reads a reused run as the study that reuses it sees it: that
+  study's config, settings and siblings (#290).
+  **`GET /api/study-runs/:id/blob?name=`** reads one of them as
   text, and **`/transcript`** serves the candidate's session as the session
-  viewer's transcript. These are the replay-cell routes over `study_runs`,
-  sharing their blob reading (`routes/blob-reads.ts`): a blob is read only
-  when the run's own row names it.
+  viewer's transcript. These began as the replay-cell routes, moved over
+  `study_runs`, and share their blob reading (`routes/blob-reads.ts`): a blob
+  is read only when the run's own row names it.
 - **`GET /api/studies/:id/sessions/:session/reference`** returns a kept
   session's reference from its latest prep: each patch's label, files and
   evidence, and each flag with its detail; or `null` when that prep made
@@ -1163,167 +1269,54 @@ Every query is scoped by organization. Making and cancelling a study need
   session the study didn't keep. **`…/reference/patches/:n`** reads the nth
   patch as text, when the prep names one.
 - **`GET /api/sessions?runnable=1`** is the Sessions tab's list, limited to
-  sessions a study can run, for the dialog to choose from. A study's
-  makers are admins, who see every session.
+  sessions a study can run, for the dialog to choose from. A viewer below
+  admin gets only the sessions they may open, as on the Sessions tab.
 
 ### Pages
 
-- **A tab of its own:**
-  `{path: '/benchmarks', label: 'Benchmarks', admins: true}` in
-  `App.tsx`'s `TABS`. It was `/benchmarks-v2` and "Benchmarks V2" until
-  2026-11-17, when the old Benchmarks tab (task mining) was removed, then
-  `/session-replay` and "Session Replay" until 2026-12-01, when it took the
-  Benchmarks name; `/session-replay` links land on it.
-- **Sub-routes by query** (`SessionReplay.tsx`): `/benchmarks`
-  is the list, `?study=<id>` is a study, `?study=<id>&session=<id>` one of
-  its sessions, and `?study=<id>&run=<id>` one run.
-- **Built from the Benchmarks parts:**
-  - `pages/benchmarks/parts.tsx`: `PageHead`, `Section`, `TableCard`,
-    `rangeText`, `sessionHref` and `POLL_MS`;
-  - `components/ui`: `Dialog`, `MultiSelect`, `Seg`, `Tile` and
-    `ConfirmButton`;
-  - `ModelInput`.
-- **Polling:** pages poll while a study is live, as `DatasetList` did; a
-  run's page, while the run is queued or running.
-- **Grading** (`pages/studies/Rubrics.tsx`): New study has a closed Grading
-  section, shown once there are defaults, with Reset to default; it sends
-  `rubrics` only when edited. The study page has Results and Grading tabs
-  (`Seg`); Grading shows the study's copy, read-only, each half marked
-  Default or Changed for this study. The run page takes each label's tone
-  from its study's rubric, best first, before the defaults' list.
+The layout of the list, the New study, Add sessions and Add configs dialogs,
+and the study, session and run pages is in
+[benchmarks-ux.md](benchmarks-ux.md) (#290, #299). What is decided:
+
+- **A tab of its own, for every role:** `/benchmarks`, "Benchmarks", in
+  `App.tsx`'s `TABS`, shown to every role since #297 (admins only before).
+  It was `/benchmarks-v2` and "Benchmarks V2" until 2026-11-17, when the old
+  Benchmarks tab (task mining) was removed, then `/session-replay` and
+  "Session Replay" until 2026-12-01, when it took the Benchmarks name;
+  `/session-replay` links land on it (`tabFor`).
+- **Sub-routes by query** (`pages/SessionReplay.tsx`): `/benchmarks` is the
+  list, `?study=<id>` is a study (`&tab=grading` its Grading tab),
+  `?study=<id>&session=<id>` one of its sessions, and `?study=<id>&run=<id>`
+  one run. The Sessions tab hands the sessions picked there to New study as
+  `?sessions=<id>,…` (the first 50 are read), and onboarding opens the study
+  it made with `&welcome=1`. Each handoff is dropped from the address once
+  read.
+- **What each role sees** follows the API ("API", above): every study and
+  its results for everyone; a session the viewer can't open shows as
+  "Teammate session", with nothing of its prompts, reference or runs to open.
+  Add sessions, Add configs and Cancel show for the study's maker and for
+  admins. The sandbox setup above the list is edited by admins only, and
+  shown read-only to everyone else (#297; its reads are `canReadConfig`).
+  Re-running existing runs is offered to admins only.
+- **New study opens on a study of models alone** (docs/local-session-import.md,
+  piece 9), its baseline model prefilled from the chosen sessions; routing
+  by signals, with the current-routing baseline and its base routing, is
+  the other form. Effort starts at `high` ("Effort"). It sends `rubrics`
+  only when they differ from the defaults ("Grading").
+- **Grading** (`pages/studies/Rubrics.tsx`): the study page's Grading tab
+  shows the study's copy, read-only, each half marked as the default or
+  customized for this study. The run page takes each label's tone from its
+  study's rubric, best first, before the defaults' list.
+- **Polling:** the list, study and session pages poll while a study they
+  show is live (`POLL_MS`, 4 seconds); a run's page, while the run is queued
+  or running.
 - **What runs and preps say while they run** is in words a new user knows,
-  not ours (AL-274). The agent run is never named: "agent run 3" reads as the
-  whole session run three times over, so a run says the session's message
-  the agent is on instead.
-- **A running run** says what it is doing (`pages/studies/progress.ts`), in
-  full on its page ("Running agent on message 2 of 7 · 42 model calls, the
-  last 8s ago · 5 commands answered from the original session · 1h 12m so
-  far") and on the session page in place of why it stopped, and in short
-  beneath its status on the study page ("on message 2 of 7 · 42 model
-  calls", the full line on hover). Its worker unheard from for three minutes
-  adds, in the warning's colour, "No update for 12m 00s: the run may have
-  stopped." ("no update for 12m 00s" in short).
-- **A running prep** says the step it is on and how long it has been on it,
-  beneath its status in the study page's Preparing column: "setting up the
-  repo", "checking commands run", "writing the script", "building the
-  reference" or "listing decisions made", with "· 2m 10s". On hover it says
-  what the step does and why ("Building the reference every run is graded
-  against: …. On this step for 2m 10s."). Its worker unheard from for three
-  minutes adds "no update for 12m 00s".
-
-**Studies list.** Columns: Name; Tries (each candidate config, its models
-without their providers, up to three, then "+2 more", every one on hover);
-Baseline (Base routing, or the model); Configs; Sessions,
-as kept / wanted; Runs, as done / total; Spent; Status; Created. It has a
-"+ New study" button. Above the list is the organization's sandbox setup,
-`SandboxPanel`, to show and edit (AL-259): a study's
-prep runs on its mining model, its judge is drawn from its judges, and every
-prep and run starts a sandbox from it.
-
-**New study dialog:** it opens on a study of models alone: Models to try, a
-baseline model prefilled from the chosen sessions, the sessions and the run
-settings (docs/local-session-import.md, piece 9). The rule's entries, the
-current-routing baseline and the base routing below are in "Route by
-signals", a section closed beneath them; Everything else is Models to try.
-
-- **Name.**
-- **Rule:** a row per entry, and "+ Add entry". Its help text says each
-  config is exactly these entries, one model each, plus Everything else.
-  - **When:** the dataset dialog's signal widgets. An `llm` signal is a
-    multi-select of its declared values, and a header signal is a text field
-    matched exactly.
-  - **Try:** a multi-select of the models offered.
-
-  Below the entries is an **Everything else** row, with Try alone. It must
-  have a model unless an entry is for all signals, when its help text says
-  to leave it empty; otherwise its help text says every turn no entry
-  matches goes there, harness prompts included. Either way nothing stands
-  behind it. If the When widgets are
-  inline in `NewDataset.tsx`, they are lifted out so both dialogs share them.
-- **Baseline:** Base routing (the current routing), or One model with a
-  model picker.
-- **Effort** (AL-270): Baseline and Candidates, each a select of the rungs
-  and Harness default, both starting at `high`. Its help text says the
-  harness starts every turn at it whatever model the turn routes to, and
-  that a candidate at another effort than the baseline touches every turn.
-- **Base routing,** after the baseline and only with the current-routing
-  one: a row per published rule, its match and then its models, and an
-  Everything else row for the default. Each list is one comma-separated
-  field in fallback order, as on the Routing page. The lists start as the
-  published ones. Beneath each list, the models the Mining key can't be
-  served are marked. Its only use is swapping those out of what the baseline
-  runs.
-- **Sessions:** those chosen by hand (`SessionChooser.tsx`): "+ Choose
-  sessions" opens a search of the sessions a study can run, by title and
-  first prompt and from any time, each a checkbox with its harness, day, cost
-  and owner, and a count of those chosen beside Done. Once it is closed the
-  chosen are listed, each with Remove: listing them while it is open moved
-  the rows under the pointer as each was ticked. Then **At random**
-  ("And at random" once some are chosen), a count that may be 0, and a range
-  on session start, the dataset dialog's control: presets, or a custom
-  from–to. Beneath it: "312 sessions started in this range".
-- **Run settings:** Simulated user, Environment and Grader, each defaulting
-  to the mining model, and Parallel runs. They are laid out as in Run models.
-- **Preview:** the configs by label, with any that are "same as baseline"
-  marked.
-- **Tiles:** Configs, Runs, Agents, Support and grading, and Total.
-- **The button:** "Start study · N runs".
-
-**Study page:**
-
-- **Header:** the name, status, how many configs it tries, baseline, range
-  ("chosen sessions only" when it picks none at random) and created date;
-  "+ Add sessions" and "+ Add configs" unless it was cancelled or failed.
-  Facts:
-  - sessions kept of wanted, how many were chosen, and sessions labelled;
-  - runs done of total;
-  - spent against the re-estimate;
-  - the shortfall or the error, if there is one.
-- **Configs:** Label, Served as, and the model per entry. The baseline is
-  first.
-- **Sessions,** the kept ones: Session (its first prompt, linking to the
-  Sessions drawer), Harness, Repo, Started, Turns, Touched (as a count and as
-  exposure), Prep, Reference (each flag as a pill, its why on hover; else the
-  file count and checkouts, or "no changes"), and a status per config. A
-  chosen session is marked "chosen" beside its title. Beneath: how many were
-  dropped, by reason.
-- **Cancel.**
-- **Add sessions** (`AddSessions.tsx`): the session chooser, how many more
-  at random, how many in its range it hasn't looked at, and the estimate's
-  tiles. **Add configs** (`AddConfigs.tsx`): New study's Models to try and
-  Route by signals (`study-form.tsx` holds their shared parts), the study's
-  configs and the new ones, those it leaves out struck through, and the
-  tiles. Their wording was confirmed with the user (2026-11-18).
-
-**Session page,** opened from a session's title on the study page:
-
-- **Header:** the session's first prompt, its harness, repo, start, touched
-  turns and prep, and a link to the original in the Sessions view.
-- **Reference** (`pages/studies/Reference.tsx`): the checkouts changed, the
-  files and the replay's steps, divergences and time; each flag, headed by
-  what it means, with its steps or calls as a table; then each checkout's
-  patch: its checkout, branch, what it was diffed from, files and landed
-  share, the files no commit holds, and the diff (`DiffView`). Or why there
-  is none.
-- **Runs:** a row per config, the baseline first: status, why it stopped
-  (or, while it runs, what it is doing), time, and agent and support costs.
-  A row opens its run.
-
-**Run page,** opened from a run's status on the study page or a row on the
-session page. It is a task replay's result page, and shares its sections
-(`pages/benchmarks/replay-parts.tsx`; the grade and the judge, added by
-AL-212, in `grade-parts.tsx`):
-
-- **Header:** the config, its status, harness, repo and served id; tiles for
-  time, messages sent to the agent (answers to its questions included), and
-  agent and support costs; why it stopped.
-- **Replay:** the candidate's transcript as one timeline, with each of the
-  simulated user's decisions (send, rewrite, skip, answer, blocked, end) and the
-  environment agent's answers in place. Its subtitle counts the messages
-  sent, then what was skipped and played back.
-- **Changes:** the candidate's patch.
-- **Settings:** the run's settings. The page names no agent run (AL-274):
-  the task replay's per-run table is left out.
+  not ours (AL-274; `pages/studies/progress.ts`). The agent run is never
+  named: "agent run 3" reads as the whole session run three times over, so a
+  run says the session's message the agent is on instead, with its model
+  calls, the commands answered from the original session and its time so
+  far. A prep says the step it is on and for how long. Either, unheard from
+  for three minutes, says it has had no update and may have stopped.
 
 ## Order of work
 
@@ -1341,8 +1334,9 @@ Test first throughout.
 6. The session's prep: `draft.draft` over the main thread, and the halves
    without the verifier's fields.
 7. The session run: the replay loop claims a study run and goes session
-   snapshot → layer → prep → cell. Results go to `study_runs`, and the study
-   closes once its runs are final.
+   snapshot → layer → prep → cell (the layer became the mounted harness
+   image in AL-284). Results go to `study_runs`, and the study closes once
+   its runs are final.
 8. The Benchmarks V2 tab (now Benchmarks): the list, the dialog and the study page.
 
 ## Decisions (the user's, 2026-11-09)
@@ -1374,15 +1368,18 @@ Test first throughout.
 Where the code decided something this design did not say.
 
 - **Where things live.**
-  - The control plane: `packages/store/src/studies.ts`, `study-rule.ts`
-    and `signal-filters.ts`, and `apps/server/src/routes/studies.ts`.
+  - The control plane: `packages/store/src/studies.ts`, `study-rule.ts`,
+    `study-rubrics.ts`, `study-steps.ts` and `signal-filters.ts`, the
+    permissions in `policy.ts`, and `apps/server/src/routes/studies.ts`.
   - Mining: `mining/src/tuneloop_mining/study/` (`db.py`, `pick.py`,
-    `prep.py`, `run.py`), with `worker.prep_one` and
-    `worker.start_resolver` beside the task stages.
-  - The UI: `web/src/pages/BenchmarksV2.tsx` and `pages/studies/`.
+    `prep.py`, `run.py`, and grading and judging: `decisions.py`,
+    `grade.py`, `judge.py`, `judging.py`), with `worker.prep_one` and
+    `worker.start_resolver`.
+  - The UI: `web/src/pages/SessionReplay.tsx` (`BenchmarksV2.tsx` until
+    #213) and `pages/studies/`.
 - **`study-rule.ts` is the one expansion.** The dialog imports it
-  (`web/src/lib/study-rule.ts`, as `replay-rules` is shared), so the preview,
-  the checks and the estimate are the server's own.
+  (`web/src/lib/study-rule.ts`, which re-exports the store's module), so the
+  preview, the checks and the estimate are the server's own.
 - **Configs over the cap** are counted after the combination equal to the
   base is dropped.
 - **"Equal to the base" is block equality**: the same default and the same
@@ -1421,27 +1418,31 @@ Where the code decided something this design did not say.
 - **A prep's task id is `ses:<session id>`**, so `replay_task_prep` (tests
   and baseline) and `replay_env_cache` (the environment agent's decisions)
   serve every run of a session unchanged.
-- **`cell.run` takes `task`, `limits` and `renew`.** Replay cells pass none
-  and keep `TASK_LIMITS` (8 runs, 30 minutes, 3 hours, graded). Study runs
-  pass the prep, `SESSION_LIMITS` (a run per user turn and per answer, 2
-  hours a run, a 24-hour sandbox, no task grader; the session grader since
-  AL-212) and their own lease, `STUDY_RUN_LEASE_S` (4 hours). Their effort
-  is their config's (AL-270, "Effort"); before, it was the harness's own.
+- **`cell.run` takes `task`, `limits`, `renew` and `grade`.** Task replay
+  cells passed none and kept `TASK_LIMITS` (8 runs, 30 minutes, 3 hours,
+  graded); since #213 every caller passes them. Study runs pass the prep,
+  `SESSION_LIMITS` (a run per user turn and per answer, 2 hours a run, a
+  24-hour sandbox, graded by the session grader since AL-212, no tests since
+  AL-277), their own lease, `STUDY_RUN_LEASE_S` (4 hours), and the session
+  grader's phase. Their effort is their config's (AL-270, "Effort"); before,
+  it was the harness's own.
 - **Closing** happens in the replay loop's pass (`db.close_studies`). The
   queued runs of a session whose prep failed for good, and runs whose last
   attempt stopped without finishing, become errors. A study that is done
   picking with no run left becomes `done` (`judging` since AL-212, then
   `done` once rated: [session-grading.md](session-grading.md)).
-- **The estimate's total** sums the parts with a mean, so before any replay it
-  is the sessions' own cost, said as such.
+- **The estimate's total** sums the parts with a mean, so before any study
+  run has come out ok it is the sessions' own cost, said as such.
 - **Combinations are counted before any is made.** The product of the
   candidate counts is checked against the cap plus one in `checkStudyRule`,
   in the server and the dialog alike. Making them first let one request run
   the control plane out of memory.
 - **Claims held to the sandbox cap take turns** (`mining_db.claiming`): a
   transaction holding one advisory lock, across both loops and every kind
-  (task snapshots, verifications, cells, comparisons, preps and study runs).
-  Row locks alone let two claims at once both pass a cap.
+  it covers: preps, sessions' references, study runs and comparisons (task
+  snapshots, verifications and cells too, until #213). A harness image being
+  made counts toward the cap, but is claimed by its own row. Row locks alone
+  let two claims at once both pass a cap.
 - **A prep whose last attempt dies** is failed by `close_studies`, and its
   runs with it, rather than staying `running` with no claim left to take it.
 - **A prep is queued where it is waited for** (053, AL-224). A keep writes it
@@ -1467,18 +1468,23 @@ Where the code decided something this design did not say.
   spend not added then was lost.
 - **The dialog leaves out an entry with nothing picked** (`ruleOf`), and any
   entry can be removed, so a study can change the default alone.
-- **Readiness** (`unready`, and a 409 on create): something published that
-  routes, a classifier, a sandbox setup with the mining model and its key, and
-  its repos: an installed GitHub App, or a repo imported from a developer's
-  machine (docs/local-session-import.md, step 4). A study with no draft asks
-  for neither the routing nor the classifier (`unreadySignals`).
+- **Readiness** (`readiness` in `studies.ts`; `unready`, and a 409 on
+  create): something published, a sandbox setup with the mining model and
+  its key, and its repos: an installed GitHub App, or a repo imported from a
+  developer's machine (docs/local-session-import.md, step 4). A study that
+  routes by signals (an entry that matches something, or a current-routing
+  baseline) needs a published classifier too (`unreadySignals`), and a
+  current-routing baseline needs a published routing. Before #291 every
+  study that routed by signals needed a published routing as well.
 - **Checked in a browser** against a local control plane, with a stub
   validator and seeded rows: the New study dialog (entries, the default,
   preview, estimate, create), the study page with picked sessions, preps and
   runs in every state, and Cancel.
 - **Tests:** the picking, prep and run code is covered by Postgres-backed
   tests with scripted labelling, sandboxes and harnesses. The Docker cell
-  tests run in CI. Studies have run in prod since 2026-11-10.
+  tests are marked `slow`: CI skips them, and they run nightly
+  (`.github/workflows/nightly.yml`, `pytest --slow -m slow`). Studies have
+  run in prod since 2026-11-10.
 
 ## Out of scope
 

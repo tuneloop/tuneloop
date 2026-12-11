@@ -1,8 +1,11 @@
 # Session config replay
 
-Status (2026-11-13): an alternative to mining tasks and replaying them one
-model at a time. Pieces 0 to 8 are built and merged, and studies have run in
-prod since 2026-11-10. Piece 9 is partly built.
+Status (2026-12-11): pieces 0 to 8 are built and merged, and studies have
+run in prod since 2026-11-10. Piece 9 is partly built. Studies began as an
+alternative to mining tasks and replaying them one model at a time; task
+mining and task replay were removed in #213 (2026-11-17), so studies are now
+the only replay. Since #196 (2026-11-20) a study can also compare models
+alone, with no rule ([studies.md](studies.md), "Two paths").
 
 - Pieces 0 and 1: [tierless-routing.md](tierless-routing.md) and
   [draft-routing-configs.md](draft-routing-configs.md).
@@ -24,16 +27,20 @@ prod since 2026-11-10. Piece 9 is partly built.
   if the rule were in place.
 - Graders judge each session as a whole, and pairwise comparisons stay.
 - The result is one chart comparing the routes.
+- Or no rule at all (since #196): models to try against a baseline model,
+  each run as itself for the whole session.
 
-## What changes from today
+## What changed from task mining
 
 - **Gone:** task mining. No segmenting sessions into tasks, and no snapshot
   per task. Each session gets one reference instead (below).
 - **Gone:** drift between the mined task's labels and what the router
   labels and does online.
 - **Kept:** the sandbox, the environment agent, the simulated user, the
-  tests on the final tree, the grader, the pairwise judge, ratings and the
-  Benchmarks pages.
+  grader, the pairwise judge and ratings. The tests on the final tree were
+  kept too, then turned off for studies (AL-277, #210). Studies have pages
+  of their own; the old Benchmarks tab went with task mining (#213), and the
+  studies' tab took the Benchmarks name on 2026-12-01.
 - **Cost of the change:** grading is coarser. It reads longer transcripts
   and judges the session's outcome rather than one task's.
 
@@ -48,12 +55,12 @@ prod since 2026-11-10. Piece 9 is partly built.
   original is re-run fresh, and candidates are compared with that re-run".
   See [session-grading.md](session-grading.md).
   - The patch is rebuilt by replaying the session's calls from its start, as
-    task mining's snapshot stage replays a task's ([studies.md](studies.md),
+    task mining's snapshot stage replayed a task's ([studies.md](studies.md),
     "The session's reference"). It is a patch per branch the session
     changed, each labelled by where it is and what it was diffed from, and
     runs are graded against all of it.
 - **Gates are flags, never drops.** Every kept session is run. Each
-  condition that drops a task in task mining (reads or edits that don't fit
+  condition that dropped a task in task mining (reads or edits that don't fit
   the start, diverged steps, unlanded lines, a call the replay can't take)
   is recorded on the session, so we learn how often each happens over whole
   sessions.
@@ -74,7 +81,8 @@ prod since 2026-11-10. Piece 9 is partly built.
   The old tab goes only if this works out. (It went on 2026-11-17, and
   Benchmarks V2 became Session Replay, renamed Benchmarks on 2026-12-01.)
 - **Session selection:** classify existing sessions and drop those the rule
-  wouldn't touch. Repos and start state are handled as today.
+  wouldn't touch. Repos and start state are handled as task mining handled
+  them.
 - **The environment agent is unchanged.** It answers from a recording or
   refuses; writes to outside systems are refused. Longer sessions mean more
   refusals, and that is measured per run.
@@ -89,7 +97,8 @@ prod since 2026-11-10. Piece 9 is partly built.
     candidate's trajectory, and penalizes deviations. This covers decisions
     made unprompted and decisions triggered by the trajectory.
   - It checks that the scope roughly matches the original's.
-- **Pairwise judging** works as today, between configs on the same session.
+- **Pairwise judging** works as it did for task replay, between configs on
+  the same session.
 - **Classifier noise is accepted.** Labels depend on the trajectory.
 - **Deferred:**
   - re-running each candidate more than once (an enhancement);
@@ -103,19 +112,21 @@ prod since 2026-11-10. Piece 9 is partly built.
 1. **Draft router configs**
    ([draft-routing-configs.md](draft-routing-configs.md)): routing blocks
    bound to the Mining key. The gateway routes that key's calls by the draft.
-2. **Studies:** a rule plus its candidates expands into configs. A study
-   also names its baseline and its sessions.
+2. **Studies:** a rule plus its candidates expands into configs; with no
+   rule, each model to try is a config of its own (since #196). A study also
+   names its baseline and its sessions.
 3. **Session selection:** label candidate sessions with the classifier and
    keep those the rule touches.
 4. **Session runs:** a run per session and config, the baseline included,
    and the session's reference from its prep.
    - The sandbox starts at the session's start.
    - The harness runs the whole session, driven by the simulated user.
-   - The environment agent works as today.
+   - The environment agent works as it did for task replay.
 5. **Grader inputs:** the session's messages written out as files, with the
    final patch and any outside writes.
 6. **Session grader:** a rubric for whole sessions covering the user's
-   decisions, scope and final outcomes, plus the tests on the final tree.
+   decisions, scope and final outcomes, plus the tests on the final tree
+   (off for studies since AL-277: the grader alone scores a run).
 7. **Pairwise judge** for whole-session outputs.
 8. **Results:** a rating and cost per config, with costs from the gateway
    (model switches and cache effects included), and the chart across routes.
