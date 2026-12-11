@@ -1,15 +1,16 @@
 # Connecting GitHub and Jira
 
-An organization connects GitHub and Jira in **Settings**. Only owners and
-admins can do it.
+An organization connects GitHub and Jira in **Settings → Integrations**.
+Only owners and admins can do it.
 
 - **GitHub** gives the pull requests your sessions worked on:
   - their state;
-  - their cost on the Artifacts tab;
-  - how much of each one an agent wrote;
-  - the repo history that Session Replay needs.
-- **Jira** gives the tickets those pull requests and commits name their
+  - their cost on the Artifacts and Metrics tabs;
+  - the repo history that the Benchmarks tab needs to replay sessions.
+- **Jira** gives the tickets your sessions and pull requests name: their
   titles, statuses, story points and epics.
+- **Both together** give the Metrics tab's defect rate: closed Jira bugs,
+  traced to the pull requests that introduced them.
 
 Both are read-only, and both are read by polling: tuneloop asks GitHub and Jira
 every few minutes. Neither sends anything to tuneloop, so a deployment needs
@@ -27,7 +28,7 @@ choose, and read-only:
 
 | Permission | Why |
 |---|---|
-| Contents: read | The repos' history, for Session Replay and for matching your sessions' code to pull requests |
+| Contents: read | The repos' history, for Benchmarks, for matching your sessions' code to pull requests, and for tracing a bug's fix back to the pull request that introduced it |
 | Metadata: read | The repos the App reaches |
 | Pull requests: read | Each pull request's state, size and commits |
 
@@ -46,45 +47,53 @@ supported, not GitHub Enterprise Server.
 
 ### Steps
 
-1. In tuneloop, open **Settings → GitHub**.
+1. In tuneloop, open **Settings → Integrations**. The **GitHub** panel is
+   there.
 2. In **GitHub organization**, enter the GitHub organization the App should
    belong to. Leave it empty to register the App on your personal account.
 3. Click **Connect GitHub**.
    - GitHub opens with the App ready to create. Create it there.
    - GitHub then brings you back to tuneloop and sends you to install the App.
 4. Install it on the repos your sessions work in. You can add or remove repos
-   later on GitHub, under the App's installation settings.
-5. Back in **Settings → GitHub**, the panel says **GitHub is connected**, with
-   the repos the App reaches.
-   - If it says **not installed**, use **Install it**.
-   - If someone else installed it from GitHub, click **Check again**.
+   later on GitHub, under the App's installation settings (**Manage
+   repositories** in the panel).
+5. Back in **Settings → Integrations**, the panel says **GitHub is
+   connected**, with the repos the App reaches.
+   - If it shows **Install pending**, use the **Install it on …** link, or
+     copy the installation link shown and send it to a GitHub owner.
+   - If someone else installed it from GitHub, click **Refresh**.
 
 **Not an owner of the GitHub organization?**
-- Click **Make a setup link** and send it to someone who is. They can open it
+- Click **Create setup link** and send it to someone who is. They can open it
   without a tuneloop account and register the App for your organization.
-- The link works once and lasts a week.
-- Making a new one replaces the old one.
+- The link works once and lasts a week. It is shown once, so copy it before
+  leaving the page.
+- **Replace setup link** makes a new one and invalidates the old one.
+  **Revoke** invalidates it.
 
 On GitHub, someone who isn't an owner may only be able to *request* the
-installation. A GitHub owner then approves it. Afterwards, **Check again**
-in Settings finds the installation.
+installation. A GitHub owner then approves it. Afterwards, **Refresh** in
+the panel finds the installation.
 
 ### What happens next
 
 - **Within a few minutes,** pull requests are read from GitHub.
-  - The panel then shows "Pull requests last updated from GitHub …".
+  - The panel then shows "Pull requests last synced …".
   - The first read goes back 30 days; after that, every 10 minutes.
   - The Artifacts tab's **Pull requests** view fills with the PRs your sessions
     opened, merged or reviewed, with their status and cost.
 - **Matching your sessions' code to merged pull requests:**
   - For each session of the last 30 days that ran a shell command or edited a
-    file, tuneloop replays it in a sandbox to see what it changed.
+    file, tuneloop replays it in a sandbox to see what it changed. An older
+    session that opened a pull request merged after it started is replayed
+    too, whatever its age.
   - The lines it changed are matched to the lines of merged pull requests.
-  - This gives each PR its **AI %**, and links sessions to PRs their developer
-    opened by hand.
-  - It needs a sandbox setup (the **Sandboxes** panel on the **Session
-    Replay** tab). It runs only on sandboxes no study is waiting for, and a
-    running one gives way when a study needs its sandbox.
+  - This links sessions to PRs their developer opened by hand, and charges
+    those PRs with the sessions' spend. It also tells the defect rate which
+    agent wrote a pull request's lines.
+  - It needs a sandbox setup (the **Replay sandboxes** panel on the
+    **Benchmarks** tab). It runs only on sandboxes no study is waiting for,
+    and a running one gives way when a study needs its sandbox.
 - **Older sessions need nothing more.** Every session's PR links, from the
   `gh pr` commands and GitHub tools it ran, are already worked out. They show
   once their repos are reached.
@@ -100,13 +109,14 @@ Your account**. Their pull requests are matched again once they save it.
 
 ### Disconnecting
 
-**Disconnect** in Settings forgets the App in tuneloop. To remove it from
-GitHub too, delete it there, under the account's Developer settings → GitHub
-Apps. Pull requests already read stay on the Artifacts tab.
+**Disconnect** in the GitHub panel forgets the App in tuneloop. To remove it
+from GitHub too, delete it there, under the account's Developer settings →
+GitHub Apps. Pull requests already read stay on the Artifacts tab.
 
 ### If something goes wrong
 
-The panel shows the last error from reading GitHub, for example:
+The panel shows **Sync issue** and the last error from reading GitHub, after
+"Some pull requests could not be synced:", for example:
 
 - **"GitHub refused to list the pull requests of acme/widgets (403)":** the App
   isn't installed on that repo any more, or its permissions were changed on
@@ -122,14 +132,29 @@ The panel shows the last error from reading GitHub, for example:
 
 ## Jira
 
-Tickets come from your sessions and pull requests, not from a Jira sync:
+Tickets on the Artifacts tab come from your sessions and pull requests, not
+from a sync of your Jira projects:
 
 - a key in a commit message (`AL-142: fix the retry`);
-- a key in a pull request's title, branch or commits.
+- a key in a pull request's title, branch or commits;
+- with **Session enrichment** on (**Settings → Analysis**, off by default),
+  the tickets a model finds a session worked on. It picks among the tickets
+  the session's commits and pull requests name, with their parents and
+  epics, and, with Jira connected, up to 10 tickets assigned to the
+  session's owner while it ran. The owner is matched to Jira by their
+  sign-in email. How it works is in [docs/artifacts.md](../docs/artifacts.md)
+  §13.
 
 Without Jira connected, those tickets show with their key only, and their cost
 where a pull request names them. Connecting Jira gives them their titles,
 statuses, story points, assignees and epics.
+
+With GitHub connected too, tuneloop also reads Jira's closed bugs for the
+Metrics tab's defect rate: the Bugs closed in the last 30 days at first,
+then every Bug updated since the last read. Each is traced to the pull
+request that introduced it. These show on the Metrics tab, not as tickets on
+the Artifacts tab. How it works is in [docs/metrics.md](../docs/metrics.md)
+§6.
 
 Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
 
@@ -154,18 +179,20 @@ Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
    - **Create API token with scopes** (a service account's token must have
      them): choose Jira, and the scopes `read:jira-work` and `read:jira-user`;
    - **Create API token**, without scopes.
-2. In tuneloop, open **Settings → Jira** and fill in:
-   - **Jira site:** `your-team.atlassian.net`;
-   - **Email:** the email of the Atlassian account the token belongs to;
+2. In tuneloop, open **Settings → Integrations**, and in the **Jira** panel
+   fill in:
+   - **Jira Cloud site:** `your-team.atlassian.net`;
+   - **Atlassian account email:** the email of the Atlassian account the
+     token belongs to;
    - **API token:** the token. It is kept encrypted and never shown again.
 3. Click **Connect Jira**, then **Check connection**. It should say "Jira
-   accepted the email and token".
+   connection verified".
 
 ### What happens next
 
 - **Within a few minutes,** every ticket already found is read from Jira,
   however old.
-  - The panel then shows "Tickets last updated from Jira …".
+  - The panel then shows "Tickets last synced …".
   - Their parents and epics are read too, so the Tickets view becomes a tree.
 - **Every 10 minutes after that,** tickets Jira changed are read again. A
   ticket reopened in Jira reopens here, and one moved out of its epic leaves it.
@@ -177,13 +204,14 @@ Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.
 
 ### Changing or disconnecting
 
-- **Change** asks for all three fields again. A new site never gets the old
-  token.
+- **Change** asks for the API token again, with the site and email filled
+  in. A new site never gets the old token.
 - **Disconnect** stops the updates. Tickets already read stay as they were.
 
 ### If something goes wrong
 
-The panel shows the last error from reading Jira, for example:
+The panel shows **Sync issue** and the last error from reading Jira, after
+"Tickets could not be synced:", for example:
 
 - **"Jira refused the email and API token (401)":** the token was revoked,
   expired or mistyped, or the email isn't the token's account. Make a new

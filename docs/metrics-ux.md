@@ -2,6 +2,8 @@
 
 Design and implementation plan for cleaning up layout, performance, chart hierarchy, drill-downs, and copy across the `/metrics` tab (`Metrics.tsx`, `TimeToShip.tsx`, `DefectRate.tsx`, `charts.tsx`, `routes/metrics.ts`, and `packages/store`).
 
+Status (2026-12-11): built, merged as #288 on 2026-12-05.
+
 ---
 
 ## 1. Goals
@@ -72,7 +74,7 @@ Design and implementation plan for cleaning up layout, performance, chart hierar
 
 1. **Setup & analysis status callouts:**
    - When GitHub App or Jira is not connected, render a clear empty-state callout linking to `Settings` rather than `"0 of 0 PRs"`.
-   - When `LLM-based defect origin tracking` is disabled in `Settings → Analysis` and unattributed bugs exist, show a subtle admin hint linking to `Settings → Analysis`.
+   - When `AI defect origin tracking` is disabled in `Settings → Analysis` and unattributed bugs exist, show a subtle admin hint linking to `Settings → Analysis`.
 2. **Summary strip renames:**
    - `Defect rate` | `Linked to a PR` | `Median time to detect` | `Median time to fix` | `Unattributed bugs`.
 3. **Panel 1 — Defect rate over time:**

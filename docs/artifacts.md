@@ -6,8 +6,28 @@ worked on, the Artifacts tab, and cost per artifact: E4 in
 matching brought forward onto the session replay's reference. Decided in the
 discussion of 2026-11-28.
 
-Status (2026-11-28): built, not yet deployed. Every piece in §3–8 is in, with
-these changes from the plan as first written:
+Status (2026-12-11): built (PR #245, merged 2026-11-29) and deployed to
+`tuneloop-router`, with the fixes its deploy turned up (#248, merged
+2026-11-30). Since then:
+- #249 (AL-313): a background-task notification is never a prompt.
+- #250: Jira signed in to first, tickets it won't show kept, scoped tokens
+  taken (§7).
+- #251: the list's numbers computed in one pass.
+- #252 (AL-308): the LLM layers (§13).
+- #253: a PR's lines credited only to a session that wrote them (§6), and
+  references past 30 days for a session that opened a PR merged after it
+  started (§2).
+- #254: AI% no longer shown or served (§6).
+- #260 (AL-311): unconverted spend, on the Metrics tab
+  ([metrics.md](metrics.md) §4).
+- #289 (AL-330, merged 2026-12-07): the tab's UX, in
+  [artifacts-ux.md](artifacts-ux.md).
+- #296 (merged 2026-12-07): Settings split into sub-tabs. The GitHub and
+  Jira panels are under Settings → Integrations, and §13's switch under
+  Settings → Analysis.
+
+Every piece in §3–8 is in, with these changes from the plan as first
+written:
 - **Each assistant reply names the request it answers** (`requestId`, parse
   version 9), so a request's cost lands in its reply's block exactly. The bump
   rebuilds every session once.
@@ -48,8 +68,10 @@ is in [deploy/INTEGRATIONS.md](../deploy/INTEGRATIONS.md).
   and ticket is charged with the spend of the blocks of sessions that
   produced it.
 - The Artifacts tab lists PRs and tickets with their sessions and cost. The
-  headline numbers, cost per merged PR and cost per done ticket, are computed
-  (`/api/artifacts/summary`) for a metrics view of their own, to come.
+  headline numbers, cost per merged PR and cost per done ticket, are on the
+  Metrics tab ([metrics.md](metrics.md) §4, `/api/metrics/cost-artifact`).
+  `/api/artifacts/summary` still serves them, and nothing in the UI calls
+  it.
 - **Ported from enterprise:**
   - its block partition (`packages/core/src/core/blocks.ts`);
   - its PR links from tool calls (`processors/github-pr.ts`,
@@ -111,7 +133,8 @@ All made on 2026-11-28.
 - **Tickets, for now, come only from explicit mentions in PRs and commits:**
   - a key in a PR's title, head branch or commit messages;
   - a key in a session's own commit messages or `gh pr create --title`.
-  - Enterprise's other ticket evidence and its LLM layers follow next (§11).
+  - Enterprise's LLM layers came next (§13, AL-308). Its other ticket
+    evidence is still to come (§11, AL-307).
 - **No links added or removed by hand yet.**
 - **PRs in repos the App can't reach are dropped.** That covers open source,
   personal repos and other organizations' repos.
@@ -132,7 +155,8 @@ All made on 2026-11-28.
   - Content match beats an explicit review, which beats the tool-call fill.
   - A tie goes to the lower PR number.
   - The rule is applied in one place (§3), not by each writer.
-- **No unconverted-spend view yet.**
+- **No unconverted-spend view here.** It was built on the Metrics tab
+  instead (AL-311, #260; [metrics.md](metrics.md) §4).
 
 ### Who sees what
 
@@ -257,8 +281,8 @@ It runs there because the ported code is TypeScript.
 - **`pull_requests`: enterprise's 014, with `org_id`.**
   - State is open, merged or closed, merged meaning closed with `merged_at`
     set.
-  - Also kept: draft, author login, head and base branch, and opened,
-    merged and closed times.
+  - Also kept: draft, author login, head and base branch, the base commit
+    (`base_sha`, migration 072, #248), and opened, merged and closed times.
   - `updated_at` guards against an older page overwriting a newer one.
 - **More for a PR that is an artifact:**
   - `GET /pulls/{n}`, for additions and deletions, which give its
@@ -378,9 +402,10 @@ mirror.
 - **What it writes:**
   - `pr_attribution_lines`, each PR line and the session it went to, and
     `pr_attributions`, the PR's line counts (all and credited, added and
-    removed). Kept for the AI defect metrics still to port, which read
-    them; no AI% is shown or served, since nearly every PR is agent-written
-    and the figure invites scrutiny without adding much (2026-12-01).
+    removed). Defect rate reads them ([metrics.md](metrics.md) §6): for the
+    session that wrote a bug's origin, and for a PR's agent. No AI% is shown
+    or served (#254), since nearly every PR is agent-written and the figure
+    invites scrutiny without adding much (2026-12-01).
   - a session link, `edited`, derived, with the session's share as its
     confidence (the share gates the link; it isn't shown);
   - block rows by enterprise's cluster rule (`attributeBlocks`). Each
@@ -408,8 +433,8 @@ two from a settings field and from its upload hook. We have neither, so:
 
 ## 7. Jira (control plane)
 
-- **Settings → Jira:** the site URL, the service account's email and API
-  token, and a connection check.
+- **Settings → Integrations → Jira:** the site URL, the service account's
+  email and API token, and a connection check.
   - The token may have scopes or not. One without signs in at the site. One
     with scopes, which a service account's must have, works only through
     Atlassian's API (`api.atlassian.com/ex/jira/<cloudId>`), and needs
@@ -470,30 +495,23 @@ two from a settings field and from its upload hook. We have neither, so:
 
 Enterprise's `apps/server/src/client/artifacts.ts` and `ticket-table.ts`,
 rewritten in the control plane's React app. The server queries are ported
-from `artifactList` and `costPerArtifact`.
+from `artifactList` and `costPerArtifact`. The tab's layout, since AL-330
+(#289, merged 2026-12-07), is in [artifacts-ux.md](artifacts-ux.md).
 
-- **PRs:**
-  - columns for the pull request (repo and number, title, complexity
-    pill), status, sessions, cost, created and merged;
-  - search and sort;
-  - "Sessions →" opens the Sessions tab filtered to the sessions with blocks
-    charged to the PR, each with its own cost, as enterprise's drill-in
-    does.
-- **Tickets:**
-  - the epic → story → subtask tree;
-  - columns for the ticket (key, title, issue type), status, sessions, cost,
-    points and created;
-  - tickets not measured hidden by default, with a toggle;
-  - drill-in over the subtree.
-- **The tab lists the last 14 days by default** (merged or closed in them);
-  **All** lists open ones too.
-  - **Revised 2026-12-05 (AL-330, [artifacts-ux.md](artifacts-ux.md)):** the
-    tab defaults to `30d` with `include_active=1` and an explicit `Status`
-    filter, listing open/active items with session activity in the window
-    alongside completed ones, reconciles `{n} →` drill-ins via `linked=1` and
-    per-session `artifactCostUsd`, and switches PR size pills to `XS`–`XL`.
-- **The headline numbers, for the chosen window** (taken off the tab on
-  2026-12-01, for a metrics view of their own; the query and route stay):
+- **PRs and tickets, each with its sessions and cost.** Tickets are the
+  epic → story → subtask tree, and a ticket's drill-in covers its subtree.
+- **Tickets charged nothing** ("not measured", §7) are hidden by default,
+  with a toggle.
+- **"Sessions →"** opens the Sessions tab filtered to the artifact's
+  sessions, each with what it spent on the artifact. Enterprise's drill-in
+  lists the sessions with blocks charged to it; since AL-330 it also lists
+  those only linked to it, so both tabs list the same sessions.
+- **The window:** the last 30 days by default (14 until AL-330). A merged
+  or closed item is listed by when it merged or closed; since AL-330, an
+  open one is listed too, by its latest session activity, else its
+  creation.
+- **The headline numbers** left the tab on 2026-12-01 for the Metrics tab
+  (§1):
   - cost per merged PR (`costPerArtifact('pr')`): the merged PRs with a
     session link, and the distinct model calls charged to them;
   - cost per done ticket (`costPerArtifact('ticket')`): done tickets at
@@ -516,7 +534,7 @@ Each step is a PR, except the first.
      snapshot and reference steps without the rest of the prep.
    - Record per session: time and sandbox cost, failures and flags, and how
      much of its explicitly linked PR's lines its reference holds.
-   - Scripts and results go in `.claude/experiments/artifacts/`.
+   - Results are in §12.
 2. **The analysis loop, without network calls** (control plane):
    - usage rows;
    - blocks;
@@ -565,18 +583,20 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 
 ## 11. Next, not in this plan
 
-- **The rest of enterprise's ticket evidence** (`jira-ticket.ts` in full):
+- **The rest of enterprise's ticket evidence** (`jira-ticket.ts` in full,
+  AL-307):
   - Jira MCP and `acli` creates, transitions, edits and reads;
   - the session's branch as a sighting.
 - **Enterprise's LLM layers** (`enrich-session`): ticket runs, review
   inference and the owner's open tickets are §13. Its session enrichment (use
   case, complexity, autonomy, intent, decisions, success, features) is not
   ported: routing's signals stand in for work type and complexity.
-- **Several tickets per PR.** Every key a PR names becomes a ticket of
-  that PR, and its blocks are shared among them by a rule decided then.
-- **Links added and removed by hand.**
-- **Unconverted spend.**
-- **Jira Data Center.**
+- **Several tickets per PR** (AL-309). Every key a PR names becomes a ticket
+  of that PR, and its blocks are shared among them by a rule decided then.
+- **Links added and removed by hand** (AL-310).
+- ~~**Unconverted spend.**~~ Built on the Metrics tab (AL-311,
+  [metrics.md](metrics.md) §4).
+- **Jira Data Center** (AL-312).
 
 ## 12. Open
 
@@ -599,10 +619,10 @@ discussion of 2026-12-01.
 
 ### What runs, and when
 
-- **Off until an admin turns it on,** under Settings → Analysis ("Turn on
-  LLM-based enrichment"), with the model it asks (`org_analysis`'s
-  `sessions` row, migrations 074, 075). Defect origin tracking (metrics.md
-  §6) is a second switch there, with a model and key of its own. This is the
+- **Off until an admin turns it on,** under Settings → Analysis ("Session
+  enrichment"), with the model it asks (`org_analysis`'s `sessions` row,
+  migrations 074, 075). "AI defect origin tracking" (metrics.md §6) is a
+  second switch there, with a model and key of its own. This is the
   analysis model, apart from the mining model, which stays with the replay
   sandbox.
   - Offered by default: the first of `claude-sonnet-5-5`, `gpt-6-luna`,

@@ -16,11 +16,15 @@ The four metrics, in the order they are built:
 Enterprise's fifth, Session Outcome Rate, is not ported. Each metric gets its
 own section here when its turn comes.
 
-Status (2026-12-01): teams (§1–3), cost per shipped artifact (§4) and time
-to ship (§5) built, in three stacked PRs; defect rate (§6) in two more,
-its pipeline and its page. Its model steps (2026-12-02) behind their own
-switch under Settings → Analysis. UX overhaul (2026-12-05, AL-329): see
-`docs/metrics-ux.md`.
+Status (2026-12-11): built and deployed. Teams (§1–3), cost per shipped
+artifact (§4), time to ship (§5) and defect rate (§6) merged on 2026-12-03
+as #259, which carried #260–#264: cost per artifact (#260), time to ship
+(#261), defect rate's pipeline (#262) and page (#263), and its model steps
+(#264), behind their own switch under Settings → Analysis. Deployed to
+`tuneloop-router` on 2026-12-03. Follow-ups to the trace and its model
+steps: #267–#272 (AL-314 to AL-317, AL-319, AL-320). The page's layout
+since the UX overhaul (AL-329, #288, merged 2026-12-05) is in
+[metrics-ux.md](metrics-ux.md).
 
 ## 1. Why teams come first
 
@@ -53,8 +57,8 @@ the page to one team; within it, numbers are compared over time.
 - **Sessions whose owner was on no team are "No team",** a value of the team
   picker, so the gap between the teams and the organization is visible.
 - **Only owners and admins manage teams:** create, rename and delete them,
-  and put people on them (Settings). Deleting a team deletes its memberships,
-  so its sessions become No team.
+  and put people on them (Settings → Teams). Deleting a team deletes its
+  memberships, so its sessions become No team.
 - **The team-lead role** (enterprise's `team-lead`, 004): a member who leads
   their current team.
   - A lead sees their team's metrics and artifacts, and opens their team's
@@ -110,26 +114,24 @@ Enterprise's `metrics/costArtifact.ts` and the routes behind it
 
 ### The page
 
-- **A window:** 7, 14, 30 or 90 days, or All, with each number's change
-  against the window before it. Admins land on the whole organization, with
-  the team picker beside the window.
-- **The headline tile:** cost per merged PR, or per closed Jira item, with
-  how many. Lower is better.
-- **Controls:**
-  - a PR / Ticket toggle (no feature kind: there are no features here);
-  - a size filter for PRs, enterprise's buckets of changed lines (1–10,
-    11–100, 101–500, 501–1.5k, 1.5k+). Tickets have none, since story points
-    need a scale of their own.
-- **Converted vs unconverted spend.** Per bucket, the spend that reached an
-  artifact of this kind, split into what reached one that shipped and what
-  didn't (still open, or never shipped). A note names the spend that reached
-  no artifact of this kind at all. Spend is dated when it was made. This is
-  AL-311.
-- **Throughput:** PRs merged or Jira items closed, per bucket. On tickets, a
-  Type filter narrows this panel only, since a ticket tree's money is shared
-  between levels and filtering it by type would count it twice.
-- **Unconverted spend:** the open and won't-do items that took the
-  unconverted spend, with their sessions and last activity.
+Its layout is in [metrics-ux.md](metrics-ux.md). What it computes:
+
+- **A window,** with each number's change against the window before it.
+  Admins land on the whole organization, and may pick a team (§3).
+- **The headline:** cost per merged PR and per closed Jira item, with how
+  many. Lower is better.
+- **PRs or tickets** (no feature kind: there are no features here). PR
+  sizes are enterprise's buckets of changed lines (1–10, 11–100, 101–500,
+  501–1.5k, 1.5k+). Tickets have none, since story points need a scale of
+  their own.
+- **Spend by outcome** (AL-311). Per bucket, the scope's spend, dated when it
+  was made, in three parts: what reached an artifact of this kind that
+  shipped, what reached one that didn't (still open, or never shipped), and
+  what reached no artifact of this kind.
+- **Throughput:** PRs merged or Jira items closed, per bucket.
+- **The items by spend:** those that shipped, or those that took the spend
+  that reached no shipped artifact, each with its sessions and last
+  activity.
 
 ### Where it differs from enterprise
 
@@ -183,20 +185,19 @@ not ported: there are no features here.
 
 ### The page
 
+Its layout is in [metrics-ux.md](metrics-ux.md). What it computes:
+
 - **A tile per metric.** Clicking one shows its panels below, as
   enterprise's tiles do; the URL carries which.
-- **Time to ship's tile:** the median for PRs and for Jira items side by
-  side, with how many and the change against the span before. Lower is
-  better.
-- **Controls:** the page's PR / Ticket toggle; a size filter for PRs, a Type
-  filter for tickets, each narrowing every panel; a breakdown by repository
-  or size (PRs) or by Type (tickets).
-- **Shipping rate & speed:** per bucket, how many shipped (bars) and their
-  median time to ship (a line, one per group with a breakdown).
-- **Time to ship by group:** each group's median, fastest first, against the
-  overall median.
-- **The shipped items:** newest first or slowest first, each with when its
-  clock started, when it shipped, and its sessions.
+- **The median,** for PRs and for Jira items, with how many and the change
+  against the span before. Lower is better.
+- **Per bucket,** the median time to ship of what shipped in it, and how
+  many shipped.
+- **By group:** each group's median against the overall one, by repository
+  or size (PRs) or by Type (tickets). A size or Type filter narrows the
+  panels, not the tiles.
+- **The shipped items,** each with when its clock started, when it shipped,
+  and its sessions.
 
 ### Left out
 
@@ -297,13 +298,13 @@ models that think refuse a forced tool, and offered it unforced they called
 the actions as tools the request never declared, so the agent could finish
 but never look anything up (AL-314).
 
-- **Off until an admin turns it on:** Settings → Analysis, "Turn on
-  LLM-based defect origin tracking" (`org_analysis`'s `defects` row, gateway
-  migration 075). It has its own model and its own "Defect tracking" key,
-  apart from session enrichment's (artifacts.md §13): the agent reads code
-  over up to nine calls a bug, where enrichment reads every idle session, so
-  each can be on a model sized to its work, and each one's spend shows on
-  Usage apart. Turning it off revokes its key.
+- **Off until an admin turns it on:** Settings → Analysis, "AI defect origin
+  tracking" (`org_analysis`'s `defects` row, gateway migration 075). It has
+  its own model and its own "Defect tracking" key, apart from session
+  enrichment's (artifacts.md §13): the agent reads code over up to nine
+  calls a bug, where enrichment reads every idle session, so each can be on
+  a model sized to its work, and each one's spend shows on Usage apart.
+  Turning it off revokes its key.
 - **The veto,** one call, when the gate fired: it reads the bug, the
   fix's blame-annotated diff and the origin's own change, and confirms or
   disputes it. A confirm keeps the `traced` link; a dispute hands the bug to
@@ -337,23 +338,24 @@ but never look anything up (AL-314).
   doesn't, on the Defect tracking key's Usage.
 ### The page
 
-- **The tile:** the rate, how many of how many merged PRs, and the change
-  against the span before. Lower is better.
-- **Controls:** the lookback W (7, 14, 30, 90 days, or none) and a
-  breakdown by agent, size or repository. A PR's agent is the one whose
-  sessions wrote most of its lines; a PR no session wrote lines of is "No
-  agent". Defect rate reads PRs alone, so the PR / Ticket toggle isn't
-  shown.
-- **The strip:** the rate, the bugs chained, the median days a bug hid
-  (latent) and to fix it, and how many closed bugs couldn't be chained.
-- **Defect rate over time:** a bar per bucket, hatched while younger than W;
-  with a breakdown, a bar per group.
-- **Defect rate by group:** worst first, against the overall rate.
-- **Bugs:** newest first, badged traced, inferred (linked by the model),
-  untraced or no fix PR; a row opens its chain: what introduced it, what
-  fixed it, the model's root cause when it was asked, and the code it lived
-  in before the fix, the traced lines marked.
-- **PRs that led to defects.**
+Its layout is in [metrics-ux.md](metrics-ux.md). What it computes:
+
+- **The rate,** how many of how many merged PRs, and the change against the
+  span before. Lower is better. The tile reads W at 14 days, whatever W the
+  panels below are set to.
+- **The lookback W:** 7, 14, 30 or 90 days, or any time.
+- **A breakdown** by repository, agent or size. A PR's agent is the one
+  whose sessions wrote most of its lines; a PR no session wrote lines of is
+  "No agent". Defect rate reads PRs alone, so there is no PR / Ticket
+  choice.
+- **Beside the rate:** the bugs linked to a PR, the median days a bug took
+  to surface and to fix, and how many closed bugs couldn't be linked.
+- **Over time,** a bucket younger than W is still maturing, and is marked
+  so.
+- **The bugs,** each with its chain: what introduced it, what fixed it, and
+  the model's root cause when it was asked.
+- **The PRs that led to defects,** one row per PR however many bugs it
+  caused.
 
 Under a team (§3), the PRs are those its sessions touched, and the bugs
 those whose origin (or, with none, fix) PR its sessions touched. An
