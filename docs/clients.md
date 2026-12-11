@@ -118,7 +118,7 @@ and are replaced with ids minted from the response.
 | pi (Messages), `forceAdaptiveThinking: true` | `--thinking <level>` → adaptive thinking plus `output_config.effort` | as sent; a budget on Haiku 4.5, the effort lowered to `high` on Gemini |
 | pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | the budget as sent, which the Claude 5 models refuse |
 | pi (Responses) | `reasoning.effort` | as Codex |
-| Antigravity (`agy` 1.5.25) | `generationConfig.thinkingConfig`: a `thinkingLevel`, or a `thinkingBudget`. It sends `thinkingBudget: 0` on every model id without `gemini` in it, which the gateway reads as no effort stated (`effort_from_gemini`, `gemini.rs`) | relayed to Gemini, an undeclared level rounded to a declared one (`remedy_gemini`); converted to adaptive thinking plus `output_config.effort` for Claude, `reasoning.effort` on Responses, `reasoning_effort` on chat completions |
+| Antigravity (`agy` 1.5.29) | `generationConfig.thinkingConfig`: `--effort` sends a `thinkingLevel`; without it, a `thinkingBudget` of 1,024, which the gateway reads as `low`. With `AGY_LLM_GATEWAY_MODELS`, agy's own per-model budgets instead: 0 for `tuneloop-auto` and GPT, which the gateway reads as no effort stated (`effort_from_gemini`, `gemini.rs`) | relayed to Gemini, an undeclared level rounded to a declared one (`remedy_gemini`); converted to adaptive thinking plus `output_config.effort` for Claude, `reasoning.effort` on Responses, `reasoning_effort` on chat completions |
 
 An Anthropic thinking budget (`thinking.budget_tokens`) is not converted for
 a model that refuses one. Opus 5.5,

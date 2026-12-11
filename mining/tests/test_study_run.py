@@ -152,15 +152,15 @@ class FailingHarness(SessionHarness):
     """The agent run's calls, answered with these statuses by the gateway, and then the agent fails, as Claude
     Code does when the gateway refuses it."""
 
-    def __init__(self, conn, blobs, statuses):
+    def __init__(self, conn, blobs, statuses, path="/v1/messages"):
         super().__init__(conn, blobs)
-        self.statuses = statuses
+        self.statuses, self.path = statuses, path
 
     def harness_run(self, command):
         self.runs += 1
         part = self.relay.tag()
         for n, status in enumerate(self.statuses):
-            self.relay.calls.append({"part": part, "path": "/v1/messages", "model": "m", "status": status})
+            self.relay.calls.append({"part": part, "path": self.path, "model": "m", "status": status})
             self._capture(f"req-{self.runs}-{n}", part, "cand-sess", 0.0)  # the gateway keeps each, refused or not
         result = {"type": "result", "subtype": "success", "is_error": True, "result": REFUSED, "session_id": "s"}
         return Exec(0, json.dumps(result), "")
@@ -175,6 +175,17 @@ def test_an_agent_run_whose_every_call_the_gateway_refused_is_an_error_not_the_c
     assert status == "error", "the gateway answered no call: nothing of the config was measured"
     assert REFUSED in error
     assert h.runs == 1
+
+
+def test_an_agent_run_that_failed_after_only_its_model_listing_is_an_error_not_the_configs_result(conn):  # noqa: F811
+    """agy asks the relay for its model listing before anything else (AL-343): a listing served is no model reached."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs)
+    h = FailingHarness(conn, blobs, statuses=[200], path="/v1beta/models?pageSize=1000")
+    study_run.run_one(h.context(), claimed)
+    status, error = conn.execute("select status, error from study_runs").fetchone()
+    assert status == "error", "no call reached the model: nothing of the config was measured"
+    assert REFUSED in error
 
 
 def test_an_agent_run_that_failed_after_a_call_the_gateway_served_is_the_configs_result(conn):  # noqa: F811
