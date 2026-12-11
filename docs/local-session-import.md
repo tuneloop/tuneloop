@@ -1,7 +1,12 @@
 # Local session import
 
-Status (2026-11-16): the converter, the server, the client, repos and
-whole-session studies are built; see [Status](#status). A way to bring a
+Status (2026-12-11): built and on main. Step 1 of the
+[order of work](#order-of-work) (#196), steps 2 to 5 stacked on it (#197,
+#199, #202, #205) and the follow-ups merged into its branch,
+`local-import-conform` (among them #206, Docker Compose, and #209, the first
+compose run's fixes), reached main with #196 on 2026-11-20. Step 7 came with
+#252 (2026-12-01), and Antigravity with #294 (2026-12-09). Steps 6 and 8 are
+open; see [Status](#status). A way to bring a
 developer's existing coding-agent sessions, and the repos they ran in, into a
 deployment that has never seen them, so a first study can run minutes after
 sign-up.
@@ -13,9 +18,9 @@ sign-up.
   sessions captured by the gateway, so a new deployment has nothing to study
   until someone has set up a provider, pointed a harness at the gateway and
   worked through it for a while.
-- **The data is already on the developer's machine.** Claude Code, Codex, pi
-  and opencode keep transcripts on disk, and the repos those sessions ran in
-  are next to them.
+- **The data is already on the developer's machine.** Claude Code, Codex, pi,
+  opencode and Antigravity keep transcripts on disk, and the repos those
+  sessions ran in are next to them.
 - **It is a second way in, not a replacement for capture.** An imported
   session had no live routing and no gateway prices, and it shows on neither
   Usage nor spend. Ongoing traffic still goes through the gateway.
@@ -26,8 +31,10 @@ sign-up.
 ## The flow
 
 1. Bring the stack up and sign up, which creates the organization.
-2. **Import sessions** (a page beside "Set up the gateway") shows one command
-   with the server and a token filled in:
+2. The **Import transcripts** dialog on Sessions (`/import` redirects to
+   `/sessions?import=1`), or onboarding's Import step
+   ([onboarding.md](onboarding.md)), shows one command with the server and a
+   token filled in:
 
    ```sh
    npx -y <origin>/api/import/client/tuneloop-import-<hash>.tgz \
@@ -36,7 +43,8 @@ sign-up.
      --server <origin> --token <import token>
    ```
 
-3. Imported sessions appear on the Sessions tab, marked as imported.
+3. Imported sessions appear on the Sessions tab, whose Source filter tells
+   them from captured ones.
 4. **A new study runs them on other models** (piece 9): choose the models to
    try and the sessions, and each session runs start to end once per model,
    graded against what the session itself did. No signals, classifier or
@@ -74,6 +82,17 @@ sign-up.
   routes nothing, so signals, a classifier and a published routing are not
   asked for. A study that routes turns by signals stays, as the advanced path
   (piece 9).
+- **Parsing runs in the control plane's process** (step 2), because the
+  adapters are TypeScript. A worker of its own was the alternative.
+- **The adapters are copied, with a drift check** (step 1): enterprise's parse
+  layer sits verbatim in `packages/import/src/enterprise/`, and `pnpm
+  import-drift` byte-compares it against an enterprise checkout. A shared
+  package waits for this repo to be open source (Reuse).
+- **The import marker is `cost_source = 'import'`** (step 2), not a column of
+  its own.
+- **Claude Code goes through the adapters and the conform step, not our
+  assembler** (piece 5). The diff matched it closely enough (step 1) that the
+  assembler path was not built.
 
 ## Reuse
 
@@ -117,15 +136,16 @@ plugin-setup's backfill, with these changes:
 
 - **A per-user import token** in place of the deployment-wide one (piece 3).
   It goes in the same `--token` flag.
-- **Backfill only.** The Import page doesn't install the per-harness plugins:
+- **Backfill only.** The import dialog doesn't install the per-harness plugins:
   beside the gateway they would bring the same session in twice. An
   organization that never sets up the gateway may want them (open questions).
-- **One command for every harness.** `--harness` is required today and
-  backfill reads one harness per run. `--harness all` sweeps every harness
-  installed, so the page shows one command.
+- **One command for every harness.** plugin-setup's backfill requires
+  `--harness` and reads one harness per run. This client sweeps every harness
+  installed by default (`--harness` narrows it), so the dialog shows one
+  command.
 - **`CLAUDE_CONFIG_DIR` for transcripts.** Backfill hard-codes
   `~/.claude/projects`; only the skills code reads the variable. A `--root`
-  flag covers anything else.
+  flag for anything else was not built.
 - **The `--dir` filter** from enterprise: only sessions whose working folder
   is under the folders named.
 - **A preview before anything is sent**: sessions per repo and harness, the
@@ -135,10 +155,11 @@ plugin-setup's backfill, with these changes:
   sends `CLIENT_VERSION = '0.1.0'` while the package is 0.2.0.
 - **Node 22**, as the package requires (`engines`); reading opencode's
   database is what needs it.
-- **No Node at all, under compose:** `docker compose run --rm import ...`
-  runs the same CLI in a container that mounts the home folder read-only for
-  that one run and posts over the compose network. That is a fallback; the
-  host install is the default because it is the same everywhere.
+- **No Node at all, under compose (not built):** `docker compose run --rm
+  import ...` would run the same CLI in a container that mounts the home
+  folder read-only for that one run. `docker-compose.yml` has no `import`
+  service, and onboarding's Docker fallback was removed (dde9d0a), so the
+  host install with Node 22 is the only way.
 - **Platforms:** macOS and Linux. Windows, native or under WSL, is untested;
   transcript paths, `cwd` values and git paths all differ there.
 
@@ -150,7 +171,7 @@ plugin-setup's backfill, with these changes:
   fetched again. Each deployment hands out the client it was built with, so
   there is no version drift and no npm package to publish.
 - **The server URL and the token are flags**; the client keeps no config
-  file. The Import page fills `--server` with the control plane's
+  file. The import dialog fills `--server` with the control plane's
   configured public origin, or else the origin the page was opened at. A
   developer who can open the page can reach the endpoint, because they are one
   origin. Under compose that is `http://localhost:4400`, which works because
@@ -159,8 +180,10 @@ plugin-setup's backfill, with these changes:
 
 ### 3. The credential
 
-- **The Import page mints an import token per user**, shown once, inside the
-  command. It is revocable from the Keys tab.
+- **The import dialog mints an import token for the viewer** on request and
+  shows it inside the command; onboarding mints one on its Welcome screen.
+  Both keep it in the browser tab's session storage, so a reload shows the
+  same command. It is revocable from Gateway → Keys.
 - **It can only import.** The control plane accepts it on the import routes
   alone, which take no cookie, so the CSRF check doesn't apply. The gateway
   refuses it for model calls, so a token in a shell history can't spend money.
@@ -386,7 +409,7 @@ lines around each change.
 ### 9. Studies on imported sessions
 
 Two paths, one kind of study ([studies.md](studies.md)). The first is the one
-the Import page leads to; the second is today's study, for when routing by
+onboarding leads to; the second is today's study, for when routing by
 signals is the question.
 
 **Whole sessions on other models.** Each session runs from its first turn to
@@ -400,8 +423,9 @@ and judging are as for any study.
   - a baseline model, prefilled with the model most of the chosen sessions
     ran on (the documents record it), so the verdict reads as "against what
     you used";
-  - the sessions: chosen by hand (the Import page offers the ones just
-    imported) and N more at random from a range, as today;
+  - the sessions: chosen by hand (sessions selected on the Sessions tab
+    open New study on them, `/benchmarks?sessions=…`) and N more at random
+    from a range, as today;
   - the run settings, as today.
 - **What it doesn't ask for:** signals, a classifier, or a published routing.
   Readiness is a published configuration whose providers serve the models,
@@ -466,7 +490,7 @@ On both paths:
 
 Claude Code deletes transcripts after `cleanupPeriodDays`, 30 by default, so
 an import reaches the last few weeks unless the developer raised it. Other
-harnesses' retention is not checked. The Import page says so.
+harnesses' retention is not checked. The import dialog doesn't say so yet.
 
 ## Evidence so far
 
@@ -503,13 +527,9 @@ the home folder; reflogs turned off; two machines importing one repo.
 - **Uploading without the gateway:** offer plugin-setup's per-harness plugins
   to an organization that never sets up the gateway, or leave the gateway as
   the only ongoing path?
-- **Where parsing runs:** the control plane's process (proposed), or a worker
-  of its own.
-- **How the adapters are shared:** copied with a drift check (proposed first),
-  or a package.
-- **The import marker:** `cost_source = 'import'`, or a column of its own.
-- **Claude Code through our assembler** (piece 5): only if the diff says the
-  conform step can't match it.
+
+Where parsing runs, how the adapters are shared, the import marker and Claude
+Code through our assembler were open here and are settled (Decisions).
 
 ## Order of work
 
@@ -520,7 +540,7 @@ the home folder; reflogs turned off; two machines importing one repo.
    rebuild guard, attachments to the blob store.
 3. **The client:** plugin-setup's backfill with the changes in piece 1
    (`--harness all`, `CLAUDE_CONFIG_DIR`, `--dir`), the import token, the
-   Import page.
+   Import page (a dialog on Sessions since #257).
 4. **Repos and starts:** bundles, start facts, intake into the mirror,
    readiness.
 5. **Whole-session studies** (piece 9): readiness by path, configs with a
@@ -531,13 +551,13 @@ the home folder; reflogs turned off; two machines importing one repo.
    document.
 8. **Uncommitted starts** from Claude Code's file history.
 
+As of 2026-12-11, steps 1 to 5 and 7 are done; 6 and 8 are open.
+
 ## Status
 
-*2026-11-16: steps 1 to 3 are built (the converter, the server, the
-client), imported sessions open their turns and record their starts, and
-the client sends their repos, which the mining worker takes into the
-organization's mirror (step 4, repos). A study of models alone can be made
-of them, with nothing routed (step 5).*
+*2026-12-11: steps 1 to 5 are built and on main (#196, 2026-11-20), step 7
+with #252, and Antigravity with #294. The steps below are as each was built
+and first run; later changes are noted where they apply.*
 
 ### Step 1: the converter
 
@@ -550,6 +570,8 @@ The converter is `control-plane/packages/import` (`@tuneloop/cp-import`):
   `buildOpencode(uploads)` takes plugin-setup's `opencode-raw` rows.
 - The conform step, one module per harness: `conform.ts` (Claude Code),
   `codex.ts`, `pi.ts`, `opencode.ts`, sharing `event.ts` and `openers.ts`.
+- `antigravity.ts` (#294): Antigravity has no enterprise adapter, so this
+  builds its document directly and marks its openers through `openers.ts`.
 
 **Turns are named, not requests.** The readers key a turn on the message that
 opens it, and a transcript holds no request. So an import puts `requestId`
@@ -618,7 +640,7 @@ client works against it unchanged.
 
 - **The import token** is an `api_keys` row of kind `import` (gateway
   migration 060). `POST /api/import/tokens` mints one for the viewer
-  (`tl_imp_…`); the Keys tab lists it and revokes it. `Store::active_keys`
+  (`tl_imp_…`); Gateway → Keys lists it and revokes it. `Store::active_keys`
   loads only kind `gateway`, so the gateway refuses it. An imported session's
   `key_id` is its token, so its owner comes through `api_keys.user_id` as a
   captured session's does, and no reader changed.
@@ -689,15 +711,18 @@ skills report. On top of it:
 - **`--dry-run` previews** sessions and sizes by harness and repo (a
   removed worktree's under the repo it was a worktree of), a folder that no
   longer exists, and what is left out with why.
-- **Its version is its own** (0.3.0, above plugin-setup's), and `node:sqlite`
-  loads only for OpenCode, so a Node without it still imports the rest.
+- **Its version is its own** (0.3.0 at this step, above plugin-setup's;
+  0.4.0 since step 4, in `import-client/src/version.ts`), and `node:sqlite`
+  loads only for OpenCode (and since #294 Antigravity), so a Node without it
+  still imports the rest.
 
 The server's build bundles it to `dist/import-client/cli.js`; the server
 packs that into the tarball at startup (`import-client.ts`) and serves it at
 `/api/import/client/<file>`, public like the upload. `GET
-/api/import/client` names it for the import dialog on Sessions ("Import
-transcripts from your machine"; the **Import** tab until 2026-12-01), which
-mints a token on request and shows the dry run and the upload, filled in.
+/api/import/client` names it for the Import transcripts dialog on Sessions
+(the **Import** tab until #257, 2026-12-01; `/import` now redirects to
+`/sessions?import=1`) and for onboarding's Import step, which show the
+command filled in, with its dry run.
 
 Run end to end (2026-11-16): the built server on the scratch database, the
 command from the page through `npx -y` from that URL: 24 sessions from the
@@ -785,6 +810,11 @@ Open in step 4:
 - LFS objects and submodules aren't sent; partial clones are left out.
 - Two machines' branches of one name: the first machine by id wins.
 - A bundle the worker gives up on is said only in its log.
+- **AL-304:** imported repos lose branches deleted before the import. The
+  client sends only branches that still have a `refs/heads/<name>` on the
+  machine (`repos.ts`), so a session that worked on a branch merged and
+  deleted since finds no such branch in an import-only mirror, though the
+  mirror holds its commits.
 
 ### Toward studies on imports
 
@@ -813,9 +843,10 @@ Open in step 4:
 
 - **Whole-session studies** (step 5).
 
-- **Picking by signals** (`router labels`, AL-308). An imported session's
-  turns are the ones its document declares (`session::imported`: a user
-  message with `requestId` and `turnKind`), each read as the request that
+- **Picking by signals** (step 7: `router labels`, AL-308, #252). An
+  imported session's turns are the ones its document declares
+  (`session::imported`: a user message with `requestId` and `turnKind`),
+  each read as the request that
   opened it would have carried it: its thread through the turn's last
   message, from its last compaction, without what a rewind left, in the
   Messages format, through the extraction captured openers go through. Each
@@ -878,20 +909,35 @@ imported sessions, with no draft validated.
 
 Open in step 5:
 
-- **A live study on imported sessions** (sandboxes and model spend): not run
-  yet.
+- **A live study on imported sessions** (sandboxes and model spend): done,
+  first on 2026-11-19 (below).
 - The study page shows the rule as authored, so a model equal to the
   baseline is still listed under "tries".
 
+### Antigravity (#294, 2026-12-09)
+
+A fifth harness, on both sides:
+
+- **The client** (`import-client/src/antigravity.ts`) reads
+  `~/.gemini/antigravity-cli` and `~/.gemini/antigravity` (`GEMINI_CONFIG_DIR`
+  and `ANTIGRAVITY_HOME` move them), and uploads each conversation with its
+  subagents as one `antigravity-jsonl` bundle, with the working folder and
+  the start commit, branch and remote read from git. `--harness antigravity`
+  narrows to it.
+- **The converter** (`packages/import/src/antigravity.ts`, step 1) builds the
+  document. `IMPORT_VERSION` 4 parses the format, and also puts each
+  session's repo, branch and working folder on its row.
+
 Still open for studies, in order:
 
-1. **Attachments** by hash.
+1. **Attachments** by hash (step 6).
+2. **Uncommitted starts** from Claude Code's file history (step 8).
 
-### Next: a study end to end on one machine
+### A study end to end on one machine (done)
 
 The goal (the user's, 2026-11-16): a study of imported sessions run on a
 developer's own machine, everything under docker compose, the replays in
-Docker containers, no Modal. CI has run the Docker provider only through
+Docker containers, no Modal. CI had run the Docker provider only through
 replay cells.
 
 **`docker-compose.yml`**, at the root, and README's "With Docker Compose" is
@@ -931,26 +977,12 @@ the walkthrough a new user follows:
   `localhost` and `127.0.0.1` both pass the CSRF check and get an Import
   command that reaches the machine.
 
-Checked so far: `docker compose config`; mining's Docker tests
-(`test_e2e_docker.py`, `test_offline_docker.py`) on Docker Desktop, arm64;
-the mining build resolving the gateway's stages through its context. The
-first `docker compose up` is the user's, as a new user would do it.
+Done. The first run from a clean machine to a study's runs on Docker was on
+2026-11-19, on the published images of release 0.1.2: `docker compose up`,
+sign-up, an import from the host with its repo bundles, and two studies of
+the imported sessions. Since #273 to #277, onboarding leads a new user
+through the same path ([onboarding.md](onboarding.md)).
 
-Left, in order:
-
-- **Onboarding in the UI:** sign up, a provider billed per token published
-  (a subscription can't serve the Mining key, which prep, the grader and the
-  judge call on), the sandbox setup (Docker, the mining model), which mints
-  the Mining key.
-- **Import from the host:** the Import tab's `npx` command; sessions and
-  repo bundles land in the shared blob folder, and the mining worker fills
-  the mirrors from them.
-- **Prep's first real Docker run:** session snapshot, harness layer,
-  reference replay and decisions have run only in tests and the dry run, so
-  expect fixes here.
-- **A small first study:** one or two imported sessions against two models.
-  It spends real money: the candidates, the simulated user (the candidate
-  unless a study names one), the grader and the judge.
-- **Known gaps that may show:** an imported session's attachments don't
-  reach its runs yet (attachments by hash, above), and Claude Code's stripped
-  `cd <dir> &&` is undecided (step 1).
+Gaps that remain on it: an imported session's attachments don't reach its
+runs (step 6, attachments by hash), and Claude Code's stripped `cd <dir> &&`
+is undecided (step 1).

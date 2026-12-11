@@ -1,5 +1,63 @@
 # Control plane for tuneloop-router
 
+Status (2026-12-11): built. C0–C5 and R0–R6 are done, and R5's key cutover has
+happened. [Where it stands](#where-it-stands-2026-12-11) is the current state.
+Everything after it is the design and build log, kept as history: where today
+differs, a **Superseded** note says how and names the doc that records it.
+
+## Where it stands (2026-12-11)
+
+### Roles
+
+Four, ranked owner > admin > team-lead > member
+(`control-plane/packages/store/src/policy.ts`; team-lead from control-plane
+migration 019, #259). Org isolation is absolute at every role.
+
+- **Owner:** everything an admin can do, plus renaming the organization
+  (`POST /api/org/name`) and granting the owner role or acting on an owner.
+  `canManageOrg` also names billing, deleting the organization and
+  transferring ownership; no route does those yet.
+- **Admin:** edits and publishes the configuration (`canEditConfig`), and
+  with the same gate the sandbox setup, GitHub and Jira, and analysis
+  settings. Invites, changes and removes members other than owners; manages
+  teams; revokes any key; opens every session; manages any study, and alone
+  may turn off run reuse on one (`force`).
+- **Team lead:** a member who also opens their current team's sessions and
+  reads Artifacts and Metrics for that team (`resolveMetricScope`). A team
+  lead on no team is a member.
+- **Member:** reads the configuration, the sandbox setup, usage and the key
+  list; opens their own sessions (those on their own keys); reads Artifacts
+  and Metrics for themselves; reads every study, creates studies of the
+  sessions they can open (#297), and cancels or adds to their own.
+
+### Keys
+
+- **Every key belongs to a user** (`api_keys.user_id`, gateway migration 026;
+  [session-analytics.md](session-analytics.md) E0). Anyone mints keys, and
+  only for themselves: the mint route takes no user id. A holder revokes
+  their own; owners and admins revoke any. Removing a member revokes their
+  keys.
+- **Two kinds** (`api_keys.kind`, gateway migration 060): `gateway` keys,
+  which the gateway loads, and `import` tokens for the transcript import
+  ([local-session-import.md](local-session-import.md)), which it never loads.
+- **No reconcile wait.** Publishing, minting or revoking a key, saving the
+  sandbox setup and creating a study call `POST /internal/config/reconcile`
+  (#273), so the gateway reloads at once. Its 30 s pass is the fallback.
+
+### Tabs
+
+| Tab | What it holds | Docs |
+|---|---|---|
+| Sessions | captured and imported sessions, and the Import transcripts dialog | [sessions-ux.md](sessions-ux.md), [local-session-import.md](local-session-import.md), [session-analytics.md](session-analytics.md) |
+| Artifacts | the PRs and tickets sessions worked on, and what each cost | [artifacts.md](artifacts.md), [artifacts-ux.md](artifacts-ux.md) |
+| Metrics | cost per shipped artifact, time to ship, defect rate | [metrics.md](metrics.md), [metrics-ux.md](metrics-ux.md) |
+| Benchmarks | studies, and the replay sandbox setup | [studies.md](studies.md), [benchmarks-ux.md](benchmarks-ux.md) |
+| Gateway | sub-tabs Providers, Signals, Routing, Versions, Keys and Usage, and the bar that publishes | [gateway-ux.md](gateway-ux.md), [signals.md](signals.md), [tierless-routing.md](tierless-routing.md), [provider-types-and-catalog.md](provider-types-and-catalog.md), [custom-providers.md](custom-providers.md) |
+| Settings | sub-tabs Organization, Teams and Your account; Integrations and Analysis for owners and admins | [settings-ux.md](settings-ux.md) |
+
+An owner or admin of a new organization gets first-run onboarding in place of
+the tabs until it is finished or skipped ([onboarding.md](onboarding.md)).
+
 ## Context
 
 The gateway today is a single-tenant appliance. Its entire configuration surface is one 533-line
@@ -51,6 +109,11 @@ Three properties of the existing code shape the work:
 | Classify worker | One `Worker` per org, claims filtered by `org_id` |
 | Upgrade path | No seeded org. Existing `api_keys` rows are deleted; keys are re-minted after signup. |
 
+> **Superseded for the classify worker** (#72, 2026-10-19). Nothing classifies
+> continuously: `router classify` is a one-off Job (`deploy/k8s/classify-job.yaml`)
+> that reads the organizations once, labels the last day and exits. The per-org
+> claim is unchanged (R6).
+
 ## Architecture
 
 Three layers, each with exactly one job.
@@ -65,10 +128,13 @@ organizations(id, name, slug, active_config_version, routing_source, created_at)
     routing_source: 'template' | 'forked'
 users(id, org_id, email, password_hash, role, status, created_at, activated_at)
     role: 'owner' | 'admin' | 'member'   status: 'pending' | 'active'
+    -- since control-plane 019: role also 'team-lead'
 auth_sessions(id, user_id, created_at, expires_at, last_seen_at)
 invites(id, org_id, email, token_hash, role, invited_by, created_at, expires_at, accepted_at)
 
-api_keys(id, org_id, name, prefix, hash, created_by, created_at, expires_at, revoked_at)
+api_keys(id, org_id, user_id, kind, name, prefix, hash, created_at, expires_at, revoked_at)
+    -- the gateway's ledger (R2). user_id: gateway 026, the key's holder.
+    -- kind: 'gateway' | 'import', gateway 060.
 
 org_providers(id, org_id, provider_key, wire, transport, base_url, region,
               credential jsonb,            -- SealedCredential; see the crypto contract
@@ -95,12 +161,29 @@ system_routing_template(...)   -- same shape as org_routing/tiers/rules, one pla
 > once per model), and added `org_aliases`, `org_alias_options` and `org_alias_settings`. The two
 > choices below still describe why the original columns were typed.
 
+> **Superseded for custom providers** by [custom-providers.md](custom-providers.md).
+> Control-plane migration `017_custom_providers.sql` brought back `base_url`,
+> `wires` and per-model rates on `org_providers` and `org_provider_models`,
+> for the one provider type whose author writes them: a gateway of the
+> customer's own, such as a LiteLLM proxy or an OpenRouter account.
+
 > **Superseded for routing** by [tierless-routing.md](tierless-routing.md)
 > (2026-11-09). Migration `014_tierless_routing.sql` replaced `org_tiers`,
 > `org_tier_options`, `org_routing.default_tier` and `org_routing_rules.tier_id`
 > with `org_rule_models (rule_id, model, position)` and
 > `org_default_models (org_id, model, position)`, and rewrote the template in
 > the new shape.
+
+> **Superseded for rule matchers** by [signals.md](signals.md). Control-plane
+> migration `008_signals.sql` made `task_type` and `complexity` the first two
+> rows of an organization's own signals (`org_signals`, `org_signal_values`),
+> and moved a rule's matches to `org_rule_matches`, keyed by signal name.
+> `match_harness_prompt` stays a column over a closed Rust enum.
+
+> **Superseded for the classifier** by control-plane migration
+> `025_decouple_signals.sql` (#291). The `classifier_*` columns left
+> `org_routing` for `org_classifier`, so an organization can publish signals
+> and a classifier without turning on routing.
 
 Two deliberate choices:
 
@@ -217,6 +300,12 @@ POST /api/config/publish
   6. gateway picks it up within 30s
 ```
 
+> **Superseded for the 30 s lag** (#273). After step 5, publish calls the
+> gateway's `POST /internal/config/reconcile`, which runs a reconcile pass at
+> once; the 30 s pass is the fallback. The internal routes are no longer two:
+> `/internal/config/parse` (C5) and `/internal/config/reconcile` joined them,
+> among others (`crates/gateway/src/app.rs`).
+
 Because it is pure it can later be compiled to WASM and called in-process, removing the network hop
 without changing the contract. And it is the *same function* the gateway runs, so drift is
 structurally impossible rather than merely discouraged.
@@ -226,6 +315,11 @@ variant needs a tagged JSON representation so the UI can attach an error to the 
 **serve `TaskType::ALL`, `Complexity::ALL` and `HarnessPrompt::ALL` from this endpoint** — they are
 closed Rust enums that rule validation is written against, so the UI must offer exactly what the
 validator accepts.
+
+> **Superseded for `TaskType` and `Complexity`** by [signals.md](signals.md). They became rows an
+> organization edits, so the vocabulary no longer serves them and a rule is checked against the
+> document's own `signals:` at publish (`crates/core/src/validate.rs`). `HarnessPrompt::ALL` is
+> still served.
 
 ## Crypto contract
 
@@ -280,6 +374,9 @@ control-plane/
   apps/server/src/web/    React + Vite + Tailwind + shadcn/ui                  (C0)
   packages/store/         pg, migrations, policy                               (C0)
   packages/config/        zod schemas + the normalized-rows -> Config JSON compiler   (C1)
+  packages/import/        transcripts -> session documents      (local-session-import.md)
+  packages/import-client/ the `tuneloop-import` CLI it serves   (local-session-import.md)
+  packages/analysis/      a session's blocks, PRs and tickets   (artifacts.md)
 ```
 
 Borrowed from `~/projects/tuneloop-enterprise` nearly verbatim:
@@ -331,6 +428,10 @@ export interface Viewer { userId: string; orgId: string; role: OrgRole }
 // 'member' — read config, read own usage; no secrets, no key minting
 ```
 
+> **Superseded** by [Roles](#roles) and [Keys](#keys) above. There are four roles (team-lead joined
+> in control-plane migration 019), every role reads the organization's usage, and every role mints
+> keys for itself.
+
 The `publicSettings()` habit from `admin.ts` is mandatory: a provider serializes as
 `{ credentialSet: true }`, never ciphertext and never plaintext. **No API path returns a credential.**
 
@@ -353,6 +454,10 @@ Nine things landed differently from the sketch below.
   owner in one transaction, and the first signup is notable only for being first.
   `/api/auth/bootstrap` exists and answers a count, which the sign-in page reads to lead with "create
   your organization" instead of "sign in"; it changes wording and nothing a route does.
+
+  > **Superseded** (#274, #275): the organization name is optional and defaults to `Personal`. On a
+  > deployment with no organization yet, signup asks for an email and a password alone and leads
+  > into first-run onboarding ([onboarding.md](onboarding.md)); an owner renames it under Settings.
 - **`organizations` is not in this migration set**, which R2 had already settled and `TBD.md` had
   already recorded. C0 *depends on* it: `users.org_id` references it, `migrate-cli` refuses a database
   where it is missing with that sentence rather than letting a foreign key fail three files later, and
@@ -651,11 +756,18 @@ Eight things landed differently from the sketch below, or were decided by it and
   the ordinary case where an admin minted every key, which reads as broken rather than as
   restricted. Every role reads the organization's usage; a member still cannot see a credential,
   mint a key or change a configuration.
+
+  > **Superseded for keys** (E0, caf842d): every key now belongs to a user (`api_keys.user_id`,
+  > gateway migration 026), and every role mints its own ([Keys](#keys)). Every role still reads
+  > the organization's usage.
 - **The rows are on the same screen as the figures, and that is the argument for having no rollup.**
   "Fact tables only" buys exactly one thing over a pre-aggregate — that a figure which looks wrong
   can be checked against what it was computed from — and that only holds if the facts are reachable.
   Keyset paginated on `(received_at, id)` rather than `OFFSET`, because an append-only table is
   being appended to while somebody reads page four.
+
+  > **Superseded** (#256, 2026-12-01): Usage, now a Gateway sub-tab, shows no request list.
+  > `GET /api/usage/requests` and its store query went with it.
 - **A weak test passed its own sabotage, which is the finding worth keeping.** `usageByKey` joins
   `api_keys` on the prefix, and a prefix is not unique across organizations. The first version of
   the test asserted `byKey.find(prefix).name` — and removing `org_id` from the join left it green,
@@ -695,6 +807,13 @@ The control plane had no manifest until now: `deploy/k8s/` held the gateway, Pos
 the control plane ran only on a developer's machine. It is `deploy/k8s/control-plane.yaml` and
 `control-plane/Dockerfile` now, and `deploy/deploy.sh` builds and rolls both halves — or either,
 with `--only gateway` / `--only control-plane`.
+
+> **Superseded for how a deploy is named.** Every deploy names its cluster:
+> `deploy/deploy.sh --cluster <name>`. `deploy/k8s` is the base, and each cluster is a kustomize
+> overlay in `deploy/clusters/<name>` holding its registry, hosts, certificates and IAM roles. What
+> runs and what a cluster must provide is [deploy/k8s/README.md](../deploy/k8s/README.md); setting
+> one up on AWS from nothing is [deploy/aws/README.md](../deploy/aws/README.md). The host and
+> certificate notes below are the first cluster's, `tuneloop-router`.
 
 - **A second image, not a second entrypoint.** The repository's pattern is one image with several
   commands, and this image keeps it *internally* — the server and the migrator are two commands over
@@ -753,6 +872,10 @@ list still needing `router keys create --org <id>` from a shell holding `DATABAS
   reports spend per key, labelled from `api_keys.name`, to a member — so an admin-gated list would
   hide nothing that is not already on another screen while implying a boundary that does not hold.
   What a member still cannot do is create a credential that spends the organization's money.
+
+  > **Superseded** (E0, caf842d): every role mints keys, each for itself, and the key is its
+  > holder's (`api_keys.user_id`). A holder revokes their own; owners and admins revoke any
+  > ([Keys](#keys)).
 - **Revoke, with no delete anywhere on the surface.** `requests` carries `key_prefix` with no
   foreign key here, deliberately, so that deleting a key never deletes the evidence of what it
   spent — and a delete route would therefore turn a key's history into `(unknown key)` rows. The
@@ -778,6 +901,9 @@ deployment's configuration; it did not delete the *format*, which is still what 
 and what `router publish --config` accepts. C5 is that document arriving through a browser, for the
 case the forms are slowest at — naming eleven models, or moving a tier. `POST /api/config/import`,
 and a paste box on both configuration screens.
+
+> **Superseded for the paste box** (AL-255, #184): the UI has no paste box. `POST /api/config/import`
+> remains, as an API alone.
 
 - **The YAML parser stayed in Rust**, behind `/internal/config/parse`, and the control plane has no
   YAML library at all. The same file has to mean the same thing whether it is published from a shell
@@ -907,6 +1033,10 @@ routing's decline path will see cases it never has. Worth one test.
 *Coverage: excellent* — `config.rs:1108-1622` is the best-covered code in the repo. Be aggressive.
 
 ### R2 — Schema and store API *(reversible)* — **done**
+
+> **Superseded for the CLI** (E0, caf842d): `router keys` and `router orgs` are removed, with the
+> Rust mint path. The control plane is the only place keys are minted, and `scripts/gateway.py`
+> seeds its organization and key with SQL. The `router keys` mentions below are history.
 
 Four things landed differently from the sketch below:
 
@@ -1046,6 +1176,7 @@ Six decisions worth keeping:
   the CLI reads the same `*_env` variables, seals them, validates the result with the same functions
   the gateway runs, and writes it. `router orgs create` and `router rollback` come with it — the
   minimum needed to operate a gateway that refuses every key naming an organization it cannot find.
+  *(`router orgs` was removed in caf842d; `router publish` and `router rollback` remain.)*
 - **`Config::from_json` is asserted against the shipped configuration**, not a fixture
   (`the_shipped_config_is_the_same_document_read_as_json`). The load-bearing claim of this whole
   design is that a snapshot *is* the `Config` document as JSON, and the hazards live in the shapes
@@ -1114,7 +1245,12 @@ last good reconcile on disk beside the spool would restore it; out of scope.
 Spend the new test budget here: a faked store trait for the partial-failure matrix, and **the
 TypeScript-produced `Sealed` test vector checked in**.
 
-### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.** — **code done; the cutover is not**
+### R5 — Remove YAML and `ROUTER_API_KEYS`. **Irreversible.** — **done**
+
+> **Superseded: the cutover has happened.** a165f03 (2026-09-17) deleted the code that read
+> `ROUTER_API_KEYS` and its entry in `deploy/k8s/gateway.yaml`, so every gateway deployed since runs
+> without it, and every key it accepts is an `api_keys` row. When the cluster's keys were re-minted
+> is not recorded. The preconditions below are history.
 
 The deletions below are all in. **The three operational preconditions are not, and cannot be by
 anyone reading a repository**: R4 reconciling in staging (1), every production org having loaded a
@@ -1274,8 +1410,9 @@ the table. The per-org claim and requeue are unchanged.
 
 - `cargo test` and `cargo fmt` across the whole tree. **Build release binaries before running
   `scripts/*-check.py`** — `cargo test` does not refresh what those scripts exec, and stale binaries
-  look like real regressions. Run the whole suite and check exit codes; nothing runs them
-  automatically.
+  look like real regressions. CI runs every one on each pull request and push to main, against a
+  Postgres and freshly built debug and release binaries (`.github/workflows/ci.yml`, job
+  `check-scripts`).
 - `pnpm typecheck && pnpm test` in `control-plane/`, with Postgres provisioned so no authz suite
   silently skips.
 - **Cross-implementation crypto:** the checked-in TypeScript-produced test vector must decrypt in
@@ -1299,10 +1436,14 @@ the table. The per-org claim and requeue are unchanged.
 - CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check.
 - Key **expiry** is exact (checked in-process) but **revocation** still has up to 30s of lag, inherited
   and documented. Decide whether that asymmetry is acceptable.
+  *Since #273, revoking from the control plane triggers a reconcile at once; the 30 s lag remains
+  only when that call fails.*
 - A Postgres outage at boot is fatal after R4, where today it degrades to spool-only.
 - `TaskType` (10), `Complexity` (4), `HarnessPrompt` (7) are closed Rust enums. Adding one is a Rust
   change; the UI can only offer what the validator accepts. Serving them from the validator endpoint
   prevents drift but does not remove the constraint.
+  *`TaskType` and `Complexity` are no longer enums: they became an organization's own signals
+  ([signals.md](signals.md)). `HarnessPrompt` still is.*
 - The price table (`crates/core/data/models.json`, `PRICE_TABLE_VERSION`) stays compiled in, and a
   missing model silently prices as free. A plausible later control-plane surface.
 - Pin TTL (`MIN_PIN_TTL_MS`), health cooldown bounds, timeouts and pool sizes stay compiled-in
