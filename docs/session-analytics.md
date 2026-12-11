@@ -1033,7 +1033,7 @@ Notes:
 
 ## 7. Open decisions
 
-Still open on 2026-11-29: 2, 3, 6, 7 and 8.
+Still open on 2026-12-11: 2, 3, 6, 7 and 8.
 
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
@@ -1063,7 +1063,7 @@ Still open on 2026-11-29: 2, 3, 6, 7 and 8.
 7. **Capture durability.** The 1024-entry capture queue drops records when it
    fills, and the cluster spool sits on temporary pod storage. Neither
    mattered while capture fed routing analysis. Both matter once capture is
-   the only copy of a session. Both still hold on 2026-11-28: the queue is
+   the only copy of a session. Both still hold on 2026-12-11: the queue is
    1024 deep and drops when full, and the spool is an `emptyDir`. Since PR
    #118 the gateway drains the spool before it exits, which covers a clean
    stop only.
