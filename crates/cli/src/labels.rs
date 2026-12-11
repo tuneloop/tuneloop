@@ -317,7 +317,7 @@ pub(crate) async fn label(
 /// signal some rule reads is short of data (`Routing::lacks_data`): a signal
 /// nothing routes on changes no route. Mining splits tasks on `task_type` and
 /// filters datasets on any label, so a label left short is a split missed or
-/// a task a filter misses (docs/dataset-builder.md, decision 5).
+/// a task a filter misses.
 pub(crate) fn reruns(config: &Config) -> Option<(Recheck, Vec<String>)> {
     let schedule = config.classifier.as_ref()?.recheck;
     let signals = config.signals();
@@ -411,8 +411,7 @@ mod tests {
     /// Mining asks again for every `llm` signal, not only the ones a rule
     /// reads as live routing does: a task is split on `task_type` and a
     /// dataset filtered on any label, so a label left short of data is a
-    /// missed split or a task a filter misses (docs/dataset-builder.md,
-    /// decision 5).
+    /// missed split or a task a filter misses.
     #[test]
     fn a_signal_no_rule_reads_is_asked_again() {
         let (_, short) = reruns(&published(true, true)).expect("a classifier asks again");

@@ -1,5 +1,12 @@
 # The classifier on any model, and on decision models
 
+> **Design record, not kept current** (2026-12-11). Built on 2026-10-08
+> (f3d005b, PR #56). Since then the classifier is set on Gateway → Signals and
+> kept in `org_classifier` (control-plane migration 025, #291), apart from
+> routing; `router classify` is a one-off Job (#72); routing names lists, not
+> tiers; and OpenRouter is reachable as a custom provider
+> ([custom-providers.md](custom-providers.md)). The code is authoritative.
+
 Extends [auto-routing.md](auto-routing.md) §6 and [signals.md](signals.md) §3.
 
 ## 1. What a person configures

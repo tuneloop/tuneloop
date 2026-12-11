@@ -1,5 +1,14 @@
 # OpenCode Go as a provider
 
+> **Design record, not kept current** (2026-12-11). §1, §4 and §5 were
+> built on 2026-09-11. The configuration below (untyped YAML, `api_key_env`,
+> one plan as two providers) was replaced by the catalog's `opencode-go`
+> provider type, with `opencode-go/<id>` model ids
+> ([provider-types-and-catalog.md](provider-types-and-catalog.md) §3, #35).
+> Provider credentials are now sealed in the control plane, and the cost
+> question is settled by `cost_basis` (migration 005). The code is
+> authoritative.
+
 Status: **§1, §4 and §5 built** (2026-09-11); `count_tokens` and per-developer
 credentials deferred with reasons below. Not yet dogfooded through a real
 session, which is the one remaining step that needs live traffic. Referenced from [PLAN.md](../PLAN.md)

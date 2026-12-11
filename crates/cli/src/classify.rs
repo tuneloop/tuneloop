@@ -1125,7 +1125,7 @@ mod tests {
     /// one rule reads `task_type`, is asked again when `router labels` labels
     /// it for mining (`labels::reruns`). Live routing would leave it: a
     /// signal nothing routes on changes no route. Mining splits and filters
-    /// tasks on every label (docs/dataset-builder.md, decision 5).
+    /// tasks on every label.
     #[tokio::test]
     #[ignore = "needs a postgres; see the module doc"]
     async fn a_turn_short_on_a_signal_no_rule_reads_is_asked_again_for_mining() {

@@ -1,8 +1,16 @@
 # Tier fallback — more than one option per tier
 
+> **Design record, not kept current** (2026-12-11). R7–R11 were built on
+> 2026-09-15 and 16 (af2ce43 to 438991a; `crates/core/src/health.rs`,
+> migration 012). Since then routing went tierless
+> ([tierless-routing.md](tierless-routing.md)), a health key's tenant is the
+> organization (`HealthKey::new(&key.org_id, …)`) rather than
+> `CacheScope::SELF_HOSTED`, and `first_servable` is `pick_among`. The code is
+> authoritative.
+
 Sources: [auto-routing.md](auto-routing.md) §8, §10, §13, [PLAN.md](../PLAN.md)
 §5 rule 6 and §10, `~/projects/newCo-X/docs/smart_router_launch_post_v2.md`.
-This document is design only — nothing here is built. It assumes
+It was written as the design, before any of it was built. It assumes
 auto-routing.md's R5 (rules + EV) and R6 (turn shadow off) are done, and picks
 up as R7.
 

@@ -19,7 +19,7 @@ real gateway. Gaps left in step 2 are listed
 under it in §12. The sidecar was
 dropped on 2026-11-04 (§14). Part of
 [session-analytics.md](session-analytics.md) E7 (its next step 4). It follows
-[benchmarks-ui.md](benchmarks-ui.md), which built the Benchmarks pages with
+benchmarks-ui.md (deleted with the old Benchmarks tab), which built its pages with
 "No replays yet" where results go.
 
 ## 1. Goal
@@ -947,7 +947,7 @@ scoped by organization.
 ### Pages
 
 The pages mimic enterprise's structure and interactions in the control
-plane's look (benchmarks-ui.md, open decision 1). The charts are hand-rolled
+plane's look (open decision 1 of the deleted benchmarks-ui.md). The charts are hand-rolled
 SVG, as enterprise's are. Pages poll while a run is live. Enterprise doesn't
 poll, but our Benchmarks tab already does while a dataset mines.
 

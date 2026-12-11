@@ -1,5 +1,11 @@
 # LiteLLM: architecture notes for tuneloop-router
 
+> **Research notes, not kept current** (2026-12-11). Read in September
+> 2026. Its open items are done: the session id comes from
+> `x-claude-code-session-id`, harness sentinels are `harness_prompt`, and a
+> host's refused betas are `refused_betas`. LiteLLM itself is now reachable as
+> an upstream through a custom provider ([custom-providers.md](custom-providers.md)).
+
 Read of `~/projects/litellm` @ `168a005` (branch `litellm_internal_staging`), Sep 2026. LiteLLM is the closest prior art to what we are building. This is what we learned and what we are copying, avoiding, or deliberately doing differently.
 
 Line refs are to that commit and will drift.

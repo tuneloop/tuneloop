@@ -1,5 +1,14 @@
 # Anthropic ⇄ chat-completions: the third wire
 
+> **Design record, not kept current** (2026-12-11). Built on 2026-09-11.
+> Since then the provider catalog holds the model lists: OpenCode Go is one
+> `opencode-go` type ([provider-types-and-catalog.md](provider-types-and-catalog.md)),
+> eleven of its models are chat-completions only (grok-4.6 and the Muse Spark
+> models moved to Responses), and opencode and pi sessions have run through
+> this adapter ([clients.md](clients.md)). A fourth wire, Gemini's
+> `generateContent` (#292), arrived with its three pairs written directly, as
+> §7 asks. The code is authoritative.
+
 Status: **built and dogfooded against the live provider** — 2026-09-11.
 Steps 1-4 of §8 are done; the `<think>` splitter and a real Claude Code session
 remain. Referenced from

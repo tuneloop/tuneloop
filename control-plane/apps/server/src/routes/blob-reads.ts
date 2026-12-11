@@ -1,6 +1,6 @@
 /**
  * Reading a blob a row names from the gateway's blob store, for the routes
- * that show one: a task's, a replay cell's, a study run's.
+ * that show one: a study run's, or a session reference's patch.
  *
  * The gateway cannot scope a read by organization itself, so a route reads
  * only a digest its own organization's row names, and looks that up first.

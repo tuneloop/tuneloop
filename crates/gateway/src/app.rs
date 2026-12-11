@@ -86,9 +86,9 @@ pub struct AppState {
     /// here would put it one `?state` away from a `tracing` call.
     pub validator_token: Arc<str>,
     /// The blob store the capture writer fills, for the control plane to read
-    /// through `/internal/blobs/:digest`: a mined task's patch and its
-    /// recorded calls' outputs (docs/benchmarks-ui.md). `None` where there is
-    /// none to read, as in most tests.
+    /// through `/internal/blobs/:digest`: a session reference's patches and a
+    /// study run's outputs, which mining stores there (docs/studies.md). `None`
+    /// where there is none to read, as in most tests.
     pub blobs: Option<Arc<AnyBlobStore>>,
 }
 
@@ -544,8 +544,8 @@ async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 /// One blob, by its sha256, decompressed, for the control plane
-/// (docs/benchmarks-ui.md): a frozen task's patch, or a recorded call's input
-/// or output, which mining stores here and the task page shows.
+/// (docs/studies.md): a session reference's patch, or a study run's output,
+/// which mining stores here and the Benchmarks pages show.
 ///
 /// **Anyone holding the token reads any blob.** Blobs are addressed by content,
 /// not by organization, so the gateway cannot scope a read; the control plane

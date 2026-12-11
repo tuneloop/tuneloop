@@ -1,5 +1,15 @@
 # `model: tuneloop-auto` — putting the routing decision on the request path
 
+> **Design record, not kept current** (2026-12-11). R0–R5 are built; R6
+> (one rule at a time) is not. R7 onward is [tier-fallback.md](tier-fallback.md),
+> also built, and effort routing (R12, #69) was closed unmerged. Since this
+> was written, routing went tierless ([tierless-routing.md](tierless-routing.md)),
+> signals became per organization ([signals.md](signals.md)) and the SQL below
+> reads columns migration 024 dropped for `requests.signals`. The classifier
+> is a one-off `router classify` Job, not a worker (#72). A third inbound
+> wire, Gemini's, and Antigravity's lineage arrived in #292 and #293. The code
+> is authoritative.
+
 Sources: [PLAN.md](../PLAN.md) §9 M3, `~/projects/newCo-X/docs/smart_router_brief.md`,
 `smart_router_routing_logic.md`, `smart_router_launch_post_v2.md`. This document
 is the design for the step PLAN.md's shipping order calls 3, 4 and 5; the three

@@ -1,9 +1,13 @@
 # Prefix matching — every breakpoint, and a token count that means something
 
+> **Design record, not kept current** (2026-12-11). Built on 2026-09-16
+> (506130f; 5587be9 for §4.9; migration 015). §9.2 measures the built version.
+> The code is authoritative.
+
 Sources: [auto-routing.md](auto-routing.md) §2 and §8, `crates/core/src/cache.rs`,
 `crates/core/src/cache_redis.rs`, `crates/core/src/routing.rs` §2's arithmetic,
-and Anthropic's prompt-caching semantics (§3 below). This document is design
-only — nothing here is built. It assumes R5 (rules + EV on the request path) is
+and Anthropic's prompt-caching semantics (§3 below). It was written as the
+design, before it was built. It assumes R5 (rules + EV on the request path) is
 done, and the decision-warmth fix (PR #18) is in.
 
 ## 1. What this is

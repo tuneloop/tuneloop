@@ -14,7 +14,7 @@ Status (2026-11-29):
   service), on Modal, Docker and Kubernetes; E6's line matching, as part of
   E4.
 - **Built, then removed (2026-11-17):** E7, with the Benchmarks tab, datasets
-  ([dataset-builder.md](dataset-builder.md)) and task replay runs. Studies
+  (dataset-builder.md, since deleted) and task replay runs. Studies
   ([studies.md](studies.md), the Benchmarks tab) replay whole sessions
   under candidate routing configs or models, with no segmenting, task
   snapshots, verify or freeze. They run on the replay machinery task replay
@@ -755,7 +755,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
 - **Sandboxes:** see open decision 4.
 - **Status (2026-11-13): built through freeze (below), then agent replay
   and grading ([task-replay.md](task-replay.md)) and the dataset builder
-  ([dataset-builder.md](dataset-builder.md)).** Only Task Replay v2 is
+  (dataset-builder.md, since deleted).** Only Task Replay v2 is
   ported; enterprise's Bench and its v1
   `taskreplay_*` tables are not.
   - **The Benchmarks tab** (owners and admins): a dataset is a name, a number
@@ -924,7 +924,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
        seeded-defect run of the verifier (enterprise's "Evaluating the
        pipeline"). Planned in [task-replay.md](task-replay.md). Built there,
        except the seeded-defect run, which has not been done.
-    5. **The dataset builder** ([dataset-builder.md](dataset-builder.md),
+    5. **The dataset builder** (dataset-builder.md, since deleted;
        PR #117, merged 2026-11-04): datasets filtered by
        signals and a range, filled first from frozen tasks that match and
        then by mining only matching candidates, in top-up rounds until
