@@ -299,8 +299,8 @@ Signing up is open to anyone who can reach the control plane
 ([../README.md](../README.md), "Signing up is open").
 
 That is a whole installation, with sandboxes on Modal: an organization's
-owner sets up the Sandbox panel on the Session Replay tab with their own
-Modal token.
+owner sets up the "Replay sandboxes" card on the Benchmarks tab with their
+own Modal token.
 
 ## 6. Optional: sandboxes in the cluster
 
@@ -499,7 +499,8 @@ the sandbox node, our base image, the harness image mounted):
   credentials, and sandbox pods have none (no ServiceAccount token).
 
 **In the control plane**, an organization's owner picks Kubernetes in the
-Sandbox panel on the Session Replay tab; Modal stays on offer beside it.
+"Replay sandboxes" card on the Benchmarks tab; Modal stays on offer beside
+it.
 
 **What has run on them.** A whole study, on 2026-11-26: 3 sessions and 4
 configs. Its preps, its 12 runs (every one finished and graded) and its 18

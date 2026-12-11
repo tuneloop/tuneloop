@@ -89,11 +89,13 @@ CIDRs; eksctl's VPC defaults to 192.168.0.0/16, and EKS then gives services
 aws ecr create-repository --repository-name tuneloop-snapshots --region <region>
 ```
 
-Snapshots, and base images copied in, are tagged with their own digest
-(`sha256-<hex>`), so a lifecycle rule that expires untagged images leaves them
-alone. Don't add one that expires tagged images: a task snapshot is a dataset's
-benchmark. Leave tags mutable; two copies of the same base image push the same
-tag.
+Snapshots, and the base and harness images copied in, are tagged with their
+own digest (`sha256-<hex>`), so a lifecycle rule that expires untagged images
+leaves them alone. Don't add one that expires tagged images: a study's runs
+and judgments start from its sessions' snapshots, and so do the runs added to
+it later and a later study's of the same sessions, since a session's prep
+serves every study (docs/studies.md, "Adding to a study"). Leave tags mutable;
+two copies of the same image push the same tag.
 
 **The mining service** (ServiceAccount `tuneloop/mining`, through IRSA): its
 role's trust policy names `system:serviceaccount:tuneloop:mining`, and its
@@ -114,9 +116,13 @@ policy allows
 ```
 
 plus the first three actions on any other ECR repository a base image comes
-from (our published base image, an organization's own). Public base images are
-pulled anonymously, so the service needs egress to them; it copies each one
-into `tuneloop-snapshots` once, before its first pod.
+from (a deployment's mirror of ours, an organization's own). Public images
+(our base image, `ghcr.io/tuneloop/sandbox`, and the harness image,
+`ghcr.io/tuneloop/harness`) are pulled anonymously, so the service needs
+egress to them. It copies each image from elsewhere into `tuneloop-snapshots`
+once: a base image before its first pod, the harness image once per harness
+bundle, when an organization's study starts (`KubernetesProvider.pull`;
+docs/sandbox-images.md).
 
 **The nodes** pull sandbox images from `tuneloop-snapshots` with the node
 role. A managed node group's role has `AmazonEC2ContainerRegistryPullOnly` (or
@@ -144,15 +150,16 @@ leave idle, and still gets its own when they are all busy.
 A node holds fewer than its size suggests: an m6i.2xlarge (8 vCPU, 32 GiB)
 has 7.9 CPU and 29.8 GiB allocatable, less its own pods (the CNI, kube-proxy,
 the EBS driver: 0.2 CPU), so three sandboxes, not four. Keep the sum of the
-organizations' "Sandboxes at once" (the Sandbox panel; 4 by default for
-Kubernetes) within what the group holds. A sandbox no node has room for stays
-Pending; after `start_timeout` (15 minutes) its pod is deleted and its work
-handed back to wait for room, its attempt not spent. A cluster autoscaler
-(AWS: [../aws/README.md](../aws/README.md), step 6) adds a node for it, up to
-the group's maximum (on EKS a sandbox ran 76 s after it was asked for, from
-no nodes), and takes a node away once no sandbox has run on it for
-10 minutes, so the group costs nothing between studies. Without one, the group
-stays at its size, and the wait lasts until a running sandbox ends.
+organizations' "Sandboxes at once" (the Benchmarks tab's "Replay sandboxes"
+card; 4 by default for Kubernetes) within what the group holds. A sandbox no
+node has room for stays Pending; after `start_timeout` (15 minutes) its pod
+is deleted and its work handed back to wait for room, its attempt not spent.
+A cluster autoscaler (AWS: [../aws/README.md](../aws/README.md), step 6) adds
+a node for it, up to the group's maximum (on EKS a sandbox ran 76 s after it
+was asked for, from no nodes), and takes a node away once no sandbox has run
+on it for 10 minutes, so the group costs nothing between studies. Without
+one, the group stays at its size, and the wait lasts until a running sandbox
+ends.
 
 **What a sandbox uses**, measured over one study on EKS (3 sessions and 4
 configs: 12 runs and 18 judgments; the kubelets' figures every 10 s):
