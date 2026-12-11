@@ -64,7 +64,7 @@ patches:
                     value: https://gateway-int.tuneloop.io
   # The roles eksctl made (`eksctl create iamserviceaccount`), which annotated
   # the accounts themselves; stated here so that applying the manifests keeps
-  # them. The control plane's has none yet.
+  # them. Each has the cluster's blob bucket policy, `TuneloopGatewayS3Access`.
   - patch: |
       apiVersion: v1
       kind: ServiceAccount
@@ -81,3 +81,12 @@ patches:
         namespace: tuneloop
         annotations:
           eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/tuneloop-mining
+  # Writes the repo bundles an import sends (docs/local-session-import.md).
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::762233744949:role/eksctl-tuneloop-router-addon-iamserviceaccoun-Role1-grx5nFpirBGd
