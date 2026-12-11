@@ -489,14 +489,29 @@ Antigravity speaks Google GenAI (`v1beta`, `genai` wire protocol) natively again
 export AGY_LLM_GATEWAY_URL=https://gateway-int.tuneloop.io
 export AGY_LLM_GATEWAY_API_KEY="<your-gateway-key>"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
-export AGY_LLM_GATEWAY_MODELS="tuneloop-auto,anthropic/claude-sonnet-5,gemini/gemini-4-carbon"
 export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto
 export AGY_LLM_GATEWAY_TIER_FLASH=tuneloop-auto
 export AGY_LLM_GATEWAY_TIER_FLASH_LITE=tuneloop-auto
 export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"
 
-agy --model tuneloop-auto
+agy --model tuneloop-auto --effort high
 ```
+
+agy reads its list of models from the gateway; `agy models` prints it. Pick one with `--model`.
+
+**Always pass `--effort`** (`none`, `low`, `medium`, `high`, `xhigh` or `max`). Through a gateway, `/effort` inside agy answers "Effort isn't adjustable" for every model, and without the flag agy asks for a fixed 1,024-token thinking budget, which the gateway reads as `low`.
+
+**agy keeps only the first 32 models the gateway lists** and drops the rest without an error. `agy --model` then refuses a dropped one as "not recognized as a known model or custom model in settings". The gateway lists routed models such as `tuneloop-auto` first and the rest alphabetically, so a routed model is always there. Keep the `AGY_LLM_GATEWAY_TIER_*` models to ones `agy models` prints.
+
+To reach a model past the first 32, name your models instead:
+
+```bash
+export AGY_LLM_GATEWAY_MODELS="tuneloop-auto,anthropic/claude-sonnet-5,gemini/gemini-4-carbon"
+```
+
+agy then applies its own per-model defaults instead of the gateway's. `tuneloop-auto` and OpenAI models such as `openai-platform/gpt-6.2-sol` get at most 4,096 output tokens with thinking off, and `--effort` is refused for them; a Claude model gets at most 8,192. Long edits and file writes can be cut off at those limits.
+
+These limits were measured on agy 1.5.29.
 
 > **HTTPS requirement:** Antigravity requires `https://` for non-loopback `AGY_LLM_GATEWAY_URL` addresses. Plain `http://` is accepted only for `localhost` / `127.0.0.1` / `::1`.
 

@@ -750,12 +750,22 @@ fn gemini_model_entry(registry: &Registry, id: &str, context_1m: bool) -> serde_
 /// `GET /v1beta/models`, served from our registry in Google GenAI (`v1beta`)
 /// `Model` shape so Antigravity and `google-genai` clients discover every
 /// catalog and routed model the gateway serves.
+///
+/// Routed models come first: the organization's, then this key's drafts, then
+/// the rest in [`Registry::advertised_models`]' order. Antigravity keeps the
+/// first 32 models a gateway lists and drops the others without an error, and
+/// `advertised_models` puts the routed id last, for Claude Code's `/model`.
 async fn gemini_models(key: ApiKey) -> Response {
     let registry = &key.org.registry;
+    let routed = registry.routed_model().map(str::to_string);
     let drafts = key.org.draft_ids_for(&key.key_id).map(str::to_string);
     let mut ordered: Vec<String> = Vec::new();
     let mut is_1m: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
-    for advertised in registry.advertised_models().into_iter().chain(drafts) {
+    let listed = routed
+        .into_iter()
+        .chain(drafts)
+        .chain(registry.advertised_models());
+    for advertised in listed {
         let (base, has_1m) = match advertised.strip_suffix("[1m]") {
             Some(stripped) => (stripped.to_string(), true),
             None => (advertised, false),
@@ -6327,6 +6337,81 @@ providers:
             .unwrap();
         let missing_resp = app.oneshot(missing_req).await.unwrap();
         assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn gemini_v1beta_models_lists_routed_models_first_because_agy_keeps_only_32() {
+        // Antigravity keeps the first 32 models a gateway lists and drops the
+        // rest without an error ("exceeded the maximum placeholder limit
+        // (32)"), and `agy --model` refuses a dropped one. An organization with
+        // more models than that must not lose the routed one, which
+        // `advertised_models` puts last for Claude Code's `/model`.
+        use tower::ServiceExt;
+
+        let config = tuneloop_core::config::Config::from_yaml(
+            "providers:\n  - id: zeta\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:1/z\n    models: [{id: z, upstream_id: z}]\n  - id: alpha\n    wire: anthropic_messages\n    base_url: http://127.0.0.1:1/a\n    models: [{id: a, upstream_id: a}]\naliases: []\nrouting:\n  model_id: tuneloop-auto\n  default: [alpha/a]\n  rank_prices: {alpha/a: 1.0}\n",
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".to_string()))
+            .unwrap();
+        let draft = crate::orgs::Draft {
+            id: "x7k2m9qd".into(),
+            key_id: format!("k_test_{}", tuneloop_core::keys::prefix_of(TEST_KEY)),
+            routing: serde_json::from_value(serde_json::json!({
+                "model_id": "tuneloop-auto-x7k2m9qd",
+                "default": ["zeta/z"],
+                "rank_prices": {"zeta/z": 1.0}
+            }))
+            .unwrap(),
+        };
+        let org = OrgRuntime {
+            drafts: crate::orgs::Drafts::new(Vec::new(), vec![draft]),
+            ..org_runtime(config.registry(providers).unwrap(), config.routing)
+        };
+        let app = router(AppState {
+            orgs: Orgs::of_one(TENANT, org),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: None,
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let req = http::Request::builder()
+            .method("GET")
+            .uri("/v1beta/models")
+            .header("x-goog-api-key", TEST_KEY)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let names: Vec<&str> = body["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["baseModelId"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "tuneloop-auto",
+                "tuneloop-auto-x7k2m9qd",
+                "alpha/a",
+                "zeta/z"
+            ]
+        );
     }
 
     #[tokio::test]
