@@ -420,6 +420,11 @@ impl Registry {
         self
     }
 
+    /// The routed id [`Registry::advertising`] was given, if any.
+    pub fn routed_model(&self) -> Option<&str> {
+        self.routed.as_deref()
+    }
+
     pub fn providers(&self) -> &[ResolvedProvider] {
         &self.providers
     }

@@ -369,6 +369,15 @@ def test_every_harness_is_in_the_harness_image():
 AGY = getattr(harness, "ANTIGRAVITY", None)
 
 
+def test_antigravity_reads_its_models_from_the_relays_listing_and_pins_every_tier_to_the_candidate():
+    """With `AGY_LLM_GATEWAY_MODELS`, agy gives a model it does not know its own defaults: `tuneloop-auto` and GPT
+    get 4,096 output tokens and no thinking (AL-343). The relay lists the candidate alone instead."""
+    env = AGY.env("bedrock/claude-opus-5-5")
+    assert "AGY_LLM_GATEWAY_MODELS" not in env
+    for var in ("AGY_LLM_GATEWAY_TIER_PRO", "AGY_LLM_GATEWAY_TIER_FLASH", "AGY_LLM_GATEWAY_TIER_FLASH_LITE"):
+        assert env[var] == "bedrock/claude-opus-5-5", var
+
+
 def test_antigravity_reaches_only_the_relay_pins_every_tier_and_wires_hooks_and_mcp():
     assert AGY is not None and harness.ADAPTERS["antigravity"] is AGY
     assert AGY.version == harness.ANTIGRAVITY_VERSION
@@ -378,13 +387,6 @@ def test_antigravity_reaches_only_the_relay_pins_every_tier_and_wires_hooks_and_
     assert env["AGY_LLM_GATEWAY_URL"] == relay.HARNESS_URL
     assert env["AGY_LLM_GATEWAY_API_KEY"] == harness.PLACEHOLDER_KEY
     assert env["AGY_LLM_GATEWAY_WIRE_PROTOCOL"] == "genai"
-    for var in (
-        "AGY_LLM_GATEWAY_MODELS",
-        "AGY_LLM_GATEWAY_TIER_PRO",
-        "AGY_LLM_GATEWAY_TIER_FLASH",
-        "AGY_LLM_GATEWAY_TIER_FLASH_LITE",
-    ):
-        assert env[var] == "bedrock/claude-opus-5-5", var
     assert env["ANTIGRAVITY_DISABLE_EMBEDDED_RIPGREP"] == "true"
     assert env["ANTIGRAVITY_BROWSER_TOOLS_ENABLED"] == "false"
     assert env["TR_ENV_URL"] == relay.ENV_URL
@@ -437,7 +439,7 @@ def test_antigravity_command_streams_message_as_ndjson_resumes_conversation_and_
         name="cell_1",
     )
     assert "--conversation c3b66b04-872b-4fbe-a3a4-058a026ef20a" in later
-    assert "--effort" not in later
+    assert "--effort" not in later, "no effort named: agy's own, as every harness's"
 
 
 def test_antigravity_parses_stream_json_session_reply_and_failures():

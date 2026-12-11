@@ -524,7 +524,9 @@ def _replay(
 
     # What the candidate starts on, once prep and the files above are in place: its work is what changes from here.
     stood = verifier.record(sb, home or cwd, dev_home, others=task.other_repos)
-    link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
+    link = ctx.open_relay(
+        sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch, only_model=candidate.model_id
+    )
     progress.watch(link.calls, env.log)
     try:
         _runs(
@@ -739,10 +741,13 @@ def _runs(
             stopped = f"timeout: the run passed {limit // 60} minutes"
             break
         if not result.ok:
-            # no call reached the model (none made, or the gateway refused each, as for a key it won't serve):
-            # an error to redo, not an answer to grade
+            # no call reached the model (none made, or the gateway refused each, as for a key it won't serve; a
+            # model listing served is none): an error to redo, not an answer to grade
             served = any(
-                c["part"] == f"{cell.id}/agent-{n}" and 200 <= (c.get("status") or 0) < 300 for c in link.calls
+                c["part"] == f"{cell.id}/agent-{n}"
+                and relay.is_model_path(c.get("path"))
+                and 200 <= (c.get("status") or 0) < 300
+                for c in link.calls
             )
             out.status = "ok" if served else "error"
             stopped = f"{'agent' if served else 'cell'} error: {(result.error or '')[-300:]}"

@@ -18,7 +18,10 @@ What a model call carries to the gateway is decided here, never by the sandbox:
   - `x-tuneloop-replay-cell: <cell>/agent-<n>`, from `tag`, read as each call
     arrives, so the cell moves it on from one agent run to the next.
 Everything else passes through: the harness's session headers too, so the
-gateway sees the candidate's session as it sees any. A model call is only ever
+gateway sees the candidate's session as it sees any. One answer is the relay's
+own: given the cell's candidate (`only_model`), agy's Gemini model listing is
+the gateway's entry for that one model, since agy keeps only the first 32 a
+gateway lists (AL-343). A model call is only ever
 the harness's: one on the environment's port is refused, so the candidate's
 spend is always its own.
 
@@ -39,6 +42,7 @@ import time
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -163,9 +167,13 @@ class Relay:
         heartbeat_s: float = HEARTBEAT_S,
         ready_s: float = READY_S,
         timeout: float = 1800,
+        only_model: str | None = None,
     ):
         self.stream, self.gateway, self.key, self.tag = stream, gateway_url.rstrip("/"), key, tag
         self.environment = environment
+        # The candidate a cell runs, which a Gemini model listing names alone (AL-343): agy keeps the first 32 models a
+        # gateway lists and refuses `--model` for the rest. None for a judge's or a recipe agent's relay.
+        self.only_model = only_model
         self.heartbeat_s, self.ready_s, self.timeout = heartbeat_s, ready_s, timeout
         # Each model call relayed: its part, path, model and status, for the cell's record; and for a study run's
         # progress (`cell.Progress`), when it came and when it ended (none while it is answered), and what its reply
@@ -261,24 +269,51 @@ class Relay:
         call = {"part": part, "path": path, "model": _model(body, path), "status": None, "at": time.time()}
         self.calls.append(call)
         try:
-            self._relay(header, body, part, call)
+            if self.only_model and _is_gemini_listing(header):
+                self._listing(header, part, call)
+            else:
+                self._relay(header, body, part, call)
         finally:
             call["ended"] = time.time()  # answered, refused or broken off: no longer in progress
 
-    def _relay(self, header: dict, body: bytes, part: str, call: dict) -> None:
-        rid = header["id"]
+    def _headers(self, header: dict, part: str) -> dict[str, str]:
+        """The harness's headers, its placeholder credentials and its own `x-tuneloop-*` left out, on the mining key."""
         headers = {
             k: v
             for k, v in header.get("headers") or []
             if k.lower() not in HOP and k.lower() not in CREDENTIALS and not k.lower().startswith("x-tuneloop-")
         }
-        headers |= {"x-tuneloop-key": self.key, "x-tuneloop-synthetic": SYNTHETIC, "x-tuneloop-replay-cell": part}
+        return headers | {"x-tuneloop-key": self.key, "x-tuneloop-synthetic": SYNTHETIC, "x-tuneloop-replay-cell": part}
+
+    def _listing(self, header: dict, part: str, call: dict) -> None:
+        """The gateway's own entry for the candidate (`models.get`), as a listing of that one model; a refusal as the
+        gateway gave it."""
+        rid = header["id"]
+        try:
+            r = self._http.get(
+                f"{self.gateway}/v1beta/models/{quote(self.only_model or '', safe='/')}",
+                headers=self._headers(header, part),
+                timeout=(30, 60),
+            )
+            data = json.dumps({"models": [r.json()]}).encode() if r.status_code == 200 else r.content
+        except (requests.RequestException, ValueError) as e:
+            call["status"] = 502
+            self._send({"t": "error", "id": rid, "message": f"the gateway did not answer: {type(e).__name__}"})
+            return
+        call["status"] = r.status_code
+        kind = r.headers.get("content-type") or "application/json"
+        self._send({"t": "head", "id": rid, "status": r.status_code, "headers": [["content-type", kind]]})
+        self._send({"t": "data", "id": rid}, data)
+        self._send({"t": "end", "id": rid})
+
+    def _relay(self, header: dict, body: bytes, part: str, call: dict) -> None:
+        rid = header["id"]
         try:
             r = self._http.request(
                 header.get("method") or "POST",
                 self.gateway + (header.get("path") or "/"),
                 data=body,
-                headers=headers,
+                headers=self._headers(header, part),
                 stream=True,
                 timeout=(30, self.timeout),
             )
@@ -311,6 +346,12 @@ class Relay:
             self._cancelled.discard(rid)
             if reading:
                 call["reply"] = reading.reply()
+
+
+def _is_gemini_listing(header: dict) -> bool:
+    """Whether a harness's call asks for the gateway's Gemini model listing (agy's, before its first turn)."""
+    bare = (header.get("path") or "").split("?", 1)[0]
+    return (header.get("method") or "POST") == "GET" and bare == "/v1beta/models"
 
 
 def _model(body: bytes, path: str | None = None) -> str | None:

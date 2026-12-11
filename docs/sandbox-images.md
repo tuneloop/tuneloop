@@ -470,3 +470,5 @@ the Mac (25 GB free at the start) and crashed the engine.
 9. **Who edits** (built 2026-12-09, #297): the Benchmarks tab opened to every
    role; the "Repository sandbox images" card, editing a recipe and "Rebuild
    image" stay with owners and admins.
+10. **AL-343, `agy` 1.5.29** (built 2026-12-11, #308): the version its model
+    listing and `--effort` were measured on, a new bundle.

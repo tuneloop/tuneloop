@@ -272,18 +272,20 @@ export function buildHarnessConfig(
   }
 
   if (harness === 'antigravity') {
-    const modelsCsv = resolved.exampleModels.join(',')
+    // No `AGY_LLM_GATEWAY_MODELS`: agy reads the models from the gateway's
+    // `/v1beta/models`. Named here, `tuneloop-auto` and OpenAI models would get
+    // 4,096 output tokens with thinking off. `/effort` never works through a gateway,
+    // so the launch line sets it (deploy/CONNECT.md).
     const lines = [
       `export AGY_LLM_GATEWAY_URL=${origin}`,
       `export AGY_LLM_GATEWAY_API_KEY="${key}"`,
       'export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai',
-      `export AGY_LLM_GATEWAY_MODELS="${modelsCsv}"`,
       `export AGY_LLM_GATEWAY_TIER_PRO=${resolved.defaultModel}`,
       `export AGY_LLM_GATEWAY_TIER_FLASH=${resolved.smallModel}`,
       `export AGY_LLM_GATEWAY_TIER_FLASH_LITE=${resolved.smallModel}`,
       'export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"',
       '',
-      `agy --model ${resolved.defaultModel}`,
+      `agy --model ${resolved.defaultModel} --effort high`,
     ]
     const adminSettings = JSON.stringify(
       {

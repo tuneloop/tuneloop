@@ -334,6 +334,12 @@ describe('buildHarnessConfig', () => {
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai')
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto')
     expect(agy.blocks[0]!.text).toContain('export AGY_LLM_GATEWAY_HEADERS="x-tuneloop-repo: $(basename "$PWD")"')
+    // agy reads the models from the gateway's `/v1beta/models`; named in
+    // `AGY_LLM_GATEWAY_MODELS`, `tuneloop-auto` would get 4,096 output tokens,
+    // thinking off and no `--effort`. `/effort` never works through a gateway,
+    // so the launch line sets it.
+    expect(agy.blocks[0]!.text).not.toContain('AGY_LLM_GATEWAY_MODELS')
+    expect(agy.blocks[0]!.text).toContain('agy --model tuneloop-auto --effort high')
 
     expect(agy.blocks[1]!.collapsible).toBe(true)
     expect(agy.blocks[1]!.label).toContain('admin_settings.json')

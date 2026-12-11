@@ -44,15 +44,17 @@ PI_VERSION = "1.5.2"
 OPENCODE_VERSION = "1.19.6"
 RIPGREP_VERSION = "1.18.0"  # @vscode/ripgrep, for opencode
 CODEX_VERSION = "0.170.0"
-ANTIGRAVITY_VERSION = "1.5.25"
-ANTIGRAVITY_RELEASE = "1.5.25-4542227695927296"
+# The latest on 2026-12-11 (AL-343), the one its model listing and `--effort` were measured on; from
+# https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_{amd64,arm64}.json
+ANTIGRAVITY_VERSION = "1.5.29"
+ANTIGRAVITY_RELEASE = "1.5.29-4984632496750592"
 ANTIGRAVITY_AMD64_SHA512 = (
-    "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc411"
-    "2642bc0ce4d5a7637a6eef74edf85e0a"
+    "c1a8daa2fba8a7e03d2281c524bf48ff8f76d83d8f91b8dda24d9638b913eed3c98a83bc7b2d3e46ca285ce908bc363a"
+    "c0d04332a37b53ffa24bab989f892c26"
 )
 ANTIGRAVITY_ARM64_SHA512 = (
-    "dc0b974affde9623b159eec34d72fd48f0d220538a7fa60c68ff78615e65b732a3e02069f0c46c3c7d25493a19f9a6da"
-    "6fe60dd71d35dc3eb1dc5718b747d446"
+    "040fbdca9f8baac95744e03d5861229745861d694ef59c5c52d24b9fc430e31f99f3a355debac8692dde8a9f260e2a85"
+    "842c9611d0df4dc52cf92149b3ec1b3b"
 )
 EFFORTS = ("low", "medium", "high", "xhigh", "max")  # the rungs a harness that asks is told every model has
 CLAUDE_CONFIG = "/root/.claude"
@@ -587,9 +589,10 @@ class Codex:
 
 
 class Antigravity:
-    """Antigravity CLI 1.5.25 (`agy`). Everything it reads is under `/root/.gemini` (`GEMINI_CONFIG`) and
+    """Antigravity CLI 1.5.29 (`agy`). Everything it reads is under `/root/.gemini` (`GEMINI_CONFIG`) and
     `--settings /tr/agy/settings.json`: the relay on loopback over Google GenAI `v1beta` (`genai`), the candidate
-    pinned across its main model and every subagent tier (`PRO`, `FLASH`, `FLASH_LITE`), its nested terminal sandbox
+    pinned across its main model and every subagent tier (`PRO`, `FLASH`, `FLASH_LITE`) and read from the relay's
+    model listing, which names it alone (`relay.Relay.only_model`), its nested terminal sandbox
     disabled (`enableTerminalSandbox: false`), interactive/web/browser tools blocked in `hooks.json` so questions
     come back as text and web calls use `mcp_stub.py`, `run_command`/`read_file`/`view_file` routed through
     `hook.py`, and MCP servers offered from `mcp_config.json`.
@@ -673,7 +676,8 @@ class Antigravity:
             "AGY_LLM_GATEWAY_URL": relay.HARNESS_URL,
             "AGY_LLM_GATEWAY_API_KEY": PLACEHOLDER_KEY,
             "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
-            "AGY_LLM_GATEWAY_MODELS": model,
+            # No `AGY_LLM_GATEWAY_MODELS`: with it agy gives a model it does not know its own defaults, which hold
+            # `tuneloop-auto` and GPT to 4,096 output tokens with no thinking (AL-343). It reads the relay's listing.
             "AGY_LLM_GATEWAY_TIER_PRO": model,
             "AGY_LLM_GATEWAY_TIER_FLASH": model,
             "AGY_LLM_GATEWAY_TIER_FLASH_LITE": model,

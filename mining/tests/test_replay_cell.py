@@ -175,8 +175,9 @@ class Provider:
 
 
 class Relay:
-    def __init__(self, test, tag, environment, key):
+    def __init__(self, test, tag, environment, key, only_model=None):
         self.test, self.tag, self.environment, self.key = test, tag, environment, key
+        self.only_model = only_model
         self.calls, self.closed = [], False
 
     def close(self):
@@ -296,8 +297,8 @@ class Harness:
         return Exec(0, json.dumps(final), "")
 
     def context(self):
-        def open_relay(sb, url, key, tag, environment):
-            self.relay = Relay(self, tag, environment, key)
+        def open_relay(sb, url, key, tag, environment, **kw):
+            self.relay = Relay(self, tag, environment, key, **kw)
             return self.relay
 
         def document_of(org, session):
@@ -557,6 +558,7 @@ def test_a_cell_runs_the_candidate_with_the_simulated_user_and_keeps_what_came_o
         "the baseline and the verifier phase run the tests in the developer's home, as the candidate works"
     )
     assert h.relay.closed and sb.closed
+    assert h.relay.only_model == "bedrock/claude-sonnet-5-5", "a Gemini model listing names the candidate (AL-343)"
 
     assert [r["message"] for r in out.detail["runs"]] == ["add a parser", "use option 2"]
     assert [d["action"] for d in out.detail["simulator"]] == ["send", "end"]

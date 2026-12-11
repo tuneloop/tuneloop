@@ -116,6 +116,22 @@ def gateway():
                 self.wfile.flush()
             self.wfile.write(b"0\r\n\r\n")
 
+        def do_GET(self):
+            sent.append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}, "body": b""})
+            bare = self.path.split("?", 1)[0]
+            if bare == "/v1beta/models":
+                status, reply = 200, {"models": [gemini_entry(f"m/{i:03}") for i in range(40)]}
+            elif bare.startswith("/v1beta/models/") and bare != "/v1beta/models/nope/x":
+                status, reply = 200, gemini_entry(bare[len("/v1beta/models/") :])
+            else:
+                status, reply = 404, {"error": {"code": 404, "message": "no such model", "status": "NOT_FOUND"}}
+            text = json.dumps(reply).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(text)))
+            self.end_headers()
+            self.wfile.write(text)
+
         def log_message(self, *a):
             pass
 
@@ -125,6 +141,18 @@ def gateway():
     release.set()
     next_part.set()
     server.shutdown()
+
+
+def gemini_entry(model: str) -> dict:
+    """A gateway's `/v1beta/models` entry for `model`, as `models.get` gives it."""
+    return {
+        "name": f"models/{model}",
+        "baseModelId": model,
+        "inputTokenLimit": 1_000_000,
+        "outputTokenLimit": 65_535,
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent", "countTokens"],
+        "thinking": True,
+    }
 
 
 def free_port() -> int:
@@ -143,9 +171,10 @@ def serve(port: int, env_port: int) -> subprocess.Popen:
 
 
 @pytest.fixture
-def relayed(gateway):
+def relayed(gateway, request):
     """The sandbox's relay server as a subprocess, and the worker's relay forwarding its calls: the harness's to
-    `gateway`, the environment's to a fake environment agent that keeps what it was asked."""
+    `gateway`, the environment's to a fake environment agent that keeps what it was asked. A test's parameter, if
+    any, is more of the relay's arguments."""
     url, sent, release, next_part = gateway
     port, env_port = free_port(), free_port()
     proc = serve(port, env_port)
@@ -159,7 +188,13 @@ def relayed(gateway):
 
     part = {"harness": "cell_1/agent-1"}
     relay = Relay(
-        PipeStream(proc), url, KEY, tag=lambda: part["harness"], environment=environment, heartbeat_s=0.2
+        PipeStream(proc),
+        url,
+        KEY,
+        tag=lambda: part["harness"],
+        environment=environment,
+        heartbeat_s=0.2,
+        **getattr(request, "param", {}),
     ).start()
     yield {
         "base": f"http://127.0.0.1:{port}",
@@ -184,6 +219,36 @@ def post_harness(base, path, body, headers=None, **kw):
         except requests.ConnectionError:
             time.sleep(0.05)
     raise AssertionError("the relay server never listened")
+
+
+def get_harness(base, path, headers=None):
+    for _ in range(100):  # the server may still be binding its port
+        try:
+            return requests.get(base + path, headers=headers or {}, timeout=10)
+        except requests.ConnectionError:
+            time.sleep(0.05)
+    raise AssertionError("the relay server never listened")
+
+
+@pytest.mark.parametrize("relayed", [{"only_model": "bedrock/claude-opus-5-5"}], indirect=True)
+def test_a_gemini_model_listing_names_the_candidate_alone(relayed):
+    """agy keeps the first 32 models a gateway lists and refuses `--model` for the rest (AL-343): the relay answers
+    its listing with the gateway's own entry for the candidate, wherever the gateway would have listed it."""
+    r = get_harness(relayed["base"], "/v1beta/models?pageSize=1000", headers={"x-goog-api-key": "placeholder"})
+    assert r.status_code == 200
+    assert r.json() == {"models": [gemini_entry("bedrock/claude-opus-5-5")]}
+    (asked,) = relayed["sent"]
+    assert asked["path"] == "/v1beta/models/bedrock/claude-opus-5-5", "that one model's entry, not the listing"
+    h = asked["headers"]
+    assert h["x-tuneloop-key"] == KEY and h["x-tuneloop-replay-cell"] == "cell_1/agent-1"
+    assert "x-goog-api-key" not in h, "the sandbox's placeholder never reaches the gateway"
+
+
+@pytest.mark.parametrize("relayed", [{"only_model": "nope/x"}], indirect=True)
+def test_a_candidate_the_gateway_does_not_serve_is_its_refusal_not_a_listing(relayed):
+    r = get_harness(relayed["base"], "/v1beta/models?pageSize=1000")
+    assert r.status_code == 404
+    assert r.json()["error"]["status"] == "NOT_FOUND"
 
 
 def test_a_harness_call_reaches_the_gateway_on_the_mining_key_marked_as_a_replay_cell(relayed):
