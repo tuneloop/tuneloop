@@ -48,7 +48,10 @@ Status (2026-12-11):
   only a mock of it (§2); and defect rate (metrics.md §6), which E6 planned
   as a ledger reader and which is built on git blame instead (E6 below).
   Churn is not ported.
-- **Not started:** E1 (deferred, §5); E3's segments and outcomes.
+- **Deferred indefinitely (decided 2026-12-11):** E1, the start-context
+  hook; and E3's analysis beyond the block partition (segments, outcomes
+  and enterprise's session enrichment), with the viewer features that need
+  it.
 - **Not recorded as met:** E2's coverage and parity exits, and E5's exit.
   E7's exit and next steps went with E7.
 
@@ -65,8 +68,9 @@ Here, the gateway already sees every model call. So:
   rows and their blobs, for every agent the gateway serves. The exception is
   a developer's sessions from before the deployment existed, imported once
   from their machine (§2).
-- **Git state comes from the agent where it sends it, and from a small
-  `SessionStart` hook where it doesn't.** That means Claude Code, today.
+- **Git state comes from what the agent sends** (§6). A small
+  `SessionStart` hook for Claude Code was planned (E1) and is deferred
+  indefinitely.
 - **Linkage, attribution and replay run on the rebuilt sessions,** with GitHub
   and Jira reached from the server.
 
@@ -90,6 +94,9 @@ Here, the gateway already sees every model call. So:
 - **A `SessionStart` hook is added for Claude Code,** for the session's git
   state. Codex sends the same facts in `x-codex-turn-metadata.workspaces` on
   every turn and needs no hook (§6).
+  - Revised on 2026-12-11: deferred indefinitely, with E1. A session's
+    start is what its agent sends, and mining reads its worktrees from
+    the session's own calls (AL-230).
 - **Identity is the gateway key.** Every key belongs to one user. No header
   carries an email.
 - **No job queue until there is an event to queue.** Session analysis runs from
@@ -197,6 +204,9 @@ overlap before relying on it.
   key.
 
 ### E1 — Session start context
+
+**Deferred indefinitely (decided 2026-12-11).** None of it is built; E4
+and E5 landed without it (§5). The plan is kept below as it stood.
 
 Ship it before attribution and replay need it (E5). Like capture, it only
 records sessions from the day it's installed.
@@ -458,7 +468,9 @@ unchanged.
     inference, in an idle pass, off until an admin turns it on. Its session
     enrichment (use case, complexity, autonomy, intent, decisions, success,
     features) is not ported; routing's signals stand in for work type and
-    complexity (artifacts.md §11). Segments and outcomes are not started.
+    complexity (artifacts.md §11).
+  - **Deferred indefinitely (decided 2026-12-11):** the rest of the
+    analysis, that is segments, outcomes and the session enrichment.
   - **List:** Session (named by the first prompt, which the rebuild records by
     enterprise's `firstUserPrompt` rule), Owner (the session's key's user),
     Date and Cost; the time window, a search of the first prompt, and a person
@@ -488,18 +500,20 @@ unchanged.
     those run on their own keys. Others' sessions are a 404. Teams came with
     [metrics.md](metrics.md) §2 (control-plane migration 019); enterprise's
     shares and access requests are not ported.
-  - **Not yet, all needing analysis that isn't ported** (artifacts.md §11):
+  - **Deferred with the analysis, which each needs** (artifacts.md §11):
     - blocks in the viewer and the "View by" filter;
     - the Outcomes, Complexity and Work type columns and facets;
     - intent and decisions, which only enterprise's session enrichment
-      writes;
-    - per-turn served model and cost (the document carries them; enterprise's
-      viewer does not show them).
+      writes.
+  - **Not built, though it needs no analysis:** per-turn served model and
+    cost (the document carries them; enterprise's viewer does not show
+    them).
 - **Exit:**
   - A session run through the gateway appears in the list within the idle
     timeout plus one analysis run.
   - Its viewer shows turns, tool calls, subagents, blocks, cost, and the
-    served model for each turn.
+    served model for each turn. Blocks in the viewer went with the
+    deferral (2026-12-11).
   - A second org cannot see it (an isolation test).
 
 ### E4 — GitHub, Jira, the Artifacts tab, cost per artifact
@@ -1000,7 +1014,7 @@ built, then removed on 2026-11-17.
   its start state in a header with no hook. Its first consumer is E5, so it
   only has to land before that. E5 and E7 landed without it: mining reads
   the start from the wire, and the worktrees from the session's own calls
-  (AL-230).
+  (AL-230). Deferred indefinitely on 2026-12-11.
 - E6a needs E4's PR events and E1's repo facts.
 - E6b and E7 need E5.
 - E4 landed on 2026-11-29 with E6's line matching (E6a and E6b as one step)
@@ -1033,7 +1047,7 @@ Notes:
 
 ## 7. Open decisions
 
-Still open on 2026-12-11: 2, 3, 6, 7 and 8.
+Still open on 2026-12-11: 2, 6, 7 and 8.
 
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
@@ -1041,8 +1055,9 @@ Still open on 2026-12-11: 2, 3, 6, 7 and 8.
    are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
    sessions are rebuilt, keep the rebuilt form and expire raw bodies after N
    days?
-3. **Untracked files in the start context.** A list only, or the contents of
-   small text files too?
+3. ~~**Untracked files in the start context.**~~ Moot since 2026-12-11: E1,
+   which would have sent them, is deferred indefinitely. The question was a
+   list only, or the contents of small text files too.
 4. ~~**Task Replay sandboxes.**~~ Decided 2026-10-29: both, behind one
    interface, each provider's own snapshots (E5). Open within it: who pays for
    in-cluster sandboxes when one deployment hosts many organizations.

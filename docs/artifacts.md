@@ -590,7 +590,9 @@ Steps 5 and 6 can run beside 2–4. Step 7 needs 2 and 3.
 - **Enterprise's LLM layers** (`enrich-session`): ticket runs, review
   inference and the owner's open tickets are §13. Its session enrichment (use
   case, complexity, autonomy, intent, decisions, success, features) is not
-  ported: routing's signals stand in for work type and complexity.
+  ported, and is deferred indefinitely (2026-12-11, with the rest of
+  session-analytics.md's E3): routing's signals stand in for work type and
+  complexity.
 - **Several tickets per PR** (AL-309). Every key a PR names becomes a ticket
   of that PR, and its blocks are shared among them by a rule decided then.
 - **Links added and removed by hand** (AL-310).
