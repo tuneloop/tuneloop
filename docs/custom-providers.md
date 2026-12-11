@@ -1,7 +1,10 @@
 # Custom providers: replays through your own gateway
 
-**Status**: Design, 2026-11-20. Rust core and gateway built (see
-[Implementation notes](#implementation-notes)); control plane to come.
+Status (2026-12-11): built. Designed 2026-11-20. The Rust core and gateway
+are PR #238 and the control plane is PR #241, stacked on it; both reached
+main on 2026-11-21. See [Implementation notes](#implementation-notes). A
+custom provider is added from Gateway → Providers; the form's layout is in
+[gateway-ux.md](gateway-ux.md).
 
 Many teams already run an LLM gateway — a LiteLLM proxy, an OpenRouter
 account — that reaches far more models than they hold provider keys for. Today
@@ -73,7 +76,9 @@ Per provider:
   its own key, its models are served to the Mining key, so studies can use them
   (unlike `anthropic-subscription`, which only passes the caller's login on).
   Optional: without one the gateway is asked unauthenticated, as a local
-  LiteLLM with no master key expects.
+  LiteLLM with no master key expects. Such a provider's models are not
+  offered to studies, though: `miningModels` (`packages/store/src/sandbox.ts`)
+  lists only providers that hold a credential.
 - **`auth_header`**: the header the key goes in, as the key alone. Absent, it
   is `Authorization: Bearer`, on every wire. Both LiteLLM and OpenRouter take
   Bearer on every endpoint. LiteLLM has a trap here: an `Authorization` value
@@ -91,7 +96,7 @@ Per provider:
 Per model:
 
 - **`id`**: ours; served as `<provider>/<id>`. A second slash is fine:
-  registry keys are the exact `provider/model` string (`registry.rs:283`) and
+  registry keys are the exact `provider/model` string (`registry.rs:325`) and
   compile takes the provider from the first segment.
 - **`upstream_id`**: what the gateway calls it; defaults to `id`.
 - **`wires`**: in place of the provider's, for one model.
@@ -100,8 +105,10 @@ Per model:
 - **`body`**: top-level fields set on every generation to this model, over
   the client's, on the body as sent (translated or not). This is how pinning is
   written (below). It may not set `model` or `stream`.
-- **`rates`**: per-million-token USD rates, optional (see Cost). `input` and
-  `output` are required; a cache rate left out is charged as input.
+- **`rates`**: per-million-token USD rates, optional (see Cost): `input`,
+  `output`, `cache_read`, `cache_write_5m` and `cache_write_1h`. `input` and
+  `output` are required. A cache rate left out is charged as input, and a
+  one-hour write as a five-minute one (`parse_rates`, `compile.rs`).
 
 It compiles to an ordinary `Provider` with `provider_type: custom`, its
 `base_url`, and each model's wire and `other_wires`, the same fields the
@@ -113,10 +120,13 @@ no bare alias is generated for it: it is reached as `<provider>/<id>` only.
 The form's first question is which gateway. A preset fills defaults; every
 field stays editable.
 
-**The user says which gateway it is; we don't infer it.** The form may
-pre-select a preset, OpenRouter by its host (`openrouter.ai`) and LiteLLM by the
-`x-litellm-version` header its responses carry
-(`proxy/common_request_processing.py:2966`), but the user's pick decides.
+**The user says which gateway it is; we don't infer it.** The form asks for
+the preset before anything else, so nothing is pre-selected. A suggestion by
+address was planned: OpenRouter by its host (`openrouter.ai`) and LiteLLM by
+the `x-litellm-version` header its responses carry
+(`proxy/common_request_processing.py:2966`). Only the first exists, as
+`presetForAddress` (`packages/config/src/custom-providers.ts`), and nothing
+calls it.
 
 **A preset lives in the control plane only.** It fills plain fields
 (address, auth, fixed headers, wires per model) and chooses which model list to
@@ -155,21 +165,21 @@ The user picks models from the gateway's list rather than naming them:
    network rule a request is. The key is the one the form just received, or
    for a saved provider the one it holds, opened by the control plane for
    that one call and sent no further than the gateway.
-2. **Tick the models to use**, in a searchable list with "Select all". Nothing
-   starts ticked: OpenRouter lists hundreds, every enabled model is written
-   into the snapshot by name (there are no globs), and each one shows in the
-   routing and study pickers. A LiteLLM key usually reaches a handful, so
-   "Select all" is one click there. A ticked model needs nothing more: its `id`
-   and `upstream_id` are the listed id, its wires the preset's, no `body`, and
-   its price the listing's.
+2. **Tick the models to use**, in a searchable list that can select every
+   model shown at once. Nothing starts ticked: OpenRouter lists hundreds,
+   every enabled model is written into the snapshot by name (there are no
+   globs), and each one shows in the routing and study pickers. A LiteLLM key
+   usually reaches a handful, so selecting them all is one click there. A
+   ticked model needs nothing more: its `id` and `upstream_id` are the listed
+   id, its wires the preset's, no `body`, and its price the listing's.
 3. **Edit a model, optionally**: add a pinned variant (a second entry with a
    `body`), set wires under "Other", or type a price the listing lacked.
 
 Typed names are for when listing fails, and for a name the list doesn't show,
 such as a LiteLLM deployment named by its backend string. A typed name gets the
-same defaults, except that under "Other" its wires must be given. "Refresh
-list" fetches the list again and shows models added since; the snapshot holds
-only what was enabled at publish.
+same defaults, except that under "Other" its wires must be given. Fetching the
+list again shows models added since; the snapshot holds only what was enabled
+at publish.
 
 - **LiteLLM**: `/model/info` works with an ordinary virtual key and lists only
   that key's models. It gives the alias (`model_name`), the backend behind it
@@ -232,9 +242,12 @@ and 2, `snapshot` for 3.
 What needs a price before a request exists:
 
 - **Routing ranks by `rates`.** Every model in a routing list needs a rank
-  price at publish, and a study's configs are routing drafts, so a custom model
-  without `rates` publishes but cannot be a study candidate; the refusal names
-  `rates`. The listings carry prices, so the form normally fills them.
+  price at publish, and a signal-routed study's configs and a current-routing
+  baseline are routing drafts. So a custom model without `rates` publishes,
+  but can't be in a routing list or in a signal-routed study; the refusal
+  names `rates`. A study of models alone runs each model as itself, not as a
+  draft (#205), so there it needs no `rates`. The listings carry prices, so
+  the form normally fills them.
 - Not a study's cost estimate, which weighs the chosen sessions' own costs
   (studies.md, "The cost estimate"), not the candidates' prices.
 - **Spend caps** read `requests.cost_usd`, so a request with no cost is
@@ -294,7 +307,7 @@ stops the gateway at boot.
   §1). The catalog types are unchanged; `custom` is their one exception, with
   no catalog models of its own.
 - **"A typed provider only ever reaches the vendor its type names"** (the host
-  allowlist, `catalog.rs:198`). Still true of catalog types; a custom provider
+  allowlist, `EndpointSpec`, `catalog.rs:215`). Still true of catalog types; a custom provider
   is guarded by the network rules above instead.
 - **Every model has a price at publish.** A custom model may publish without
   `rates`; one in a routing list still needs them, to be ranked.
@@ -307,11 +320,12 @@ stops the gateway at boot.
   gateway from before this change.
 - **Gateway** (built): the auth header and fixed headers; the body merge; cost
   from the response; the address rules.
-- **Control plane**: migration 017 (the custom columns on `org_providers` and
-  `org_provider_models`, kept null on catalog providers), the preset's name,
-  the gateway's `/internal/custom/fetch` for model lists, the custom form with
-  presets, the pick list and the typed-name fallback. Pasting a custom
-  provider in YAML (import) is not supported yet.
+- **Control plane** (built, #241): migration 017 (the custom columns on
+  `org_providers` and `org_provider_models`, kept null on catalog providers),
+  the preset's name, the gateway's `/internal/custom/fetch` for model lists,
+  the custom form with presets, the pick list and the typed-name fallback.
+  Importing a custom provider in YAML (`POST /api/config/import`) is refused:
+  the import's provider `type` must be a catalog type.
 - **Measured once per preset, by hand** (2026-11-20): Claude Code and Codex
   sessions through OpenRouter and through a local LiteLLM, both wires, cost
   read back from each. All untranslated, prompt cache read on each second
@@ -329,5 +343,5 @@ stops the gateway at boot.
   Empty for every catalog type, so nothing on their path changes.
 - **Not covered end to end.** The in-process tests compile a custom provider
   through the real compiler and send Claude Code and Codex turns through the
-  gateway to a stub; no check script runs one, and no real LiteLLM or
-  OpenRouter has been tried.
+  gateway to a stub, and no check script runs one. A real LiteLLM and
+  OpenRouter were tried once, by hand (Pieces, above).

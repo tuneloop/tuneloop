@@ -28,7 +28,7 @@ gateway converts between them (`translate::adapter_exists`):
 | OpenAI Responses | converted | relayed | converted | converted via Chat completions |
 | Gemini `v1beta` (`genai`) | converted | converted | converted | relayed |
 
-So both client formats reach every model. Messages is recommended for opencode
+So all three client formats reach every model. Messages is recommended for opencode
 and pi because it is the format turn detection, remedies and prompt caching are
 exercised on most (Claude Code's), and because those clients mark cache
 breakpoints themselves on it.
@@ -63,7 +63,8 @@ Each id is stable across the client's resume and distinct per session. A request
 that names no session has no pin at all ([auto-routing.md](auto-routing.md),
 the lineage table), so it can neither inherit nor overwrite another session's
 decision. It is routed by its `header` rules alone, on every call, and takes
-`default_tier` (`no_session`) when none matches; the classifier is not asked.
+the `default` list (`no_session`) when none matches; the classifier is not
+asked.
 `prompt_cache_key` is not read as a session: some clients hash their
 instructions and tools into it, which is the same value for every session.
 
@@ -116,13 +117,15 @@ and are replaced with ids minted from the response.
 | opencode 1.17 (Messages) | `--variant high` → `thinking.budget_tokens` (captured) | the budget as sent, which the Claude 5 models refuse |
 | pi (Messages), `forceAdaptiveThinking: true` | `--thinking <level>` → adaptive thinking plus `output_config.effort` | as sent; a budget on Haiku 4.5, the effort lowered to `high` on Gemini |
 | pi (Messages), without it | `--thinking <level>` → `thinking.budget_tokens` (8192 at the default) | the budget as sent, which the Claude 5 models refuse |
+| pi (Responses) | `reasoning.effort` | as Codex |
+| Antigravity (`agy` 1.5.25) | `generationConfig.thinkingConfig`: a `thinkingLevel`, or a `thinkingBudget`. It sends `thinkingBudget: 0` on every model id without `gemini` in it, which the gateway reads as no effort stated (`effort_from_gemini`, `gemini.rs`) | relayed to Gemini, an undeclared level rounded to a declared one (`remedy_gemini`); converted to adaptive thinking plus `output_config.effort` for Claude, `reasoning.effort` on Responses, `reasoning_effort` on chat completions |
 
-A thinking budget is not converted for a model that refuses one. Opus 5.5,
+An Anthropic thinking budget (`thinking.budget_tokens`) is not converted for
+a model that refuses one. Opus 5.5,
 Sonnet 5.5, Haiku 5.5, Opus 5, Sonnet 5, Fable 5.2, Fable 5.1 and Opus 4.8 take
 only adaptive thinking, and a client that sends them a budget gets their 400:
 "`thinking.type.enabled` is not supported for this model". The fix is the
 client's setting, above.
-| pi (Responses) | `reasoning.effort` | as Codex |
 
 pi decides between a budget and adaptive thinking by `compat.forceAdaptiveThinking`
 alone, which its built-in Claude 5 entries set and a `models.json` provider does

@@ -1,7 +1,12 @@
 # Provider Types and Model Catalog
 
-**Status**: Implemented (see [Implementation notes](#implementation-notes))  
-**Date**: 2026-09-22 (revised after review on PR #34)
+Status (2026-12-11): built on 2026-09-22, the Rust core in PR #35 and the
+control plane in PR #36 (design revised after review on PR #34). See
+[Implementation notes](#implementation-notes). Since then: more types ([More
+types](#more-types)); a customer's own gateway as the one type with no
+catalog (`custom`, #238 and #241, [custom-providers.md](custom-providers.md));
+and Gemini's native wire, `gemini_generate_content`, as an `other_wires` entry
+on the `gemini` type (#292, §2).
 
 Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct wires, capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
 
@@ -109,6 +114,19 @@ Some hosts serve the *same* model over more than one format, from one base URL a
 DeepSeek has the same layout, at `api.deepseek.com/v1/responses` and `api.deepseek.com/anthropic/v1/messages`. So does z.ai, under an `/api` root: `api.z.ai/api/v1/responses` and `api.z.ai/api/anthropic/v1/messages`, so its `base_url` is `https://api.z.ai/api`.
 
 A caller relayed over one of `other_wires` goes to that entry's address, or to the model's if the entry is bare; every other request, a translated one included, goes to the model's `base_url`. The client's path is appended to either as sent, so neither address ends in `/v1`, and `strip_path_prefix` stays unset: it is the provider's, so it would take `/v1` off the Messages path too. An entry carries its own address and nothing else's, and a model that names a list of its own brings that list's addresses with it (`[]` opts out of all). The two forms mix in one list, and every snapshot written before the object form existed is all bare.
+
+**Gemini keeps a `strip_path_prefix` and lists another address too** (#292).
+Its own wire is chat completions at
+`generativelanguage.googleapis.com/v1beta/openai`, with `strip_path_prefix:
+/v1`, so a client's `/v1/chat/completions` lands on
+`/v1beta/openai/chat/completions`. Its native `gemini_generate_content` is an
+`other_wires` entry at the bare host. The prefix never touches that path,
+because a Gemini relay does not append the client's path as sent: Gemini names
+the model in the path, so the gateway writes
+`/v1beta/models/<upstream_id>:<action>` itself, drops any `key=` query
+parameter and sends the key as `x-goog-api-key` (`app.rs`, `headers.rs`).
+Antigravity, which sends Gemini's format, is relayed on it untranslated;
+every other caller is translated onto chat completions, as before.
 
 The model's own wire is still `wire` and `base_url`, not an entry of this list. Folding it in, so that a model is a list of `{wire, base_url}` and nothing else, is the tidier end state, but it rewrites `wire`, `other_wires` and the per-model `base_url` together in every published snapshot, and is a change of its own.
 
@@ -223,9 +241,9 @@ A declared restriction is acted on by remedies, which rewrite the body for the m
 |---|---|
 | `supports_adaptive_thinking: false` | adaptive thinking becomes a thinking budget (Haiku) |
 | `supports_effort: false` | `output_config.effort` becomes a thinking budget, including one translated from a Responses `reasoning.effort` |
-| `reasoning_effort_levels` | an undeclared effort rounds up to the cheapest declared rung over it, or down when none is over (Gemini stops at `high`), and `none` is never rounded. On Anthropic's `output_config.effort`, and on `reasoning_effort` / `reasoning.effort` whether relayed natively or translated |
+| `reasoning_effort_levels` | an undeclared effort rounds up to the cheapest declared rung over it, or down when none is over (Gemini stops at `high`), and `none` is never rounded. On Anthropic's `output_config.effort`, and on `reasoning_effort` / `reasoning.effort` whether relayed natively or translated. On a body in Gemini's own format, its `generationConfig.thinkingConfig.thinkingLevel` (`remedy_gemini`) |
 | `supports_mid_conversation_system: false` | a mid-conversation system turn becomes a user turn |
-| `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
+| `supports_hosted_search: false` | a provider-run search tool is taken out of the request: Responses' `web_search`, Gemini's `googleSearch` tool (`remedy_gemini`), and Anthropic's `web_search_<date>` server tool before translation. Every Bedrock model declares it: no wire there searches. Absent, a translated request carries the search across as the target wire's own, and its calls and results come back in the client's shape, so a host on the translated path that cannot search must declare it |
 | `supports_web_search_max_uses: false` | the `max_uses` cap comes off Anthropic's search tool and the search stays (Meta: "web_search field `max_uses` is not supported"; Claude Code sends `max_uses: 8`) |
 
 Per-type capability differences (rare, e.g., Bedrock's refusal of hosted search) are declared on that type's catalog entry for the model, and override the shared declaration.
@@ -466,28 +484,37 @@ Both bill as subscriptions, so `claude-opus-5` → `[anthropic/claude-opus-5, an
 
 ## Control Plane UI Changes
 
-The provider creation form becomes:
+What the provider form asks, not how it is laid out (that is
+[gateway-ux.md](gateway-ux.md)):
 
-1. **Type picker** — dropdown of `ProviderType::ALL`
-2. **Instance name** (optional) — defaults to type id; allows multiple instances of the same type
-3. **Credential** — auto-shaped form based on transport (API key for HTTP, bearer/AWS for Bedrock)
-4. **Region** (for Bedrock only)
-5. **Model picker** — checkboxes of all models in the type's catalog; user enables which ones they have access to
-6. **Add** → creates provider, emit compiled config
+- **Only what the catalog can't know:** the type (from the vocabulary's
+  `provider_type`), an optional instance name, the credential in the shape
+  its transport wants, the region for Bedrock or the resource endpoint for a
+  type that takes one, and which of the type's catalog models to enable.
+- **The instance name defaults to the type's id**, and a second instance of a
+  type needs its own. Since #291 the `-platform` types default to
+  `anthropic-api` and `openai-api` (`defaultProviderKey`, `schema.ts`).
+- **No wire field and no per-model capability editing:** both are
+  catalog-defined. A type with `custom_upstream_ids` (Azure AI Foundry) also
+  takes the account's name for each model.
+- **A custom provider is the exception** and has a form of its own
+  ([custom-providers.md](custom-providers.md)).
 
-There is no wire field and no per-model editing form: both are catalog-defined.
-
-The publish view shows the generated alias table (§4) alongside the validation report. Hand-written `aliases:` entries are authored in YAML, an ordered list as a routing rule's `models:` is.
+The generated alias table (§4) is shown on the Providers page with the
+fallback policy (#184), not on publish. Hand-written `aliases:` entries are
+authored in YAML, an ordered list as a routing rule's `models:` is, and reach
+an organization through `POST /api/config/import` (the UI's YAML paste went in
+#184).
 
 ## Migration Path
 
 ### Authored Config
 
-Every provider must name a `type:` from the enum; a provider without one, or with an unknown one, is refused at publish. There is no `custom` type. Every provider we run today (`crates/core/data/example-config.yaml`: anthropic, bedrock, openai, openai-platform, and the three OpenCode Go wire splits) maps onto a type, and the three OpenCode providers collapse into one.
+Every provider must name a `type:` from the enum; a provider without one, or with an unknown one, is refused at publish. There is no `custom` type. (Since 2026-11-20 there is one, for a customer's own gateway: [custom-providers.md](custom-providers.md).) Every provider we run today (`crates/core/data/example-config.yaml`: anthropic, bedrock, openai, openai-platform, and the three OpenCode Go wire splits) maps onto a type, and the three OpenCode providers collapse into one.
 
 `example-config.yaml` is rewritten in the typed form as part of this change; the untyped original is kept as `legacy-config.yaml`, the import tool's fixture. (No gateway ConfigMap carries providers any more: `deploy/k8s/gateway.yaml` dropped `router-config` in R5, and a live organization's configuration is its published snapshot.)
 
-A host we don't support is a new enum variant and catalog entry, not a hand-configured provider.
+A host we don't support is a new enum variant and catalog entry, not a hand-configured provider. The exception is a gateway of the customer's own (LiteLLM, OpenRouter), which is a `custom` provider with its address, key and models written by hand ([custom-providers.md](custom-providers.md)).
 
 ### Pasted YAML Without Types
 
@@ -531,7 +558,7 @@ The decision-model type (`typesafe`) and the `decisions` /
 
 What was built, and where it departs from or adds to the sections above.
 
-**Scope.** Two changes. The first (PR #35) covers the Rust core (`catalog.rs`, `compile.rs`, `registry.rs`, `config.rs`, `validate.rs`), the gateway (the alias walk, per-model wire and price keys) and `router publish`. The second covers the control plane: the store migration, `compile.ts`, the type-picker form, the publish view's alias table, and the import tool's type detection (`convert.rs`).
+**Scope.** Two changes. The first (PR #35) covers the Rust core (`catalog.rs`, `compile.rs`, `registry.rs`, `config.rs`, `validate.rs`), the gateway (the alias walk, per-model wire and price keys) and `router publish`. The second (PR #36) covers the control plane: the store migration, `compile.ts`, the type-picker form, the publish view's alias table, and the import tool's type detection (`convert.rs`).
 
 **Expansion happens at publish.** `compile::compile` expands typed providers and derives `aliases:`. The validator runs it first and returns the compiled document in its report (`compiled`, `aliases`, `warnings`); that document is what is stored and what the gateway loads. The gateway never reads the catalog, so a catalog edit reaches an organization only when it republishes.
 
@@ -543,7 +570,7 @@ What was built, and where it departs from or adds to the sections above.
 
 **The routing template resolves at enable.** Its lists name bare ids, which a list may not. Enabling routing rewrites each to `<first provider with it enabled>/<model>`, the owner rule of §4; one nobody serves stays bare, for the validator to name.
 
-**Hand-written aliases and the fallback policy** are stored in `org_aliases` / `org_alias_options` and `org_alias_settings`. Aliases are authored by pasting an `aliases:` section; the policy has a control on the Providers screen.
+**Hand-written aliases and the fallback policy** are stored in `org_aliases` / `org_alias_options` and `org_alias_settings`. Aliases are authored by importing an `aliases:` section (`POST /api/config/import`; pasting in the UI went in #184); the policy has a control on the Providers screen.
 
 **A snapshot's `aliases:` key selects its semantics.** A snapshot with `aliases:` (even `[]`) loads namespaced: `provider/model` ids, bare names only through aliases, no globs. One without it is a legacy snapshot and keeps its old meaning (bare ids, first writer wins, globs), so no live organization's routing changes before it republishes.
 
@@ -557,7 +584,7 @@ What was built, and where it departs from or adds to the sections above.
 
 **The alias walk is the list walk.** `routing::pick_among` serves both. At decision time the gateway skips options the health memo has down (per credential scope), then makes one hop on a refusal `worth_avoiding` accepts (429, 529, 503, unreachable), exactly as a routing list does. A 400 or 401 never falls over, and neither does a namespaced id. The body is reshaped for whichever option serves, owner included: a remedy changes the body and not the model, so it is not part of what naming an alias with fallback consents to. (Until 2026-10-09 the owner kept its bytes, which left prod's `qwen3.8-max` -- both hosts declining a mid-conversation `system` -- refusing every Claude Code turn.)
 
-**Pricing.** `Resolved::price_key()` is the one rule. An explicit `price` wins, and its missing `list` defaults to the provider's list, not `bedrock`, because an explicit key is a vendor name. Without one, Bedrock prices under `bedrock` (unwrapping the inference-profile id) and everything else under its provider's list. Publish checks every model of a namespaced snapshot against that same lookup. The request path, the classifier and the capture row all price through it, so there is no second derivation to drift.
+**Pricing.** `Resolved::price_key()` is the one rule for where a catalog model's price is. An explicit `price` wins, and its missing `list` defaults to the provider's list, not `bedrock`, because an explicit key is a vendor name. Without one, Bedrock prices under `bedrock` (unwrapping the inference-profile id) and everything else under its provider's list. The classifier and the capture row price through it, so there is no second derivation to drift. Since custom providers (#238), the request path's model facts and publish's price check read `Resolved::rates()` instead: a custom model's own `rates` when it has them, otherwise the price table at `price_key()`, which is the same lookup for every catalog model. Publish exempts a custom model with no rates, and its capture row takes its cost from the response first ([custom-providers.md](custom-providers.md), Cost).
 
 **Vocabulary.** `GET /internal/config/vocabulary` now serves `provider_type`: each type with its transport, billing, whether it forwards the caller's credential, and catalog model ids, for the form's type picker, credential hint and model checkboxes.
 
