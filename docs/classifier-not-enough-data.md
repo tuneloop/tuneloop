@@ -1,10 +1,19 @@
 # `not-enough-data`: classifying a turn once its pointer is read
 
-Status: **built, not measured** (2026-11-02). Branch
-`classifier-not-enough-data`, one commit per step of "Order of work". It
+> **Design record, not kept current** (2026-12-11). Merged and deployed as
+> #114 on 2026-11-02. Measure 1 ran that day, on 393 prod turns with Haiku
+> 5.5: the abstain rate was low (complexity 2.3–2.5%, task_type 0.3%), but the
+> new prompt line moved other labels well past the noise floor (task_type
+> agreement 90% against a 97.7% floor). Whether to reword the line is open.
+> No doc records measures 2 and 3. §5's caller, task mining, was removed in #213;
+> `router labels` is now called by study prep and by the control plane's
+> analysis pass. The re-check settings live in `org_classifier`
+> (control-plane migration 025). The code is authoritative.
+
+Status: **built, not measured** (2026-11-02), as written before #114
+merged; see above. One commit per step of "Order of work". It
 extends [signals.md](signals.md) and [auto-routing.md](auto-routing.md), and
-its outcome is folded into those and into session-analytics.md E7. None of
-"Measure first" has run. The reserved value, its prompt line and the re-runs
+its outcome is folded into those and into session-analytics.md E7. The reserved value, its prompt line and the re-runs
 all ship on every classifier, so measure 1 no longer gates turning re-runs on:
 there is nothing to turn on.
 
@@ -252,7 +261,7 @@ ticket (a loose regex). In the 40 sampled:
   Datasets must slice where live routing would (task-mining decisions,
   2026-10-28).
   - **Except which signals keep a turn open** (changed 2026-11-04,
-    dataset-builder.md decision 5). Live routing re-runs only while a signal
+    decision 5 of dataset-builder.md, since deleted). Live routing re-runs only while a signal
     some rule reads is short. `router labels` re-runs while any `llm` signal
     is, and does so for an organization with no routing too. Mining splits
     on `task_type` and filters datasets on every label, whatever the rules

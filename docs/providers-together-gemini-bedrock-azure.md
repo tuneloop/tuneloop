@@ -1,5 +1,13 @@
 # Together, Gemini, more of Bedrock, and Azure AI Foundry
 
+> **Design record, not kept current** (2026-12-11). Built on 2026-10-08
+> (35a97f3, PR #56). Since then a Gemini-format caller such as Antigravity is
+> relayed to Gemini's native `generateContent` API (#292), while Messages and
+> Responses callers still take the OpenAI-compatible endpoint §5 describes;
+> OpenRouter is reachable as a custom provider
+> ([custom-providers.md](custom-providers.md)); and routing names lists, not
+> tiers. The code is authoritative.
+
 Extends [provider-types-and-catalog.md](provider-types-and-catalog.md);
 everything there still holds. Vertex and OpenRouter as a traffic provider are
 deliberately not here (§8).

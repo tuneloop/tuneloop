@@ -1,5 +1,10 @@
 # Context windows — never route a session to a model that cannot hold it
 
+> **Design record, not kept current** (2026-12-11). Built as written. A
+> model's window is now declared in the provider catalog
+> (`crates/core/data/providers.json`), not annotated in configuration. The
+> code is authoritative.
+
 Sources: [auto-routing.md](auto-routing.md) §2, §8, §10, [tier-fallback.md](tier-fallback.md)
 §3, [litellm-notes.md](litellm-notes.md). The two reference gateways were
 surveyed for this document at `~/projects/litellm` (@168a0055) and

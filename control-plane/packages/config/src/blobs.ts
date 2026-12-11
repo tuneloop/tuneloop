@@ -1,7 +1,7 @@
 /**
- * The gateway's blob store, read by digest (docs/benchmarks-ui.md): a frozen
- * task's patch, and its recorded calls' inputs and outputs, which mining
- * stores there and the task page shows.
+ * The gateway's blob store, read by digest (docs/studies.md): a session
+ * reference's patches and a study run's outputs, which mining stores there
+ * and the Benchmarks pages show.
  *
  * Through the gateway rather than the store itself, because the gateway
  * already holds the store's access and the control plane already calls it

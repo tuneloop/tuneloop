@@ -1,5 +1,9 @@
 # Statusline — telling the developer what actually served
 
+> **Design record, not kept current** (2026-12-11). S1–S4 are built (§5).
+> Antigravity's statusline, `deploy/agy-statusline.sh` (#292, CONNECT.md), is
+> not covered here. The code is authoritative.
+
 Sources: [auto-routing.md](auto-routing.md) §3, §4, §7, §8, §13,
 [tier-fallback.md](tier-fallback.md) §3.1, §3.11, [CONNECT.md](../deploy/CONNECT.md),
 Claude Code's `statusLine` setting, and `~/projects/router` — an OSS router whose
