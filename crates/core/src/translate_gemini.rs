@@ -251,7 +251,7 @@ fn is_supported_image_mime(mime: &str) -> bool {
 /// ProtoJSON declares `Part.thought_signature` as `bytes`, so Go's `genai` SDK
 /// (`agy`) base64-decodes it on read and re-encodes it on write. Raw
 /// `tuneloop:...` strings are also accepted so unencoded fixtures round-trip.
-fn decode_signature_carriers(sig: &str) -> Vec<String> {
+pub(crate) fn decode_signature_carriers(sig: &str) -> Vec<String> {
     if sig.starts_with("tuneloop:") {
         return sig
             .lines()
@@ -1032,7 +1032,7 @@ pub fn gemini_to_chat_completions(
                         .get("thoughtSignature")
                         .or_else(|| part.get("thought_signature"))
                         .and_then(Value::as_str)
-                        .filter(|s| !s.starts_with("tuneloop:"))
+                        .filter(|s| decode_signature_carriers(s).is_empty())
                     {
                         pending_sig = Some(sig.to_string());
                     }
@@ -2254,5 +2254,42 @@ mod tests {
         assert_eq!(items[2]["content"][0]["text"], json!("Checking /a."));
         assert_eq!(items[3]["type"], json!("function_call"));
         assert_eq!(items[3]["name"], json!("read_file"));
+    }
+
+    #[test]
+    fn a_carried_signature_never_reaches_a_gemini_chat_upstream() {
+        // agy writes a carrier back base64-encoded, not as raw `tuneloop:`
+        // text. To Gemini it is a corrupted signature; the call in this turn
+        // takes the stand-in instead.
+        let carrier = base64::engine::general_purpose::STANDARD.encode(
+            r#"tuneloop:anthropic:{"provider":"bedrock","model":"us.anthropic.claude-opus-5-5","signature":"EqQB","thinking":"plan"}"#,
+        );
+        let body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "read /a"}]},
+                {"role": "model", "parts": [{
+                    "functionCall": {"name": "read_file", "args": {"Path": "/a"}},
+                    "thoughtSignature": carrier
+                }]},
+                {"role": "user", "parts": [{
+                    "functionResponse": {"name": "read_file", "response": {"output": "hi"}}
+                }]}
+            ]
+        });
+        let translated =
+            gemini_to_chat_completions(&serde_json::to_vec(&body).unwrap(), "gemini-4-neon")
+                .unwrap();
+        let out: Value = serde_json::from_slice(&translated.body).unwrap();
+        let call = out["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|m| m.get("tool_calls"))
+            .expect("the call is carried")[0]
+            .clone();
+        assert_eq!(
+            call["extra_content"]["google"]["thought_signature"],
+            json!("skip_thought_signature_validator")
+        );
     }
 }

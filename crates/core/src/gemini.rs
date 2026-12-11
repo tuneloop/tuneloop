@@ -376,6 +376,60 @@ pub fn usage_from_metadata(metadata: &Value) -> Option<Usage> {
     })
 }
 
+/// How a `thoughtSignature` this gateway wrote opens, raw and in base64: the
+/// encoding of the nine bytes `tuneloop:` is exactly `dHVuZWxvb3A6`, so the
+/// prefix survives the base64 an SDK that holds the field as bytes writes.
+const CARRIER_OPENINGS: [&[u8]; 2] = [b"\"tuneloop:", b"\"dHVuZWxvb3A6"];
+
+/// Put Gemini's stand-in where a conversation carries a `thoughtSignature`
+/// this gateway wrote, before the body reaches Google.
+///
+/// A turn another model served reaches a Gemini-wire client with that model's
+/// reasoning carried in `thoughtSignature` (see `GeminiEncoder`), and agy hands
+/// it back on every later request. That is what lets Claude or GPT read its
+/// own reasoning again, and a 400 "Corrupted thought signature" the moment the
+/// conversation moves to Gemini, which reads every signature it is sent, on a
+/// call or a text part, in any turn. The stand-in is the value Google documents
+/// for history it did not sign; a call in the current turn needs some
+/// signature, so it replaces the carrier rather than the carrier being removed.
+///
+/// Gemini's own signatures go as sent. The hot path stays a byte relay: the
+/// body is parsed only when a scan finds a string opening like a carrier.
+/// `None` means send the original bytes.
+pub fn replace_gateway_signatures(body: &[u8]) -> Option<Vec<u8>> {
+    if !CARRIER_OPENINGS
+        .iter()
+        .any(|opening| memchr::memmem::find(body, opening).is_some())
+    {
+        return None;
+    }
+    let mut value: Value = serde_json::from_slice(body).ok()?;
+    let contents = value.get_mut("contents")?.as_array_mut()?;
+    let mut replaced = false;
+    let parts = contents
+        .iter_mut()
+        .filter_map(|content| content.get_mut("parts")?.as_array_mut())
+        .flatten();
+    for part in parts {
+        for key in ["thoughtSignature", "thought_signature"] {
+            let Some(signature) = part.get_mut(key) else {
+                continue;
+            };
+            let ours = signature
+                .as_str()
+                .is_some_and(|s| !crate::translate_gemini::decode_signature_carriers(s).is_empty());
+            if ours {
+                *signature = Value::String(crate::translate::GEMINI_UNSIGNED.to_string());
+                replaced = true;
+            }
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    serde_json::to_vec(&value).ok()
+}
+
 /// All text slices inside `systemInstruction` / `system_instruction`.
 pub fn system_instruction_texts(body: &Value) -> Vec<&str> {
     let Some(sys) = body
@@ -527,9 +581,87 @@ pub fn unwrap_subagent_briefing(text: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use serde_json::json;
 
     use super::*;
+
+    fn b64(raw: &str) -> String {
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    #[test]
+    fn a_carried_signature_becomes_geminis_stand_in_on_any_part() {
+        // agy's `genai` SDK holds `thoughtSignature` as bytes and writes it
+        // back as base64, so a Claude turn's carrier arrives encoded; a
+        // hand-written client may send it raw. Google answers both with
+        // "Corrupted thought signature", on a call and on a text part alike.
+        let claude = b64(
+            r#"tuneloop:anthropic:{"provider":"bedrock","model":"us.anthropic.claude-opus-5-5","signature":"EqQB","thinking":"plan"}"#,
+        );
+        let gpt =
+            r#"tuneloop:responses:{"provider":"openai-platform","model":"gpt-6.2-sol","item":{}}"#;
+        // Gemini's own signature is opaque binary; agy's stand-in for an
+        // unsigned call is the documented string in base64. Both are Google's
+        // to read and go as sent.
+        let own = "CiQBcsjafE8vAp0E2y6Z8Q==";
+        let agy_stand_in = b64("skip_thought_signature_validator");
+        let body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "hi"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {}}, "thoughtSignature": claude},
+                    {"functionCall": {"name": "run_command", "args": {}}}
+                ]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {}}}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {}}, "thought_signature": gpt}
+                ]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "read_file", "response": {}}}]},
+                {"role": "model", "parts": [
+                    {"text": "Done."},
+                    {"text": "", "thoughtSignature": claude}
+                ]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {}}, "thoughtSignature": own},
+                    {"functionCall": {"name": "run_command", "args": {}}, "thoughtSignature": agy_stand_in}
+                ]},
+                {"role": "user", "parts": [{"text": "next"}]}
+            ]
+        });
+        let replaced: Value = serde_json::from_slice(
+            &replace_gateway_signatures(&serde_json::to_vec(&body).unwrap())
+                .expect("carriers are replaced"),
+        )
+        .unwrap();
+
+        let mut expected = body.clone();
+        expected["contents"][1]["parts"][0]["thoughtSignature"] =
+            json!("skip_thought_signature_validator");
+        expected["contents"][3]["parts"][0]["thought_signature"] =
+            json!("skip_thought_signature_validator");
+        expected["contents"][5]["parts"][1]["thoughtSignature"] =
+            json!("skip_thought_signature_validator");
+        assert_eq!(replaced, expected);
+    }
+
+    #[test]
+    fn a_conversation_without_carriers_is_relayed_as_sent() {
+        // Gemini's own signatures, and a carrier's text quoted by the person
+        // rather than held as a signature, are no reason to rewrite the body.
+        let body = json!({
+            "contents": [
+                {"role": "user", "parts": [{"text": "why does \"dHVuZWxvb3A6 decode to \"tuneloop:?"}]},
+                {"role": "model", "parts": [
+                    {"functionCall": {"name": "read_file", "args": {}}, "thoughtSignature": "CiQBcsjafE8vAp0E2y6Z8Q=="}
+                ]}
+            ]
+        });
+        assert_eq!(
+            replace_gateway_signatures(&serde_json::to_vec(&body).unwrap()),
+            None
+        );
+    }
 
     #[test]
     fn parses_model_and_action_across_namespaced_and_colon_bearing_ids() {

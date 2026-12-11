@@ -1670,7 +1670,7 @@ const GEMINI_SIGNATURE_PREFIX: &str = "tuneloop:gemini:";
 /// call whose real one was never seen -- history from another model, or from a
 /// client that did not keep it. Documented by Google as the escape hatch, at
 /// some cost to the model's reasoning, and the only alternative to a 400.
-const GEMINI_UNSIGNED: &str = "skip_thought_signature_validator";
+pub(crate) const GEMINI_UNSIGNED: &str = "skip_thought_signature_validator";
 
 /// Whether the upstream model is a Gemini, by name: AI Studio's `gemini-*`
 /// and Vertex's `google/gemini-*` alike. The one place a conversion asks who
