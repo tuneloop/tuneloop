@@ -524,7 +524,9 @@ def _replay(
 
     # What the candidate starts on, once prep and the files above are in place: its work is what changes from here.
     stood = verifier.record(sb, home or cwd, dev_home, others=task.other_repos)
-    link = ctx.open_relay(sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch)
+    link = ctx.open_relay(
+        sb, ctx.gateway_url, key, lambda: f"{cell.id}/{part[0]}", env.dispatch, only_model=candidate.model_id
+    )
     progress.watch(link.calls, env.log)
     try:
         _runs(
