@@ -1,8 +1,11 @@
 # Draft routing configs
 
-Status (2026-11-10): implemented, all five steps of the order of work below,
-in PR #142, merged 2026-11-10. See [Implementation
-notes](#implementation-notes) for what the design left open.
+Status (2026-12-11): built, all five steps of the order of work below, in PR
+#142, merged 2026-11-10. See [Implementation notes](#implementation-notes)
+for what the design left open. Studies make drafts since #143
+([studies.md](studies.md)). Since #291 (2026-12-07) an organization that
+publishes signals and a classifier but no routing can run a signal-routed
+study too: its drafts start from `model_id: tuneloop-auto`.
 Piece 1 of [session-config-replay.md](session-config-replay.md). It builds on
 [tierless-routing.md](tierless-routing.md), which lands first: a draft is a
 routing block in that shape.
@@ -15,14 +18,20 @@ routing block in that shape.
 - **Immutable.** A change is a new draft, as a change to a published config
   is a new version.
 - **Served on one key**, the organization's Mining key, under
-  `<routing.model_id>-<draft id>`, for example `tuneloop-auto-x7k2m9qd`.
+  `<routing.model_id>-<draft id>`, for example `tuneloop-auto-x7k2m9qd`. With
+  no published routing, a study's drafts take `tuneloop-auto` as their
+  `model_id` (`studies.ts`, #291).
 - **`use_subscription_models_first` is always off.** The Mining key belongs to
   an admin, and with the flag on, a candidate like `planning: [opus]` would
   climb to that admin's subscription models. The run would then measure
   something other than the rule. Load refuses a draft with it on.
 - A study's baseline is a draft too: the active routing block copied when the
-  study starts, flag off. A publish mid-study then can't move it. A one-model
-  baseline names the model and needs no draft.
+  study starts, flag off. A publish mid-study then can't move it. That
+  baseline needs a published routing block. A one-model baseline names the
+  model and needs no draft, and then the study's signal-routed candidates
+  need only the published signals and classifier: the gateway builds the
+  classifier for an organization that serves a draft, routing or not
+  (`crates/gateway/src/reconcile.rs`).
 
 ## Storage
 
@@ -82,9 +91,9 @@ create table if not exists routing_drafts (
   rebuilt when the organization's snapshot changes, since a publish that drops
   a provider can orphan a draft. A draft that fails isn't served, and the
   failure is logged. There is no older version to fall back to.
-- **Resolution takes the key.** `OrgRuntime::routing_for(model)`
-  (`crates/gateway/src/orgs.rs:89`) becomes a question about the key and the
-  model:
+- **Resolution takes the key.** `OrgRuntime::routing_for(model)` becomes a
+  question about the key and the model (`routing_for(key_id, model)`,
+  `crates/gateway/src/orgs.rs:150`):
   - the exact `model_id` gets the active routing;
   - `<model_id>-<id>`, for a live draft bound to this key, gets the draft;
   - anything else takes the named-model path and 404s as an unknown model,
@@ -97,7 +106,7 @@ create table if not exists routing_drafts (
 - **`/v1/models` lists a draft only to its key**, in both spellings, as it
   lists `model_id`. Claude Code's `/model` picker reads this list, so an
   unscoped draft would show up for every developer. The replay cell reads it
-  too (`window_of`, `mining/src/tuneloop_mining/replay/cell.py:64`).
+  too (`window_of`, `mining/src/tuneloop_mining/replay/cell.py:131`).
 - **Pins and health are shared as they are.** Pins are keyed by org, session
   and agent, and replays start new sessions, so a draft never reads a
   developer's pin. Health cooldowns stay per organization: they are facts
@@ -120,9 +129,9 @@ would then depend on the order its runs went in.
   harness (`crates/core/src/lineage.rs`). Nothing it writes reaches the
   organization's scope.
 - **Three places build the scope**: the incumbent's probe and the candidate
-  probes on the request path (`crates/gateway/src/app.rs`, around 2338 and
-  2366) and the shadow's observe after the response
-  (`crates/gateway/src/shadow.rs`, around 115). All three must agree, so the
+  probes on the request path (`crates/gateway/src/app.rs`, around 2863 and
+  2891) and the shadow's observe after the response
+  (`crates/gateway/src/shadow.rs`, around 121). All three must agree, so the
   in-flight record carries the draft id.
 - **A draft request with no session** has no pin, so it never reaches a
   warmth read. The shadow writes nothing for it.
@@ -177,7 +186,8 @@ Where the code decided something this design did not say.
   refuses a block whose `model_id` does not end in `-<id>`. Since the id is
   the table's key, that keeps served ids unique within an organization. The
   base is the published `model_id` when the draft is made, so renaming the
-  published `model_id` later does not change a draft's served id.
+  published `model_id` later does not change a draft's served id. With no
+  published routing, the base is `tuneloop-auto` (#291).
 - **Ids** use the control plane's alphabet (`ids.ts`, Crockford's without
   `i l o u`), a subset of `[a-z0-9]`.
 - **Change detection is by row.** A runtime keeps every draft row it was
@@ -216,7 +226,9 @@ Where the code decided something this design did not say.
   `POST /api/routing-drafts/:id/retire`, for owners and admins. A refusal for
   nothing published, or no working Mining key, is a 409 before the validator
   is asked. A validator refusal is a 422 with its errors, and an unreachable
-  validator is a 503. Neither writes a row.
+  validator is a 503. Neither writes a row. Nothing in the UI calls them: a
+  study makes its drafts through the store as it is created, so any role that
+  may create a study (all four since #297) has drafts made for it.
 - **`requests.config_version` is migration 048**, its own file. It is taken
   where the request path snapshots the health cooldown, from the runtime the
   request is served by.

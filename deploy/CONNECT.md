@@ -420,10 +420,11 @@ x-tuneloop-synthetic: <reason>
 
 The reason is a short word such as `replay`, `eval` or `test`. Any non-empty
 value marks the request, and a session is marked once any of its requests
-carries it. A marked session is still routed, priced and counted on Usage, and
-still listed on Sessions. It's left out of analysis of developer work: it is
-never mined into a benchmark dataset, and PR and ticket attribution will skip
-it too.
+carries it. A marked session is still routed, priced and counted on Usage.
+It's left out of analysis of developer work: the Sessions list hides it unless
+`?synthetic=1` is in its URL, a benchmark study never picks it, and PR and
+ticket links, cost per artifact, line attribution and metrics skip it
+([synthetic-traffic.md](../docs/synthetic-traffic.md)).
 
 Send it on every request, as a static header:
 

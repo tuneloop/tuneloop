@@ -1,12 +1,12 @@
 # Tier-free routing: rules name models, price ranks them
 
-Status (2026-11-09): implemented, all five steps of the order of work below,
-in PR #141, merged 2026-11-09. See [Implementation
-notes](#implementation-notes) for what the design left open.
+Status (2026-12-11): built, all five steps of the order of work below, in PR
+#141, merged 2026-11-09. See [Implementation notes](#implementation-notes) for
+what the design left open.
 It replaces the tier ladder described in [auto-routing.md](auto-routing.md)
 and [tier-fallback.md](tier-fallback.md). Those keep the reasoning behind
 escalate-or-hold and fallbacks, which this keeps. [Draft routing
-configs](draft-routing-configs.md) build on it.
+configs](draft-routing-configs.md) build on it (#142, merged 2026-11-10).
 
 **Published configs are not migrated.** Prod is our own staging, so tiered
 snapshots stop loading and each organization republishes.
@@ -157,7 +157,8 @@ otherwise                                       -> apply(target) iff EV is posit
   - the per-tier breakdown goes, and the per-model one stays;
   - the savings figure tests `route_tier = 't3'` (`usage.ts`), and tests
     whether `route_model` is the default model in force instead;
-  - the per-request tier badge shows the reason instead.
+  - the per-request tier badge showed the reason instead, until #256
+    dropped Usage's request list.
 
 ## What changes
 
@@ -206,7 +207,9 @@ describe.
     and there is one default list. Each model shows its rank price from the
     last validate, so the order the router will use is visible.
   - `Usage.tsx`, `Providers.tsx` (which tags models with their tiers),
-    `ImportYaml.tsx`, `ModelInput.tsx` and `model-suggest.ts` follow.
+    `ImportYaml.tsx` (gone since #184 took YAML paste out of the UI;
+    `POST /api/config/import` stays), `ModelInput.tsx` and `model-suggest.ts`
+    follow.
 - **Deploy and scripts.**
   - Both statuslines and `CONNECT.md` change.
   - The check scripts assert on `route_model` and `route_reason` instead of
@@ -235,7 +238,7 @@ Test first throughout: each step's tests fail before its code exists.
    editor, and Usage.
 5. **Check scripts and docs.**
 
-Draft routing configs follow on the same branch.
+Draft routing configs followed in a PR of their own, #142.
 
 ## Implementation notes
 

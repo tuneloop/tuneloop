@@ -1,15 +1,19 @@
 # Synthetic traffic: keeping it out of analysis
 
-Status: design agreed and built 2026-11-04 (migration 041). The Sessions
-list leaves them out by default since AL-251. Still to do elsewhere: the
+Status (2026-12-11): built 2026-11-04 in PR #115 (migration 041). Since
+then the Sessions list leaves synthetic sessions out by default (AL-251,
+#189), study replays (`replay`) and the control plane's analysis model
+(`analysis`, #252) mark their own calls, and artifacts, line attribution and
+metrics leave synthetic sessions out (#245, #259). Task mining and its
+datasets, the first readers, were removed in #213. Still to do elsewhere: the
 enterprise pipeline's header.
 
 ## Why
 
 Not every session through the gateway is a developer at work. The enterprise
 pipeline replays benchmark tasks through the prod gateway. The mining service
-asks its model through the gateway too. Today nothing marks either kind of
-traffic, and analysis treats them as developer work.
+asks its model through the gateway too. Until this change nothing marked
+either kind of traffic, and analysis treated them as developer work.
 
 What that cost, measured 2026-11-04 on prod (org `org_zt33fqtena0xdmde`):
 
@@ -29,8 +33,8 @@ What that cost, measured 2026-11-04 on prod (org `org_zt33fqtena0xdmde`):
   developer's own key (`bharath-key`), as is that developer's real work.
 
 PR and ticket linkage, line attribution and cost per artifact
-(`docs/session-analytics.md`, E4 and E6) will meet the same problem once they
-exist. A replay's spend charged to a PR is wrong in the same way.
+(`docs/session-analytics.md`, E4 and E6) were going to meet the same problem
+once built. A replay's spend charged to a PR is wrong in the same way.
 
 ## The decision
 
@@ -54,15 +58,31 @@ exist. A replay's spend charged to a PR is wrong in the same way.
 (below), so a key flag would only save a pipeline one line of setup. The cost
 would be a second mechanism for every consumer to check.
 
-**Mining stops excluding by key.** The mining service sends
-`x-tuneloop-synthetic: mining` on its own gateway calls. Session picks read
-the mark and nothing else:
+**Mining stopped excluding by key.** The mining service sends
+`x-tuneloop-synthetic: mining` on its own gateway calls, and session picks
+read the mark and nothing else. In #115 that meant the `mining_key_id` clause
+in `_PICK_SESSIONS` (`mining/src/tuneloop_mining/db.py`) went and
+`s.synthetic is null` replaced it. Dataset picks went with task mining
+(#213); a study's random picks read `tr_mineable_sessions` (migration 042),
+which tests the same column.
 
-- the `mining_key_id` clause in `_PICK_SESSIONS`
-  (`mining/src/tuneloop_mining/db.py`) goes;
-- `s.synthetic is null` replaces it.
+The Mining key itself stays; it still authenticates the mining model's calls,
+and a study's replays run on it.
 
-The Mining key itself stays; it still authenticates the mining model's calls.
+## Who sends it
+
+- **The mining service, `mining`:** every call to its model
+  (`Model`, `mining/src/tuneloop_mining/llm.py`).
+- **Study replays, `replay`:** the candidate harness's model calls, which the
+  worker's relay sends on with the Mining key and this header, dropping any
+  `x-tuneloop-*` header the sandbox sent (`replay/relay.py`); and the run's
+  own agents, the simulated user and the environment agent, whose calls carry
+  `replay` in place of mining's (`_model`, `replay/cell.py`).
+- **The control plane's analysis model, `analysis`:** session enrichment's
+  ticket call (AL-308, #252) and the defect tracer's model steps (#264), both
+  through `control-plane/apps/server/src/gateway-model.ts`.
+- **Anyone else's pipeline**, with any reason: the client settings in
+  `deploy/CONNECT.md` (below).
 
 ## Semantics
 
@@ -73,7 +93,7 @@ The Mining key itself stays; it still authenticates the mining model's calls.
     `ANTHROPIC_CUSTOM_HEADERS` reaches subagents and side calls too.
 - **It's set at capture time, not at rebuild.**
   - The per-request session upsert (`crates/core/src/store.rs`, the
-    `insert into sessions … on conflict` near line 1201) sets
+    `insert into sessions … on conflict` near line 1643) sets
     `synthetic = coalesce(sessions.synthetic, excluded.synthetic)`.
   - The value comes from the captured request headers
     (`crates/gateway/src/capture.rs`, `request_headers`), carried onto the
@@ -90,14 +110,31 @@ The Mining key itself stays; it still authenticates the mining model's calls.
 ## What it excludes, and what it doesn't
 
 **Out of:**
-- mining session picks;
-- the sessions a study can be given by hand (AL-258);
-- **the Sessions list, by default** (AL-251). The page has no control for
-  them; `?synthetic=1` in its URL brings them back, each with a badge giving
-  its reason, and a link to one still opens it;
-- PR and ticket linkage, line attribution and cost per artifact (E4, E6) when
-  they're built. Add this rule to `docs/session-analytics.md` under E4 so it's
-  part of the plan.
+- **the Sessions list, by default** (AL-251, #189). The page has no control
+  for them; `?synthetic=1` in its URL brings them back, each with a badge
+  giving its reason, and a link to one still opens it. One shown that way
+  can't be picked for a study (`control-plane/packages/store/src/sessions.ts`);
+- **study session picks:** the random ones (`tr_mineable_sessions`, migration
+  042, read by `mining/src/tuneloop_mining/study/db.py`), and the ones chosen
+  by hand (AL-258, #187), which the control plane refuses as "a replay's own
+  session" (`unrunnable`, `studies.ts`);
+- **artifacts** (#245): the analysis loop and session enrichment never claim a
+  synthetic session (`control-plane/packages/analysis/src/store.ts`,
+  `enrich-store.ts`), so neither links one to a PR or ticket, and the
+  Artifacts tab's reads and cost per artifact leave them out
+  (`control-plane/packages/store/src/artifacts.ts`);
+- **line attribution:** session references skip them
+  (`mining/src/tuneloop_mining/references.py`), and content match reads the
+  lines of unmarked sessions only (`pr_attribution_db.py`), so the
+  attribution ledger holds no synthetic session's;
+- **metrics** (#259): cost per artifact and time to ship read the same rows
+  as Artifacts (`artifacts.ts`; [metrics.md](metrics.md) §5), and a defect's
+  origin sessions come from the attribution ledger.
+
+Mining's own session picks, for datasets, were the first reader, and a frozen
+task from a synthetic session couldn't spread to new datasets: `attach_frozen`
+attached only tasks whose key was a candidate in the dataset, and candidates
+came only from picked sessions. Both went with task mining in #213.
 
 **Still in:**
 - **routing and classification:** a replay has to route exactly as live
@@ -105,13 +142,10 @@ The Mining key itself stays; it still authenticates the mining model's calls.
 - **cost, usage and spend:** it's real money;
 - **rate limits.**
 
-A frozen task from a synthetic session can't spread to new datasets.
-`attach_frozen` attaches only tasks whose key is a candidate in the dataset,
-and candidates come only from picked sessions.
-
 ## Client setup (`deploy/CONNECT.md`)
 
-Add a section, "Marking traffic that isn't developer work", with:
+`deploy/CONNECT.md`, "Marking traffic that isn't developer work", has the
+setting for each client. The choices behind it:
 
 - **Claude Code:** add it to the custom headers, one per line:
   `ANTHROPIC_CUSTOM_HEADERS=$'x-tuneloop-key: …\nx-tuneloop-synthetic: replay'`.
@@ -124,8 +158,8 @@ Add a section, "Marking traffic that isn't developer work", with:
   `[model_providers.tuneloop]`.
   - Not `env_http_headers`: it maps a header to an environment variable, and
     the Codex app-server daemon never sees the terminal's environment.
-- **opencode and pi:** each has static provider headers. Check the exact
-  field in each harness before documenting it.
+- **opencode:** `headers` in the provider's `options`. **pi:** `headers` on
+  the provider in `models.json`. **Antigravity:** `AGY_LLM_GATEWAY_HEADERS`.
 - **The enterprise pipeline:** set the header in the replay container's
   environment. That change belongs to the enterprise repo.
 
@@ -140,16 +174,16 @@ Add a section, "Marking traffic that isn't developer work", with:
    where o.org_id = s.org_id and o.mining_key_id = s.key_id;
   ```
 
-  This has to ship in the same migration: once the key clause is gone, those
-  sessions become pickable. List the migration in `MIGRATIONS` in
-  `crates/core/src/store.rs`, or prod never runs it.
+  It shipped in the same migration because, once the key clause was gone,
+  those sessions would have become pickable. It is listed in `MIGRATIONS` in
+  `crates/core/src/store.rs`, without which prod would never run it.
 
 - **Past replays are left unmarked (decided 2026-11-04).** The Oct 9–22
-  enterprise replays aren't backfilled, and `tds-3` is kept. Steering dataset
-  creation away from them is a dataset-creation UX change, which the user is
-  doing separately.
+  enterprise replays aren't backfilled, and `tds-3` was kept. Datasets went
+  with task mining (#213); the decision still stands for Artifacts, where
+  those replays carry links and spend ([artifacts.md](artifacts.md), step 8).
 
-## Tests (red→green)
+## Tests (red→green, #115)
 
 - **Store:**
   - unmarked, then marked: the session is synthetic;
@@ -164,18 +198,21 @@ Add a section, "Marking traffic that isn't developer work", with:
   - `Model` (`mining/src/tuneloop_mining/llm.py`) sends
     `x-tuneloop-synthetic: mining` next to `x-tuneloop-dataset`.
 
+  The first two, and `x-tuneloop-dataset`, went with task mining (#213).
+  `mining/tests/test_llm.py` still holds `Model` to the header, and to a
+  replay's `replay` in its place.
+
 ## Out of scope
 
 - **A flag on API keys:** rejected 2026-11-04. The header covers every client,
   and one mechanism is simpler.
 - **Inferring and marking past replays,** or deleting datasets mined from
-  them.
-- **The dataset-creation UX,** done separately.
+  them (datasets themselves went in #213).
 - **Stripping `x-tuneloop-*` headers from upstream requests.**
-- **Two miner gaps seen only on replay traffic so far:**
+- **Two gaps seen only on replay traffic so far,** found as mining drops:
   - Claude Code skills that run as a forked subagent: the rebuild links
-    subagents only to `Agent` calls, in `linked`,
-    `crates/core/src/session/assemble.rs`;
+    subagents only to spawn calls (`TaskSpawn`, Claude Code's `Agent`), in
+    `linked`, `crates/core/src/session/assemble.rs`;
   - isolated subagents' worktrees: the replay never creates
     `<repo>/.claude/worktrees/agent-<agentId>`, though the subagent's own
     calls name it.

@@ -3,6 +3,19 @@
 How `task_type` and `complexity` stop being two enums this binary knows and
 become the first two rows of a list an organization edits.
 
+Status (2026-12-11): built. S1–S5 shipped on 2026-09-22 in PRs #38 (S1–S5),
+#39 (§9's column drop) and #40 (rules checked against the organization's
+signals at publish). Since then:
+- **Signals and the classifier stand apart from routing** (#291, 2026-12-07).
+  The classifier's settings moved from `org_routing` to `org_classifier`
+  (control-plane migration 025), and both are configured on Gateway → Signals.
+  An organization can publish signals and a classifier without turning on
+  auto-routing, use them in signal-routed studies, and keep them when it turns
+  routing off.
+- **A signal's block carries all its instructions** (classifier-models.md §3).
+- **The classify worker is a one-off `router classify` Job** (#72, §8).
+- **Rules name model lists, not tiers** ([tierless-routing.md](tierless-routing.md)).
+
 ## 1. What this is
 
 `auto-routing.md` §10 queues `domain` and `repo` to join `Match`, and describes
@@ -14,7 +27,7 @@ in the control plane. The fourth would cost the same, and the customer who
 wants it cannot ship it.
 
 So the dimension list becomes data. An organization defines its own signals on
-the routing page; a signal is a named, multi-valued classification of a turn;
+Gateway → Signals; a signal is a named, multi-valued classification of a turn;
 rules match on whatever the organization defined. `task_type` and `complexity`
 ship as the two defaults, with today's values and today's prompt, so the day
 this lands nothing routes differently.
@@ -77,7 +90,11 @@ platform's, not an organization's value:
 
 ### The two defaults
 
-Seeded into every organization, and into `system_routing_template`:
+Seeded into `system_routing_template`, and from it into an organization's own
+rows: when it enables routing with no signals of its own (`enableRouting`,
+`config-routing.ts`), or when it asks for them (`POST /api/signals/seed`,
+which adds whichever default it lacks). Migration 008 seeded every
+organization that routed at the time:
 
 | name | method | values |
 |---|---|---|
@@ -209,13 +226,13 @@ are cheap:
   that edited the prompt in March should be able to see that in November.
 - **The row carries a fingerprint** of the signal set and the prompt text. This
   is the load-bearing one: without it a later `group by task_type` silently
-  mixes labels produced by different questions, and the worker never revisits a
-  row (`classifier_status is null` is the claim predicate), so the mixing is
-  permanent and invisible.
+  mixes labels produced by different questions, and `router classify` never
+  revisits a row (`classifier_status is null` is the claim predicate), so the
+  mixing is permanent and invisible.
 
 ## 5. `repo` is read twice, on purpose
 
-`repo` already exists (`classify.rs:445-460`): read from `x-tuneloop-repo`,
+`repo` already exists (`repo_of`, `classify.rs:463-475`): read from `x-tuneloop-repo`,
 falling back to Codex's `x-codex-turn-metadata.workspaces`, and rendered as
 `Session repo:` at the head of every turn chunk. That line is part of the
 **turn-chunk rendering**, ported from `classify-turns.ts` where the processor
@@ -341,9 +358,9 @@ ordinary member of the lattice rather than a special case.
 | header | what it is | file |
 |---|---|---|
 | `x-tuneloop-key` | the gateway credential | `gateway/src/auth.rs:117` |
-| `x-tuneloop-route-model` | response: what served the request | `gateway/src/app.rs:2775` |
-| `x-tuneloop-task-type` | response: the label, from the pin | `gateway/src/app.rs:2777` |
-| `x-tuneloop-repo` | the repo, read into prompt context | `crates/core/src/classify.rs:460` |
+| `x-tuneloop-route-model` | response: what served the request | `gateway/src/app.rs:4176` |
+| `x-tuneloop-task-type` | response: the label, from the pin | `gateway/src/app.rs:4178` |
+| `x-tuneloop-repo` | the repo, read into prompt context | `crates/core/src/classify.rs:478` |
 
 A signal named `key` would shadow authentication. So **the reserved names are a
 list checked at load**, and the check is on the signal name rather than on
@@ -389,12 +406,13 @@ path at all.
 > (`deploy/k8s/classify-job.yaml`). Named traffic and skipped turns stay
 > unlabelled unless someone runs it.
 
-The saving is unusually clean, because the label is not lost. `auto-routing.md`
-§6 keeps the queue worker precisely so that named traffic still gets signals
-for the model-mix audit, and the worker claims on `classifier_status is null`.
-A routed turn the request path skipped matches that predicate, so the worker
-labels it off the path, at the worker's far looser deadline. The organization
-gets the distribution and the developer does not wait for it.
+The saving was designed to be clean, because the label is not lost.
+`auto-routing.md` §6 kept the queue worker so that named traffic still got
+signals for the model-mix audit, and it claims on `classifier_status is null`.
+A routed turn the request path skipped matches that predicate, so it is
+labelled off the path, at a far looser deadline. Since #72 that happens only
+when `router classify` runs (the note above). Either way the developer does
+not wait for the label.
 
 Two conditions, both checkable at publish:
 
@@ -518,9 +536,9 @@ atomically — not the reasoning that was just rejected for the row.
   it belongs to, the attempts that have reported, and whether the last one
   resolved. Every other pin is still v4, so a rolling deploy's previous build
   misses only on the turns being rechecked.
-- To mining: a turn's label is its last classification under the question
-  (`StoredTurn::label`), which for a pointer ask is the re-run that read what
-  it pointed at.
+- To `router labels`, which studies read: a turn's label is its last
+  classification under the question (`StoredTurn::label`), which for a
+  pointer ask is the re-run that read what it pointed at.
 
 `x-tuneloop-task-type` stays for the same reason, asserted against the pin by
 `scripts/statusline-check.py:397`. Other signals are published inside `signals`
@@ -604,12 +622,18 @@ org_signal_values(id, signal_id, value, description, position)
 org_routing:      + classifier_system_prompt text, + classifier_user_template text
 org_routing_rules: drop match_task_type[], drop match_complexity[]
                    keep match_harness_prompt[]     -- still a built-in dimension
-org_rule_matches(id, rule_id, signal_name, patterns text[], position)
+org_rule_matches(id, rule_id, org_id, signal_name, patterns text[], position)
                    foreign key (rule_id) references org_routing_rules (id) on delete cascade
+                   foreign key (org_id, signal_name) references org_signals (org_id, name)
+                       on update cascade on delete restrict
 ```
 
+The two prompt columns, and every other `classifier_*` column, have been in
+`org_classifier` since control-plane migration 025 (#291), keyed by
+organization alone, so the classifier no longer needs a routing row.
+
 `system_routing_template`'s JSONB document gains a `signals` block. Migration
-seeds every existing organization with the two defaults and rewrites its rules'
+seeds every organization that routes with the two defaults and rewrites its rules'
 `match_task_type` / `match_complexity` arrays into `org_rule_matches` rows, so
 that a published configuration before and after compiles to the same document.
 That equality is the migration's test.
@@ -632,23 +656,26 @@ rather than from the endpoint.
 
 ### Page
 
-The routing page gains a **Signals** section above Rules, because a rule cannot
-be written before the signal it matches on exists. Each signal is a row in the
-established add/edit/remove pattern (`Routing.tsx:190-246`): name, a method
-select, a description, and — for `llm` — a value list with per-value
-descriptions.
+Signals and the classifier were first a section above Rules on the routing
+page, because a rule cannot be written before the signal it matches on
+exists. Since #291 they are a page of their own, Gateway → Signals, beside
+Routing, so they can be set up and published before auto-routing is on. What
+the page decides, not how it is laid out (that is
+[gateway-ux.md](gateway-ux.md)):
 
-The classifier prompt is two `Textarea`s (`ui/input.tsx:28`) rather than a new
-editor dependency; there is no Monaco or CodeMirror in this app and a prompt is
-prose. *Modified from default* and *Revert* sit beside them. Placeholder errors
-come back from the validator attached to a field path, like every other
-validation error.
-
-`RuleEditor`'s three fixed `MatchPicker`s become one picker per signal plus the
-`harness_prompt` picker, and a signal-set that changes under a saved rule is
-why `org_rule_matches` is a child table rather than a jsonb blob on the rule:
-deleting a signal that a rule matches on should be a refusal naming the rules,
-which is a foreign key, not a scan.
+- **Owners and admins edit; other roles see it read-only.**
+- **A signal is its name, method, description and, for `llm`, its values**
+  with their descriptions.
+- **The classifier prompt is plain text**, with no editor dependency; a
+  prompt is prose. The page says when a template differs from the default
+  and offers the default back. A null column is the default, so "modified" is
+  a null test (migration 008's comment). Placeholder errors come back from the
+  validator attached to a field path, like every other validation error.
+- **The rules editor offers one picker per signal plus `harness_prompt`.** A
+  signal set that changes under a saved rule is why `org_rule_matches` is a
+  child table rather than a jsonb blob on the rule: deleting a signal that a
+  rule matches on is a refusal naming the rules (`SignalInUse`,
+  `config-signals.ts`), held by a foreign key rather than a scan.
 
 ## 12. Milestones
 
@@ -722,11 +749,13 @@ classifier skip with its own `route_reason`.
 
 *Exit*: an organization whose rules read only header signals serves a routed
 turn with a null request-path `classifier_status`, zero classifier spend on the
-row, and the label written later by the worker.
+row, and the label written later off the request path (by the worker then; by
+a `router classify` run since #72).
 
 ### S5 — the control plane
 
-Tables, migration, compiler, the vocabulary change, the Signals section.
+Tables, migration, compiler, the vocabulary change, the Signals section (its
+own page since #291, §11).
 
 *Exit*: an organization adds a signal, publishes, and a rule matching on it
 fires — visible as a `route_reason` of `rule_matched` on a row whose `signals`
@@ -740,7 +769,7 @@ jsonb carries the new key.
 | **Header values in the classifier prompt** | §5. Closes an injection channel from client-supplied text into a model whose answer picks a tier. The cost is that a header signal cannot inform an `llm` one — `repo` is the case that would want it, and `repo` already has its line. |
 | **Signals as response headers** | Only `x-tuneloop-task-type` is published, because only it has readers. Publishing all of them is a namespace commitment made before anything asks. |
 | **Per-signal classifier models** | One call, one model. Splitting by signal multiplies the request-path latency this design spends most of its §6 defending (`auto-routing.md`). |
-| **Re-classifying history when a signal set changes** | Impossible by construction: the worker claims on `classifier_status is null`, so a labelled row is never revisited. The fingerprint of §4 is what makes the discontinuity visible instead. |
+| **Re-classifying history when a signal set changes** | Not on the row: `router classify` claims on `classifier_status is null`, so a labelled row is never revisited, and the fingerprint of §4 is what makes the discontinuity visible instead. `router labels` asks a study's sessions again under the current question and records the answer in `classifications` alone (`crates/cli/src/classify.rs`, module doc). |
 | **Numeric or free-text signals** | Every value is a name from a set, or a header string matched by name or prefix. A threshold comparison would need an operator in `match:` and a second kind of specificity. |
 
 ## 14. Open questions
