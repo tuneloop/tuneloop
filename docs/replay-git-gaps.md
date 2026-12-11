@@ -1,20 +1,25 @@
 # Replay: git state it can't rebuild
 
-Status (2026-11-10): the known gaps in how task replay handles git, after PR #132
-(AL-196) and AL-214 (deleted branches from their pull requests). These come
-from reading the code and from the first prod smoke test's cells
-(2026-11-05/06). #132's commit and push handling is covered by unit tests, and
-the planner was run on a real session's document. No session's driver has run
-end to end in Docker with it yet.
+Status (2026-12-11): the known gaps in how a study's prep and runs handle git.
+They were first listed for task replay (removed in #213), from reading the
+code and the first prod smoke test's cells (2026-11-05/06), after #132
+(AL-196, commits and pushes) and AL-214 (deleted branches from their pull
+requests). Repos imported from developers' machines (local import, #196)
+feed the mirror too. A study's prep replays each session's reference with the
+driver; it has run end to end on Docker and on Modal (the local-import
+end-to-end runs, 2026-11-19) and on Kubernetes (#239).
 
 Replay touches git in three places, and each has its own gaps:
 
-1. **Building the snapshot**: the checkout's refs, taken from the mirror (`image.py`, `mirror.py`).
-2. **Replaying the session's own commands** before the task (`plan.py`, `driver.py`).
+1. **Building the session snapshot**: the checkout's refs, taken from the mirror (`image.py`, `mirror.py`).
+2. **Replaying the session's own commands**: its reference, the prep's replay
+   of its main thread from the snapshot (`study/prep.py`, `plan.py`, `driver.py`).
 3. **The candidate's run**: what the environment agent answers (`replay/env_agent.py`, `replay/hook.py`).
 
-Section 1 matters most. A missing or wrong ref silently breaks what comes after it,
-and the start gate (section 2) doesn't notice.
+Section 1 matters most. A missing or wrong ref silently breaks what comes after it:
+the reference, and every run, which starts from the same snapshot. Only the
+`missing_ref` flag (below) names one; the reference's other checks look at
+files (section 2).
 
 ## 1. Building the snapshot: refs from the mirror
 
@@ -23,8 +28,8 @@ Commit contents are mostly there. What's wrong or missing is the names that poin
 - **Deleted branches.** The mirror knows only GitHub's current branches. Since
   #127 it keeps each branch's last-seen tip under `refs/tuneloop/seen/`
   (`mirror.SEEN`). Since AL-200 the mirror is on a persistent volume, and every
-  installed organization syncs in the background every `mirror_every_s` (10
-  minutes; `worker.GitHub.keep_synced`).
+  organization with the App installed or an imported repo syncs in the
+  background every `mirror_every_s` (10 minutes; `worker.GitHub.keep_synced`).
 
   A branch no sync saw (made and deleted between two syncs, or deleted before
   the first sync on the persistent volume) is recovered from its pull request
@@ -59,19 +64,35 @@ Commit contents are mostly there. What's wrong or missing is the names that poin
   For those, `plan.shown_refs` recovers a branch when the session's own output
   printed its commit and the mirror still holds that commit. A study's prep
   flags what is still missing (`missing_ref`, below).
-- **`origin/*` is GitHub's view, not the developer's.** `image.tips_at` winds each
+- **Imported repos** (local import, #196). A developer's machine sends a git
+  bundle of its clone (`Mirrors.intake`), whose refs go under
+  `refs/imported/<machine>/` (`mirror.IMPORTED`): the branches in use while the
+  sessions ran and the default branch, their remote-tracking branches, and
+  the commits a reflog named that none of them reaches (`kept/`;
+  `import-client/src/repos.ts`). No fetch prunes them, so SEEN and
+  pull-request recovery don't apply to them. `Mirror.branches` takes them
+  after GitHub's branches and SEEN, a remote-tracking branch before the
+  developer's own of the same name. Their gaps:
+  - a branch deleted before the import has no name in the mirror: its commits
+    come only where a reflog in the window named them (`kept/`);
+  - in a repo with a remote, a branch the developer never pushed goes into the
+    checkout as `origin/<branch>` all the same (`image.build_checkout`); in a
+    repo with none (`local/…`), every branch is a local one.
+- **`origin/*` is GitHub's view, not the developer's** (an imported branch's is
+  the developer's own as it stood at the import). `image.tips_at` winds each
   branch back to the session's start by commit date (`rev-list --first-parent
   --before`). That is wrong after a force-push or rebase, or when a commit was
-  pushed later than it was made. It also ignores how stale the developer's last
-  fetch was.
+  pushed later than it was made. For GitHub's branches it also ignores how
+  stale the developer's last fetch was.
 - **Local branches.** `image.build_checkout` makes only the start branch and the
   default branch local.
   - Other branches come in through `origin/<branch>`, when git creates the local
     one from it, so they share the gaps above.
-  - A branch that was never pushed is missing.
+  - A branch that was never pushed is missing, unless an import sent it (above).
   - A local branch that was ahead of or behind origin comes back at origin's tip.
-- **No tags.** The checkout is fetched with `--no-tags`, and nothing copies `refs/tags`,
-  so `git describe`, `git show v1.2` and `git log v1..` all fail.
+- **No tags.** The checkout is fetched with `--no-tags`, and nothing copies `refs/tags`
+  (an import's bundle carries none either), so `git describe`, `git show v1.2`
+  and `git log v1..` all fail.
 - **Commits reachable only from `refs/pull/*`**, or from a deleted branch whose
   history never reached the default branch, are missing, unless the branch is
   recovered from its pull request (above).
@@ -93,17 +114,20 @@ in the sandbox, file contents included. The checkout is not a partial clone, so
   (`driver.adopt`) only when all of these hold:
   - its hash was printed, either as commit's own `[branch sha]` line or as the
     first line of a `git log` of HEAD right after it (`plan.committed`);
-  - it was pushed, so the mirror holds it;
+  - the mirror holds it: it was pushed, or came in an import's bundle;
   - the replay produced the same tree;
   - it was made before the task.
 
   Everything else keeps a new hash and the replay's author identity. That includes
   merges, rebases, cherry-picks, stashes, unpushed commits, and commits whose
-  hash was never printed.
+  hash was never printed. A study's reference (`build_plan(reference=True)`)
+  spans the session's whole main thread, so nothing comes before it: every
+  commit it replays gets a new hash.
 - **Push (#132).** Only a push to `origin` is modeled (`plan._push_args`,
-  `driver.OFFLINE_PUSH_FN`). Another remote, `--all`, `--tags` or `--mirror`
-  stays `true`. A push that failed with its output hidden (`2>/dev/null`), on a
-  line that still exited 0, is replayed as a success.
+  `driver.OFFLINE_PUSH_FN`). Another remote, `--all`, `--branches`, `--tags`,
+  `--mirror`, `--prune` or a dry run stays `true`. A push that failed with its
+  output hidden (`2>/dev/null`), on a line that still exited 0, is replayed as
+  a success.
 - **Fetch.** The offline fetch (`driver.offline_fetch`) ignores its arguments and
   only moves `origin/<branch>` to the mirror's tips at that time. So:
   - an explicit refspec (`git fetch origin pull/107/head:pr-107`) creates nothing;
@@ -120,10 +144,15 @@ in the sandbox, file contents included. The checkout is not a partial clone, so
   - a worktree made and removed inside one program is never seen;
   - commands a running program computes get none of the planner's rewrites, so
     their fetches and pushes run as written and fail.
-- **The start gate doesn't see git state.** `snapshot.start_gate` tracks only
-  files that end up wrong. A `git worktree add` that failed before the task, or a
-  branch made in the wrong repo, doesn't fail it. That is how a task whose
-  checkout had none of the session's work passed in the 2026-11-05 dataset.
+- **The reference's checks don't see git state.** Task mining's start gate
+  (`snapshot.start_gate`) is reached only by tests since #213. A study's
+  reference runs the same check (`snapshot.verdict`) as a flag, never a gate:
+  `misfit`, the session's own reads or edits that don't fit the tree before it
+  wrote the file. It looks at files only. A `git worktree add` that failed
+  (other than for a ref it lacked, which is `missing_ref`), or a branch made in
+  the wrong repo, raises no flag of its own. That is how a task whose checkout
+  had none of the session's work passed the start gate in the 2026-11-05
+  dataset.
 
 ## 3. The candidate's run
 
@@ -137,8 +166,6 @@ in the sandbox, file contents included. The checkout is not a partial clone, so
   line, and anything but `run` replaces all of it. So a line that mixes `gh` or a
   database call with local git is refused or answered as one, and its local parts
   never run.
-- **The mining verifier sees remote-git recordings unmarked.** `verify_agent`'s
-  task card and `recorded/` list them like any other recording, so the verifier
-  can credit evidence a candidate can't get. AL-196 first proposed marking them,
-  and #132 was done instead. After #132, more of what those recordings showed is
-  in the sandbox through local branches and `origin/*`.
+
+The mining verifier (`verify_agent`), which credited remote-git recordings a
+candidate can't get, was removed in #213, and its gap with it.

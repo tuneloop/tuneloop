@@ -1,16 +1,27 @@
 # Sandbox images
 
-Status (2026-11-19): AL-284 (the harnesses as one image, mounted into each
-run), AL-285 (Docker saves images with BuildKit, one at a time per engine)
-and AL-283 (images written by an agent) are built; AL-289 makes the image one
-per repo, and a study's first step ([Order of work](#order-of-work)).
+Status (2026-12-11): built ([Order of work](#order-of-work)).
+
+- **2026-11-18/19**, on the `local-import-conform` branch, which reached main
+  on 2026-11-20 (#196): AL-284 (the harnesses as one image, mounted into each
+  run), AL-285 (Docker saves images with BuildKit, one at a time per engine)
+  and AL-283 (images written by an agent), #217; AL-280 and AL-288 (CI
+  publishes the base and harness images; a Docker organization pulls the
+  harness image), #221; AL-289 (an image per repo, made as a study's first
+  step), #223; AL-299 (repo and harness images on Modal), #234.
+- **2026-11-27:** Kubernetes sandboxes mount the harness image as an image
+  volume, copied from the published one into the snapshot repository (#239).
+- **2026-12-09:** the harness image holds Antigravity's `agy` (AL-334, #295).
+  Anyone in the organization reads a repo's recipe and image state; only
+  owners and admins edit or rebuild one (#297).
 
 ## Why
 
-Every session's snapshot installs its repo's toolchains and dependencies
-from nothing (`toolchain.installs`), and every session's first run installs
-all four harnesses on top of that snapshot (`replay/layer.py`). Study
-deepseek-luna-sol (local compose, 2026-11-17), one Rust, Node and Python repo:
+Before these images, every session's snapshot installed its repo's toolchains
+and dependencies from nothing (`toolchain.installs`), and every session's
+first run installed all four harnesses on top of that snapshot
+(`replay/layer.py`). Study deepseek-luna-sol (local compose, 2026-11-17), one
+Rust, Node and Python repo:
 
 - Rust stable with `profile = "default"`: about 1.4 GB unpacked and about
   5.5 minutes, in every session's snapshot.
@@ -49,7 +60,7 @@ harness image ──────────────────────
 |---|---|---|---|---|
 | **Base** (`ghcr.io/tuneloop/sandbox:<n>`, or the organization's own) | `node:22-bookworm` | the OS, git, python3, zsh, faketime, uv, corepack, rustup with no toolchain | by CI, public, for amd64 and arm64, once `<n>` is new (AL-280); `docker-compose.build.yml` builds it locally | its tag |
 | **Repo image** (AL-283, AL-289) | the base | the repo's recipe `Dockerfile`: the toolchains its default branch asks for (Rust 1.98 for `engine`), system packages (`protoc`), caches warmed from its lockfile. No checkout | as a study's first step, for each repo its sessions start in that has no recipe yet ([When](#when-a-repos-image-is-built)) | the base's reference and the repo's recipe version |
-| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, and wrappers in `/opt/tuneloop/bin` | by CI, public, once per bundle (AL-288); pulled, or built when the pull fails, once per organization, provider and bundle, when a study starts | the bundle (`harness_image.bundle()`) |
+| **Harness image** (AL-284) | `replay/harness.Dockerfile` | a Node of its own, Claude Code, Codex, opencode and ripgrep, pi, Antigravity's `agy`, and wrappers in `/opt/tuneloop/bin` | by CI, public, once per bundle (AL-288); then once per organization, provider and bundle, when a study starts: Docker pulls it, and builds it only when the pull fails; Kubernetes pulls it into the snapshot repository; Modal builds its own | the bundle (`harness_image.bundle()`) |
 | **Session snapshot** | its start repo's image | the session's checkouts at its start, history as it stood then; the start repo's install script run at that commit (`node_modules`, `.venv`, the cargo and Go downloads, a toolchain the image lacks), and its other repos installed by the rules | in a study's prep, once per session | the repo image's reference, the checkouts and commits, the start repo's script |
 
 Not images: a **run's sandbox** starts from the session snapshot with the
@@ -124,9 +135,12 @@ agent or a person), `read_at`, the base's reference it was built on, the built
 image's reference, the agent's note, and its status (queued, building, ready,
 failed).
 
-**Edits.** The Benchmarks tab's "Sandbox image" section lists each repo
-with its current version's files and its history. A save is a new version,
-built as the agent's is, and becomes the one preps use once it builds.
+**Edits.** An owner or admin edits a repo's recipe, or asks the agent to write
+it again, on the Benchmarks tab ("Repository sandbox images", "Rebuild image";
+layout in [benchmarks-ux.md](benchmarks-ux.md)). Anyone in the organization
+may read its state (`GET /api/sandbox/recipe`); the card itself is shown to
+owners and admins only (#297). A save is a new version, built as the agent's
+is, and becomes the one preps use once it builds.
 
 **Building it is the provider's:**
 
@@ -171,8 +185,8 @@ and before its preps:
 - **Asked for together, once** (`recipe_job.for_study`): before the pick ends,
   one request for those that have no version for the setup's provider and base
   image and that no request since the setup was last saved asked for. A repo
-  asked for once isn't asked for again until the setup is saved; a person can
-  write it again from the page.
+  asked for once isn't asked for again until the setup is saved; an owner or
+  admin can ask for it again ("Rebuild image").
 - **Its preps wait** (`study.db.claim_prep`, `recipe.BUSY`): a session kept with
   its repo is prepped once its study's pick has ended and nothing is being
   written or built for its repo. Then its snapshot is made on the repo's image,
@@ -191,17 +205,17 @@ The import-time trigger (2026-11-18: the agent wrote for an import's whole
 batch once it settled) is gone: in the 2026-11-18 run it wrote for 8 repos when
 the study needed one, and the first study's preps never used the image.
 
-**What the study shows** (the study page's Steps, above its sessions; AL-295,
-docs/studies.md "A study's steps"): the harness image, the base image, the
-agent's run and each build, then the preps and runs, each with its time, and
-skipped when an earlier study made it. A repo asked for and never built is
-named below them: its sessions use the default image. The base image is
-downloaded by the recipe job before the agent's sandbox starts, when the engine
-lacks it (`DockerProvider.has`), so it is a step of its own and has the pull's
-hour rather than a control call's ten minutes. The Benchmarks tab's
-"Sandbox image" section shows each repo's install steps that failed in its
-session snapshots since its current version was built, the backstop the
-per-repo checks were.
+**What the study shows** (its steps, AL-295: docs/studies.md "A study's
+steps"; layout in [benchmarks-ux.md](benchmarks-ux.md)): the harness image,
+the base image, the agent's run and each build, then the preps, runs and
+judging, each with its time, and skipped when an earlier study made it. A
+repo asked for and never built is named: its sessions use the default image.
+The base image is downloaded by the recipe job before the agent's sandbox
+starts, when the engine lacks it (`DockerProvider.has`), so it is a step of
+its own and has the pull's hour rather than a control call's ten minutes. The
+Benchmarks tab's "Repository sandbox images" card shows each repo's install
+steps that failed in its session snapshots since its current version was
+built, the backstop the per-repo checks were.
 
 **A rebuild costs lazily.** A repo image's reference is part of each of its
 session snapshots' keys, but a study already prepped keeps its snapshots; a
@@ -279,10 +293,12 @@ Built 2026-11-18. One image per organization, provider and bundle of harness
 versions (`replay/harness_image.py`):
 
 - **What it holds**, under `/opt/tuneloop`: a Node of its own (`node/`, 24.22.3
-  LTS), the four harnesses at their pinned versions (`pkg/`: Claude Code, Codex,
-  opencode with ripgrep, pi; the versions in `replay/harness.py`, the latest of
-  each on 2026-11-18), and a wrapper per command (`bin/`) that runs it on that
-  Node, plus `rg`.
+  LTS); the harnesses at the versions `replay/harness.py` pins: four from npm
+  (`pkg/`: Claude Code, Codex, opencode with ripgrep, pi), and Antigravity's
+  `agy` (#295), a native binary from Antigravity's public release bucket,
+  checked against its SHA-512, in `bin/` itself; a wrapper per npm command
+  (`bin/`) that runs it on that Node when it is a Node script, and as it is
+  when it is native; and `rg`.
 - **Built from `replay/harness.Dockerfile`**, the versions passed as build
   arguments, with no build context. Its last stage is the folder alone, so
   mounting the whole image gives `/opt/tuneloop`.
@@ -299,17 +315,20 @@ versions (`replay/harness_image.py`):
   builds its own, in its own workspace: on 2026-11-19 (AL-299) the build took
   58 s and mounted, every harness at its pinned version. Whether an
   `Image.from_registry` image mounts with `Sandbox.mount_image` is unchecked.
+  A Kubernetes organization only pulls it, into the snapshot repository
+  (#239): it has no builder, so a bundle nobody has published fails there.
 - **Made when a study starts** (`harness_image.prebuild`): a thread of the
   replay worker's own looks every 30 s for organizations with a study that is
-  picking or prepping its sessions and no image of the current bundle, and
-  builds theirs, so it is ready by the time the sessions are prepped (their
-  snapshots took 20+ minutes in the 2026-11-17 run, the image's build 25).
+  picking its sessions or under way (`selecting`, `running`) and no image of
+  the current bundle, and pulls or builds theirs, so it is ready by the time
+  the sessions are prepped (their snapshots took 20+ minutes in the 2026-11-17
+  run, the image's build 25).
 - **Claimed like a session snapshot** (`harness_images`, migration 064): one
-  worker builds it, whether that thread or a run that found none, and a run
-  that finds another worker building it is handed back to wait. A build
-  counts against the organization's sandbox cap while it runs. Its bundle names every version and the
-  Dockerfile's digest, so a bump, or a change to how it installs them, is a new
-  image; nothing else is remade.
+  worker pulls or builds it, whether that thread or a run that found none, and
+  a run that finds another worker making it is handed back to wait. Making it
+  counts against the organization's sandbox cap while it runs. Its bundle
+  names every version and the Dockerfile's digest, so a bump, or a change to
+  how it installs them, is a new image; nothing else is remade.
 
 Not in the base or a repo image: either's reference is in every session
 snapshot's key, so each harness bump would make every snapshot again.
@@ -326,10 +345,11 @@ finds it on any PATH an image sets (`harness_image.start`):
   args of the `ARG`s inside a stage (checked 2026-11-19, AL-299). Modal adds
   its own folders to such an image (`__modal`, `dev`, `proc`, …), which sit
   unused under `/opt/tuneloop`.
-- Kubernetes: an image volume (`volumes[].image`), read-only at the path:
-  on in EKS 1.37 (checked 2026-11-20); older versions not checked. With no
-  builder, the published image is pulled: copied into the snapshot repository
-  and pinned by digest (`KubernetesProvider.pull`), as base images are.
+- Kubernetes (#239): an image volume (`volumes[].image`), read-only at the
+  path: on in EKS 1.37 (checked 2026-11-20); older versions not checked. With
+  no builder, the published image is pulled: copied into the snapshot
+  repository and pinned by digest (`KubernetesProvider.pull`), as base images
+  are.
 
 Only the wrappers go on PATH, never the harness's `node`, so a candidate's
 `npm test` runs on the Node the repo's script selected.
@@ -409,27 +429,44 @@ the Mac (25 GB free at the start) and crashed the engine.
 
 ## Order of work
 
-1. **AL-284, the harness image.** Built 2026-11-18. It depends on neither of
-   the others, it is the largest single save (1.88 GB per session), and the
-   agent needs a Claude Code on its own Node.
-2. **AL-285, the measurement.** Built 2026-11-18: Docker saves with BuildKit,
-   one save at a time per engine
+1. **AL-284, the harness image.** Built 2026-11-18 (#217). It depends on
+   neither of the others, it is the largest single save (1.88 GB per
+   session), and the agent needs a Claude Code on its own Node.
+2. **AL-285, the measurement.** Built 2026-11-18 (#217): Docker saves with
+   BuildKit, one save at a time per engine
    ([Saving images on Docker](#saving-images-on-docker-al-285)).
-3. **AL-283, the org image**, in pieces (built 2026-11-18):
+3. **AL-283, the org image**, in pieces (built 2026-11-18, #217):
    1. Rust without rust-docs, in `toolchain.rust`.
    2. Recipe versions (`sandbox_recipes`, migration 065).
    3. Building and checking a version, per provider (`recipe.py`).
    4. The agent, offline, and its short circuit (`recipe_agent.py`).
    5. The periodic comparison that starts it, once a batch settles
       (`recipe_job.py`); imports count by their repo bundles, so they needn't
-      fill `sessions.repo`.
+      fill `sessions.repo`. Replaced by step 4's trigger.
    6. Session snapshots from the org image and its scripts, and the key.
-   7. The Benchmarks tab's "Sandbox image" section: the version sessions
-      use, each repo's script with the agent's note and its check, the
-      Dockerfile, history; Edit (a new version), Write it again (`asked`).
-4. **AL-289, a repo's image as a study's first step** (built 2026-11-19):
+   7. The Benchmarks tab's section for it (now "Repository sandbox images",
+      step 9): the version sessions use, each repo's script with the agent's
+      note and its check, the Dockerfile, history; Edit (a new version),
+      Write it again (`asked`).
+4. **AL-289, a repo's image as a study's first step** (built 2026-11-19, #223):
    an image per repo (migration 066 makes the recipe tables again, per repo),
    asked for once a study's sessions are picked, its preps waiting on it, the
    build as its only test with one more round after a failure, writing and
    building on the recipe thread, the import-time trigger gone; the study
    page's step and each repo's failed install steps on the Benchmarks tab.
+5. **AL-280 and AL-288, published images** (built 2026-11-19, #221): CI
+   publishes the base and harness images, public, for amd64 and arm64; a
+   Docker organization pulls the harness image and builds it only when the
+   pull fails.
+6. **AL-299, Modal from a local stack** (built 2026-11-19, #234): a repo's
+   image on Modal (`BASE` written into `FROM`, `RUN --mount` refused before
+   building, a failed build's log in its error), and the harness image built
+   and mounted there.
+7. **Kubernetes** (built 2026-11-27, #239): the published harness image
+   pulled into the snapshot repository and mounted as an image volume. Still
+   no repo images ([Open questions](#open-questions)).
+8. **AL-334, Antigravity in the harness image** (built 2026-12-09, #295):
+   `agy` 1.5.25 beside the four npm harnesses, a new bundle.
+9. **Who edits** (built 2026-12-09, #297): the Benchmarks tab opened to every
+   role; the "Repository sandbox images" card, editing a recipe and "Rebuild
+   image" stay with owners and admins.

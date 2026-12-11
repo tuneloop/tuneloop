@@ -1,8 +1,13 @@
 # Task replay: running frozen tasks against models
 
-**Partly removed (2026-11-17).** Datasets, frozen tasks, task replay runs and their pages were removed with the Benchmarks tab. The replay machinery this describes (the cell, relay, environment agent, simulated user, grader, pairwise judge and ratings) is what studies run on ([studies.md](studies.md)), and stays.
+**Partly removed (2026-11-17, #213).** Datasets, frozen tasks, task replay runs and their pages were removed with the old (task) Benchmarks tab. So were the task grader and the task-type rubrics (`grade_task`, its GRADE.md), and `replay/judging.py` and `replay/routing.py`: §6's `rate` over datasets' pools, and the routing evidence and rules. The per-task harness layer (§5.1, §5.2, §8's `layer.py`, §10's `replay_images`) was replaced on 2026-11-18 by one harness image per organization, mounted into each run's sandbox (AL-284, #217; [sandbox-images.md](sandbox-images.md)). The replay machinery this describes (the cell, relay, environment agent, simulated user, the grader phase, the pairwise judge and ratings) is what studies run on ([studies.md](studies.md)), and stays. A section that describes only removed machinery says so at its head.
 
-Status (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
+Status (2026-12-11): built 2026-11-04/05 (#119), partly removed 2026-11-17
+(#213), its harness layer replaced 2026-11-18 (#217). What stays runs every
+study's runs and judgments, on Docker, Modal and Kubernetes (#239), in five
+harnesses: Antigravity joined on 2026-12-09 (#295).
+
+Status when built (2026-11-04): **step 1 of §12 built** on branch `replay-runs`
 (migration 043, starting, cancelling and resuming runs, the Run models dialog
 and the Runs section). **Step 2 built** there too, on Claude Code: the
 relay, streams in the providers, the environment agent, its hook and the MCP
@@ -24,8 +29,11 @@ benchmarks-ui.md (deleted with the old Benchmarks tab), which built its pages wi
 
 ## 1. Goal
 
+**Removed (#213):** this was task replay's goal. A study's is in
+[studies.md](studies.md).
+
 Run a dataset's frozen tasks against a few models, grade and compare the
-results, and show them on the Benchmarks tab:
+results, and show them on the old (task) Benchmarks tab:
 
 - **Run models** on a dataset: pick a harness (Claude Code, Codex, opencode
   or pi), models, settings and the support agents' models. Each picked model
@@ -134,7 +142,18 @@ that sits in two datasets runs once.
 | Models offered | Hard-coded (`RUN_MODELS`, `config.GATEWAY_MODELS`). | The organization's published models that hold a credential, as the mining model picker lists them (`miningModels`). | |
 | Judge panel | An environment variable (`TR_JUDGE_PANEL`). | An organization setting beside the mining model. | Verdicts are reused across runs and datasets, so the panel belongs to the organization, not to a run. |
 
+Since AL-284 (2026-11-18) the Image row's harness layer is one harness image
+per organization, mounted read-only into the session snapshot's sandbox, for
+the same reason: a harness in the base image would remake every session
+snapshot ([sandbox-images.md](sandbox-images.md)). The Task fields row was
+task replay's; a study run reads its session's prep (§9).
+
 ## 4. A run
+
+**Removed (#213):** task replay runs and cells, their creation, statuses,
+cancel and resume. The `replay` loop stays: it claims a study's runs and
+comparisons the same way, with a lease and under `max_sandboxes`
+(`replay/loop.py`, [studies.md](studies.md)).
 
 ### Creating one
 
@@ -202,6 +221,12 @@ those cells go back to queued, and the run goes back to `queued`. This is
 enterprise's `resumeRun`.
 
 ## 5. The cell
+
+Since #213 the cell takes its task, limits, lease renewal and grader phase
+from its caller: a study run (`study/run.py`) passes its session's prep as the
+task (`ReplayTask`). Since AL-284 its image is the session snapshot with the
+harness image mounted, not a task's harness layer
+([sandbox-images.md](sandbox-images.md)).
 
 A port of `cell.run` (`replay/cell.py:353-538`), run in the worker:
 
@@ -305,6 +330,10 @@ Each harness has an adapter: how it runs headless, how it reaches the relay,
 how its tool calls are intercepted, and how the recorded MCP tools are
 offered.
 
+The versions below are those of 2026-11-04; `replay/harness.py` pins today's.
+Antigravity (`agy`) is a fifth adapter since #295 (`harness.Antigravity`),
+not in the table.
+
 | | Claude Code 2.1.318 | Codex 0.166.0 | opencode 1.19.5 | pi 1.5.0 |
 |---|---|---|---|---|
 | Headless | `claude -p --output-format stream-json`, `--resume` between runs | `codex exec --json`, `exec resume <thread>` between runs | `opencode run --auto --format json`, `--session` between runs | `pi --mode json --session-id`, the cell's id from the first run |
@@ -362,8 +391,9 @@ offered.
   (`OPENCODE_DISABLE_PROJECT_CONFIG` would drop the instructions too, so it
   is not set), Codex reads AGENTS.md and `.codex/`, pi reads AGENTS.md. The
   model is the candidate's whatever it says.
-- **The harness layer.** Each task gets a layer, made once per harness bundle
-  version:
+- **The harness layer** (replaced by the harness image, AL-284, 2026-11-18:
+  [sandbox-images.md](sandbox-images.md)). Each task got a layer, made once
+  per harness bundle version:
   - start a sandbox from the task snapshot, with network for this step only;
   - install all four harnesses at their pinned versions, each its own npm
     install, and check each runs;
@@ -539,6 +569,9 @@ stream, ended four runs in errors and left one ungraded.
 
 ### 5.5 The verifier phase
 
+A study's run runs no tests (AL-277, #210): its verifier phase gets no test
+command and only takes the run's patches (`SESSION_LIMITS`, `replay/cell.py`).
+
 `gen.VERIFIER_SH` becomes a script the cell writes. It:
 
 - takes the candidate's own patch (`changes.py`, below);
@@ -624,6 +657,12 @@ still kept as a blob, for debugging.
 
 ### 5.7 The grader
 
+**Partly removed (#213):** the task grader, its GRADE.md and the task-type
+rubrics. The grader phase stays: one Claude Code run in the cell's sandbox,
+given a study's session grader's inputs and rubric (`study/grade.py`,
+[session-grading.md](session-grading.md)), and scored by its grader alone,
+with no gates (AL-277).
+
 Enterprise's grader, ported as it ran: one Claude Code run (`claude -p`) in
 the cell's own sandbox after the verifier phase, on the run's grader model,
 reading `/grader/GRADE.md` and returning the grade through `--json-schema`
@@ -678,6 +717,10 @@ outside the checkouts on a fresh sandbox, then run the grader alone.
 
 ### 5.8 What a cell keeps
 
+The row was `replay_cells`, removed from use with task runs (#213). A study
+run keeps its detail and blob references on its `study_runs` row
+(migration 049).
+
 **On the row:** status, score, verdict, stopped reason, seconds, costs (§7),
 `checks`, and `detail`. `detail` has enterprise's shape: the grade, the
 simulator's decisions, the environment log (clipped), each agent run, and the
@@ -689,6 +732,12 @@ run's stdout, and the history text. The UI reads them through a route that
 serves only the cell's own blobs, as the task page's blob route does.
 
 ## 6. Judging, ratings and routing
+
+**Partly removed (#213):** queuing by a run's dataset, `judging.py` (`rate`
+over datasets' pools), `routing.py` and the rules. A study queues, judges and
+rates its own pairs with `pairwise.py`: one pool, `study:<id>`, overall only
+(`study/judging.py`; [session-grading.md](session-grading.md), "The pairwise
+judge").
 
 A port of `pairwise.py` and `routing.py`.
 
@@ -740,6 +789,10 @@ and on the server for the datasets list's headline:
 
 ## 7. Cost
 
+Since #213 the cells and comparisons are a study's runs and comparisons, and
+there is no dataset spend. A study's judge is tagged like any part, through
+the relay: `x-tuneloop-replay-cell: <comparison>/judge` (`study/judging.py`).
+
 Every model call a run makes goes to the gateway from the worker, on the
 organization's Mining key, with a header naming what it is for:
 
@@ -777,14 +830,20 @@ queue fills (session-analytics open decision 7), so a cost can still come out
 low. Sandbox compute isn't counted, as in enterprise.
 
 **Replay traffic isn't a developer's sessions.** Every call a run makes
-also carries `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md, on
-branch `synthetic-traffic`): the relay adds it to the candidate's and the
-environment agent's calls, and `llm.py` to the worker's own. Session picks
-read that mark, not the key, once that design is built. Routing and
+also carries `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md,
+#115): the relay adds it to the candidate's and the environment agent's
+calls, and `llm.py` to the worker's own. Session picks read that mark, not
+the key: a study picks from `tr_mineable_sessions`, which leaves synthetic
+sessions out (migration 042). Routing and
 classification still apply to it, as they must for a replay to measure
 anything.
 
 ## 8. Module map
+
+The map as planned. Since #213 `routing.py` and `judging.py` are gone, and
+the control plane's datasets, tasks and task replay routes and pages; since
+AL-284 `layer.py` is `harness_image.py`, with `harness.Dockerfile`
+([sandbox-images.md](sandbox-images.md)).
 
 The new package is `mining/src/tuneloop_mining/replay/`. Sources are under
 enterprise's `eval/taskreplay/`.
@@ -832,6 +891,9 @@ enterprise's `eval/taskreplay/`.
 
 ## 9. What a frozen task lacks
 
+Frozen tasks went with #213. A study run reads its session's prep as a task
+(`ReplayTask`, `study/run.py`), with the same halves.
+
 Enterprise's cell reads a few fields our freeze doesn't write. Only one,
 `scripts`, needed freeze to change (freeze v2); the tasks frozen before it are
 to be deleted rather than replayed without them.
@@ -854,6 +916,12 @@ the driver doesn't model, remote git in the candidate's run) is listed in
 [replay-git-gaps.md](replay-git-gaps.md).
 
 ## 10. Schema: migration 043
+
+No table was dropped. Since #213 nothing writes `replay_runs`, `replay_cells`,
+`replay_comparisons` or `replay_routing`, and since AL-284 nothing writes
+`replay_images`. Studies still use `replay_env_cache`, `replay_ratings` (pool
+`study:<id>`) and `org_sandbox.judges`; `replay_task_prep` only for a run with
+tests, which a study's isn't (AL-277).
 
 The tables go in the gateway ledger, like the other mining tables: the mining
 service writes them, and the control plane creates runs and reads the rest.
@@ -916,6 +984,10 @@ There is no `tr_compactions`, since history is always text. There is no key
 of the run's own either.
 
 ## 11. Control plane
+
+**Removed (#213)** with the old (task) Benchmarks tab: these routes and pages.
+What studies use of them stays in `packages/store/src/replay.ts` and
+`studies.ts` ([studies.md](studies.md), "Control plane").
 
 ### API
 
@@ -1019,6 +1091,9 @@ Verdict, Agent cost, Time, Run and When, newest first.
   test baseline and the support models.
 
 ## 12. Order of work
+
+As built (#119, 2026-11-05, and follow-ups); what #213 removed is listed at
+the top.
 
 One PR each:
 
@@ -1238,7 +1313,8 @@ stub is used so the test spends no money.
 
 - **Harnesses:** Claude Code, Codex, opencode and pi, chosen per run.
 - **The judge panel** is an organization setting.
-- **The dataset builder** follows enterprise's model, in a plan of its own.
+- **The dataset builder** follows enterprise's model, in a plan of its own
+  (moot since #213: datasets are gone).
 - **The key:** the Mining key is reused, which the relay makes safe.
 - **No sidecar.** Enterprise's sidecar held the environment agent, so the
   recordings and the agent's key stayed out of the candidate's container and
@@ -1268,7 +1344,9 @@ assumes it:
    a sandbox, through the relay, unless step 4 finds a reason it can't.
 3. **Harnesses come in a per-task layer** (§5.2), rather than in the base
    image (`sandbox:2`). The base image would remake every session snapshot,
-   and remake them again at each harness upgrade.
+   and remake them again at each harness upgrade. Superseded by AL-284: one
+   harness image per organization, mounted, for the same reason
+   ([sandbox-images.md](sandbox-images.md)).
 4. **The transcript is rebuilt from capture** (§5.6), rather than parsed
    from four harnesses' stdout formats.
 5. **Deploys during long cells.** The busy guard (#100) keeps a busy pod on

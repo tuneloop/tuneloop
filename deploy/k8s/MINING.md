@@ -48,7 +48,7 @@ The pod reads `DATABASE_URL`, `TUNELOOP_CONFIG_KEY` and `BLOB_S3_BUCKET` from
 Sandboxes start from ours, `ghcr.io/tuneloop/sandbox:<n>`, which is public:
 nothing to set up. A deployment that mirrors it, or starts from another,
 names it in `SANDBOX_BASE_IMAGE` on both the mining Deployment and the control
-plane (which shows it on the Session Replay tab). It must be public too, since an
+plane (which shows it on the Benchmarks tab). It must be public too, since an
 organization keeps a registry secret only for an image of its own.
 
 A tag is never pushed twice: the image reference is part of every session
@@ -64,7 +64,8 @@ to replay.
 
 ## 5. The sandbox setup, per organization
 
-On the Session Replay tab, an owner or admin chooses:
+On the Benchmarks tab, in its "Replay sandboxes" card, an owner or admin
+chooses:
 
 - **Where sandboxes run.** Modal, with a token from their own Modal workspace
   (Settings → API Tokens). The token's secret is sealed under the organization
@@ -141,10 +142,10 @@ cluster's gateway runs, for a change to `mining/` only.
 
 The replay worker ([`replay.yaml`](replay.yaml); design in `docs/studies.md`)
 runs a study's session runs: a kept session replayed under each config in its
-own harness (Claude Code, Codex, opencode or pi), graded, then judged against
-the other configs on the same sessions and rated. It is the mining image in a
-Deployment of its own, with the same ServiceAccount, so it needs nothing
-beyond sections 1, 2 and 5:
+own harness (Claude Code, Codex, opencode, pi or Antigravity), graded, then
+judged against the other configs on the same sessions and rated. It is the
+mining image in a Deployment of its own, with the same ServiceAccount, so it
+needs nothing beyond sections 1, 2 and 5:
 
 - **Sandboxes on Modal, Kubernetes or Docker.** A run's sandbox has no
   network: the harness's calls come back over the provider's exec stream to
@@ -155,19 +156,22 @@ beyond sections 1, 2 and 5:
   reach the sandbox, and the sandbox reaches nothing.
 - **The models**, picked per study from those the organization's published
   configuration serves. The grader, simulated user and environment agent
-  default to the mining model, and the judges to the Session Replay tab's judge
+  default to the mining model, and the judges to the Benchmarks tab's judge
   panel (the mining model when none is chosen). All are asked on the Mining
   key and show on Usage under it, marked `x-tuneloop-synthetic: replay` so
   they are never mined.
-- **The sandbox cap** on the Session Replay tab counts mining's sandboxes and
-  replay's together: session preps, harness image builds, runs and judgments.
+- **The sandbox cap** on the Benchmarks tab counts mining's sandboxes and
+  replay's together: session preps and references, harness images being
+  made, runs and judgments.
 
 The harnesses are one image per organization and harness bundle
-(`replay/harness.Dockerfile`, docs/sandbox-images.md), built by the
-organization's provider when one of its studies starts, on a thread of the
-replay worker's own, and mounted read-only into every run's sandbox. On
-Kubernetes, which builds no images, the published one is copied into the
-snapshot repository and mounted as an image volume.
+(`replay/harness.Dockerfile`, docs/sandbox-images.md), made when one of the
+organization's studies starts, on a thread of the replay worker's own, and
+mounted read-only into every run's sandbox. Docker pulls the published one
+and builds it only when the pull fails; Modal builds it in the
+organization's workspace. On Kubernetes, which builds no images, the
+published one is copied into the snapshot repository and mounted as an image
+volume.
 
 `deploy.sh` rolls the worker after the gateway, whose migrations make its
 tables and whose model listing carries each model's window, and only while it
