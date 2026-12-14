@@ -9,8 +9,10 @@
 
 /** PROJECT-123, whole value. */
 export const ISSUE_KEY = /^[A-Z][A-Z0-9]+-\d+$/
-/** PROJECT-123, anywhere. Case-sensitive: `feat/proj-123` names no key. */
+/** PROJECT-123, anywhere (uppercase). Used for free prose and shell output. */
 export const ISSUE_KEY_SCAN = /\b([A-Z][A-Z0-9]+-\d+)\b/g
+/** PROJECT-123, anywhere, case-insensitive (e.g. git branch names like `feat/al-123-fix`). */
+export const ISSUE_KEY_SCAN_CI = /\b([A-Za-z][A-Za-z0-9]+-\d+)\b/g
 
 /**
  * Prefixes that match a key's shape but never name a Jira project: the
@@ -32,6 +34,7 @@ export const LOOKALIKE_PROJECTS = new Set([
   'UUID',
   'BASE',
   'OAUTH',
+  'X86',
 ])
 
 /** A ticket's artifact id. */
@@ -45,11 +48,12 @@ export function isIssueKey(key: string): boolean {
 }
 
 /** The keys a text names, in order of first appearance, lookalikes left out. */
-export function keysIn(text: string | null | undefined): string[] {
+export function keysIn(text: string | null | undefined, opts?: { caseInsensitive?: boolean }): string[] {
   if (!text) return []
+  const scan = opts?.caseInsensitive ? ISSUE_KEY_SCAN_CI : ISSUE_KEY_SCAN
   const seen = new Set<string>()
-  for (const m of text.matchAll(ISSUE_KEY_SCAN)) {
-    const key = m[1]!
+  for (const m of text.matchAll(scan)) {
+    const key = opts?.caseInsensitive ? m[1]!.toUpperCase() : m[1]!
     if (LOOKALIKE_PROJECTS.has(key.slice(0, key.indexOf('-')))) continue
     seen.add(key)
   }

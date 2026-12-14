@@ -48,6 +48,7 @@ import {
 } from '@tuneloop/cp-store/defects'
 import type { DB } from '@tuneloop/cp-store'
 import type { IssueText, JiraGateway } from '@tuneloop/cp-store/jira-gateway'
+import { isBugIssueType } from '@tuneloop/cp-store/jira-issue'
 import {
   cleanCulprits,
   fetchPrDiffSection,
@@ -116,7 +117,7 @@ export async function traceDefect(deps: DefectTraceDeps, job: DefectTraceJob): P
     deps.log.warn(`defect-trace ${key}: unknown to the store and to Jira`)
     return 'unknown_ticket'
   }
-  if (ticket.issuetype && !/bug|defect/i.test(ticket.issuetype)) return 'not_a_bug'
+  if (ticket.issuetype && !isBugIssueType(ticket.issuetype)) return 'not_a_bug'
   if (ticket.state !== 'done') {
     // A reopened (or won't-do) ticket is no longer a confirmed defect.
     if (await getDefect(deps.db, deps.orgId, key)) {
