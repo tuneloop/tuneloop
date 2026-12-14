@@ -270,7 +270,7 @@ per organization only through the programs classify-calls names.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| The secret patterns are the internal codebase's list, unchanged. They miss `glpat-`, `sk_live_`, JWTs, passwords in URLs, gcloud, az and vault token commands, `kubectl get secret` and `.git-credentials`. | `rules.py` `SECRET_NAME`, `SECRET_TEXT`, `_CREDENTIAL_FILE`, `_ASKS_FOR_TOKENS` | data | quality (security) | A maintained secret-scanner rule set plus per-organization patterns |
+| Secret patterns are fixed in code rather than configurable per organization. | `rules.py` `SECRET_NAME`, `SECRET_TEXT`, `_CREDENTIAL_FILE`, `_ASKS_FOR_TOKENS` | data | quality (security) | Per-organization secret patterns |
 | Not redacted: `router labels`' classifier calls, which see what live routing sees. | `crates/cli/src/labels.rs` | data | quality (security) | Redact before every model call |
 | Every prompt and fixed message is English: grader, judge, simulated user and its nudge, environment agent, decision list, classify-calls, recipe agent, the `[Current time: …]` stamp. | `study/grade.py`; `study/judge.py`; `replay/simulator.py`; `replay/env_agent.py`; `study/decisions.py`; `outside.py`; `recipe_agent.py`; `replay/cell.py` `stamped` | data | quality | Prompts per language |
 
