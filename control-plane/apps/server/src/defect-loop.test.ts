@@ -119,6 +119,34 @@ describe('the defect sweep', () => {
     expect(sweepJql(null)).toBe(`issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`)
     const now = Date.parse('2026-08-01T12:00:00Z')
     expect(sweepJql(new Date('2026-08-01T11:00:00Z'), now)).toBe('issuetype = Bug AND updated >= "-65m"')
+    expect(sweepJql(null, now, ['Defect'])).toBe(
+      `issuetype = "Defect" AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`,
+    )
+    expect(sweepJql(new Date('2026-08-01T11:00:00Z'), now, ['Bug', 'Customer Defect'])).toBe(
+      'issuetype in ("Bug", "Customer Defect") AND updated >= "-65m"',
+    )
+  })
+
+  it('discovers Defect issue types on sites without Bug, and skips JQL when a site has none', async () => {
+    const defect: ParsedIssue = {
+      key: 'OPS-7',
+      state: 'done',
+      title: 'Defect OPS-7',
+      createdAt: '2026-07-20T00:00:00.000Z',
+      resolvedAt: '2026-07-25T00:00:00.000Z',
+      details: { issuetype: 'Defect' },
+    }
+    const w = await world([defect])
+    w.jira.issueTypes = async () => ['Story', 'Defect', 'Task']
+    const opts = { jiraFor: async () => w.jira, githubFor: async () => w.github }
+    await sweepDefectsDue(t.db, KEY, log, opts)
+    expect(w.asked[0]).toBe(`issuetype = "Defect" AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`)
+    expect(await getDefect(t.db, w.orgId, 'OPS-7')).toMatchObject({ status: 'unlinked' })
+
+    const w2 = await world([])
+    w2.jira.issueTypes = async () => ['Story', 'Task']
+    await sweepDefectsDue(t.db, KEY, log, { jiraFor: async () => w2.jira, githubFor: async () => w2.github })
+    expect(w2.asked).toEqual([])
   })
 
   it('traces a newly closed bug, and leaves one already traced from the same close', async () => {

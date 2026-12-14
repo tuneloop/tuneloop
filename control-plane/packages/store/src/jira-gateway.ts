@@ -49,6 +49,8 @@ export interface JiraGateway {
   issuesByKeys(keys: string[], and?: string): Promise<Map<string, ParsedIssue>>
   /** An issue's description and comments as plain text; null on 404 (enterprise's `issueText`). */
   issueText?(key: string): Promise<IssueText | null>
+  /** Names of all issue types configured on the Jira site (`/rest/api/3/issuetype`). */
+  issueTypes?(): Promise<string[]>
 }
 
 /** An issue's prose, as the defect trace reads it for the PRs it names. */
@@ -239,6 +241,18 @@ export class JiraRestGateway implements JiraGateway {
       ]
     })
     return { description: adfToText(raw.fields?.description), comments }
+  }
+
+  async issueTypes(): Promise<string[]> {
+    const raw = await this.json<unknown[]>('/rest/api/3/issuetype')
+    if (!Array.isArray(raw)) return []
+    const seen = new Set<string>()
+    for (const item of raw) {
+      if (typeof item !== 'object' || item === null) continue
+      const name = str((item as { name?: unknown }).name)
+      if (name) seen.add(name)
+    }
+    return [...seen]
   }
 
   async issuesByKeys(keys: string[], and?: string): Promise<Map<string, ParsedIssue>> {

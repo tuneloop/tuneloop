@@ -309,10 +309,11 @@ function chooseAmong(
   pr: { title: string | null; headRef: string | null; commitMessages: readonly (string | null)[] },
   missing: ReadonlySet<string>,
 ): { key: string; source: PrTicketSource } | null {
-  const usable = (text: string | null) => keysIn(text).filter((k) => !missing.has(k))
+  const usable = (text: string | null, opts?: { caseInsensitive?: boolean }) =>
+    keysIn(text, opts).filter((k) => !missing.has(k))
   const inTitle = usable(pr.title)[0]
   if (inTitle) return { key: inTitle, source: 'title' }
-  const inBranch = usable(pr.headRef)[0]
+  const inBranch = usable(pr.headRef, { caseInsensitive: true })[0]
   if (inBranch) return { key: inBranch, source: 'branch' }
   // A Map keeps first-seen order, so a strict "more than" keeps the first on a tie.
   const counts = new Map<string, number>()
@@ -348,7 +349,13 @@ export async function recomputePrTickets(db: DB, orgId: string, prs: PrRef[]): P
       [orgId, owner, name, pr.number],
     )
     const messages = commits.map((c) => c.message)
-    const named = [...new Set([record.title, record.headRef, ...messages].flatMap((t) => keysIn(t)))]
+    const named = [
+      ...new Set([
+        ...keysIn(record.title),
+        ...keysIn(record.headRef, { caseInsensitive: true }),
+        ...messages.flatMap((t) => keysIn(t)),
+      ]),
+    ]
     const chosen = choosePrTicket({ ...record, commitMessages: messages }, await missingKeys(db, orgId, named))
     await db.tx(async (tx) => {
       await tx.run(`DELETE FROM pr_ticket WHERE org_id = $1 AND pr_id = $2`, [orgId, record.artifactId])

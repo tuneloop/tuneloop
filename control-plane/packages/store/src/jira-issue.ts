@@ -42,6 +42,14 @@ export function isNegativeOutcome(name?: string | null): boolean {
   return !!name && NEGATIVE_OUTCOMES.has(name.trim().toLowerCase())
 }
 
+/** Shared bug/defect issue-type matcher used by both defect sweep and defect trace. */
+export const BUG_ISSUETYPE = /bug|defect/i
+
+/** True when a Jira issue type name represents a bug or defect. */
+export function isBugIssueType(name?: string | null): boolean {
+  return !!name && BUG_ISSUETYPE.test(name)
+}
+
 /**
  * SHIPPED — the states that earn a `completed_at`.
  *

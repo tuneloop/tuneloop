@@ -438,3 +438,27 @@ describe('adfToText', () => {
     expect(text).toContain(`the fix ${url}`)
   })
 })
+
+describe('issueTypes', () => {
+  it('returns unique non-empty issue type names from /rest/api/3/issuetype', async () => {
+    const f = fakeFetch({
+      '/rest/api/3/issuetype': () => ({
+        body: [
+          { id: '1', name: 'Bug' },
+          { id: '2', name: 'Defect' },
+          { id: '3', name: 'Bug' },
+          { id: '4', name: '  ' },
+          { id: '5', name: 'Story' },
+        ],
+      }),
+    })
+    const gw = new JiraRestGateway(CFG, { fetchImpl: f.impl, sleep: async () => {} })
+    expect(await gw.issueTypes()).toEqual(['Bug', 'Defect', 'Story'])
+  })
+
+  it('returns an empty list on 404', async () => {
+    const f = fakeFetch({})
+    const gw = new JiraRestGateway(CFG, { fetchImpl: f.impl, sleep: async () => {} })
+    expect(await gw.issueTypes()).toEqual([])
+  })
+})

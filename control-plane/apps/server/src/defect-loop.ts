@@ -44,15 +44,17 @@ import {
   type DefectSweepClaim,
 } from '@tuneloop/cp-store/defects'
 import { jiraConfigOf, jiraProblem } from '@tuneloop/cp-store/jira'
-import { JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
-import type { ParsedIssue } from '@tuneloop/cp-store/jira-issue'
+import { JiraApiError, JiraRestGateway, type JiraGateway } from '@tuneloop/cp-store/jira-gateway'
+import { isBugIssueType, type ParsedIssue } from '@tuneloop/cp-store/jira-issue'
 import { traceDefect } from './defect-trace'
 import { githubApi, type GithubApi } from './github-api'
 import type { AnalysisModel } from './gateway-model'
 import { FIRST_POLL_DAYS } from './github-poll'
 
 /** What the sweep asks Jira. */
-export type SweepJira = Pick<JiraGateway, 'search' | 'issue' | 'issueText'> & { signIn(): Promise<unknown> }
+export type SweepJira = Pick<JiraGateway, 'search' | 'issue' | 'issueText' | 'issueTypes'> & {
+  signIn(): Promise<unknown>
+}
 
 export interface DefectLoopOptions {
   /** How long after a pass began an organization is due again. */
@@ -112,11 +114,35 @@ async function unasked(db: DB, orgId: string, limit: number): Promise<string[]> 
   return rows.map((r) => r.key)
 }
 
-export function sweepJql(lastSweptAt: Date | null, now = Date.now()): string {
-  if (!lastSweptAt) return `issuetype = Bug AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`
+function quoteJqlValue(value: string): string {
+  return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+}
+
+function issueTypeClause(issueTypes: readonly string[]): string {
+  if (issueTypes.length === 1 && issueTypes[0] === 'Bug') return 'issuetype = Bug'
+  if (issueTypes.length === 1) return `issuetype = ${quoteJqlValue(issueTypes[0]!)}`
+  return `issuetype in (${issueTypes.map(quoteJqlValue).join(', ')})`
+}
+
+export function sweepJql(lastSweptAt: Date | null, now = Date.now(), issueTypes: readonly string[] = ['Bug']): string {
+  const typeClause = issueTypeClause(issueTypes)
+  if (!lastSweptAt) return `${typeClause} AND statusCategory = Done AND resolved >= -${FIRST_SWEEP_DAYS}d`
   // Relative minutes rather than a date, since JQL reads a date in the account's own time zone.
   const minutes = Math.max(1, Math.ceil((now - new Date(lastSweptAt).getTime()) / 60_000)) + SWEEP_MARGIN_MINUTES
-  return `issuetype = Bug AND updated >= "-${minutes}m"`
+  return `${typeClause} AND updated >= "-${minutes}m"`
+}
+
+async function resolveBugIssueTypes(jira: SweepJira, log: FastifyBaseLogger, orgId: string): Promise<string[]> {
+  if (!jira.issueTypes) return ['Bug']
+  try {
+    return (await jira.issueTypes()).filter(isBugIssueType)
+  } catch (error) {
+    if (error instanceof JiraApiError && (error.status === 403 || error.status === 404)) {
+      log.warn({ org: orgId, status: error.status }, 'defect sweep: cannot list issue types, falling back to Bug')
+      return ['Bug']
+    }
+    throw error
+  }
 }
 
 async function realJira(db: DB, key: MasterKey, orgId: string): Promise<SweepJira | null> {
@@ -183,7 +209,10 @@ export async function sweepDefectsOrg(
     await jira.signIn()
 
     // 1–2. The sweep, and what it queues.
-    const bugs = await jira.search(sweepJql(claim.lastSweptAt), { pageSize: 100, maxPages: 20 })
+    const bugTypes = await resolveBugIssueTypes(jira, log, orgId)
+    const bugs = bugTypes.length
+      ? await jira.search(sweepJql(claim.lastSweptAt, Date.now(), bugTypes), { pageSize: 100, maxPages: 20 })
+      : []
     await enqueueDefectTraces(db, orgId, await needingTrace(db, orgId, bugs))
     // A fix PR the GitHub poll stores after the trace, or GitHub failing the blame (wholly or in part), leaves a row
     // that a later trace would complete; nothing in Jira changes to queue it again. Two weeks from the close or from

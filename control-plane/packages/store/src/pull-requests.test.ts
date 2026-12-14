@@ -208,8 +208,14 @@ describe('choosePrTicket', () => {
     })
   })
 
-  it('finds no key in lowercase branches or lookalikes, as enterprise does', () => {
-    expect(choosePrTicket({ title: 'SHA-256 checks', headRef: 'feat/al-4', commitMessages: [] }, none)).toBeNull()
+  it('matches lowercase keys in branch names and still skips lookalikes', () => {
+    expect(choosePrTicket({ title: 'SHA-256 checks', headRef: 'feat/al-4-retry', commitMessages: [] }, none)).toEqual({
+      key: 'AL-4',
+      source: 'branch',
+    })
+    expect(
+      choosePrTicket({ title: 'SHA-256 checks', headRef: 'feat/x86-64-build', commitMessages: [] }, none),
+    ).toBeNull()
   })
 })
 
