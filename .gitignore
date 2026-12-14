@@ -6,7 +6,11 @@
 router.config.local.yaml
 deploy/k8s/secrets.yaml
 .claude.env
+.claude.env.*
+!.claude.env.example
 .codex.env
+.codex.env.*
+!.codex.env.example
 .claude
 .DS_Store
 __pycache__/

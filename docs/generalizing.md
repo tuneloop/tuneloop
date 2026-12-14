@@ -37,30 +37,25 @@ a living doc: when a row is fixed, delete it in the same PR.
 None of these is a generalization, but each one leaks something of ours or
 stops a stranger at the first step.
 
-1. **A gateway key is committed.** `.claude.env.local` has been tracked since
-   `00e0f68` and holds an `x-tuneloop-key` for a local gateway. `.gitignore`
-   covers `.claude.env` but not `.claude.env.local`. Revoke the key, delete the
-   file, ignore `.claude.env*` except the examples, and decide whether to
-   rewrite history.
-2. **No license.** There is no LICENSE, CONTRIBUTING or SECURITY file.
+1. **No license.** There is no LICENSE, CONTRIBUTING or SECURITY file.
    `Cargo.toml` says `license = "UNLICENSED"`, `mining/pyproject.toml` names no
    license, and `control-plane/package.json` is `private`.
-3. **The quick start pulls private images.** `docker-compose.yml` pulls
+2. **The quick start pulls private images.** `docker-compose.yml` pulls
    `ghcr.io/tuneloop/{router,control-plane,mining}`, and the README says to sign
    in to ghcr first. A package's visibility is set apart from the repository's
    *(inferred)*. Building from source (`docker-compose.build.yml`) needs no
    registry.
-4. **Our deployment is in the tree.** `deploy/clusters/` holds only our two
+3. **Our deployment is in the tree.** `deploy/clusters/` holds only our two
    overlays (account, ECR, hosts, certificate and role ARNs), and no example.
    `deploy/README.md` and `deploy/aws/README.md` give our account id, SSO
    profile and bucket as the commands to run. `deploy/aws/cluster.yaml` attaches
    our account's policy ARN, `deploy/k8s/studies-nodegroup.yaml` targets our
    first cluster, and `deploy/k8s/classify-job.yaml` names our ECR image.
-5. **Our team's onboarding is the connection guide.** `deploy/CONNECT.md` opens
+4. **Our team's onboarding is the connection guide.** `deploy/CONNECT.md` opens
    by telling the reader to ask a named team member for a key, names our gateway
    host 13 times, and lists our organization's models and billing.
    `.claude.env.example` points at our gateway too.
-6. **Our people and resources in code.**
+5. **Our people and resources in code.**
    - A team member's email is the example in `crates/core/src/classify.rs`
      `mentions_in`'s doc comment.
    - A developer's home path and name are in `crates/core/src/session/git.rs`'s
@@ -70,7 +65,7 @@ stops a stranger at the first step.
    - A person's key name is in `docs/synthetic-traffic.md`.
    - The control plane's footer links our site and mails feedback to our
      founders' address, from every deployment (`web/src/App.tsx`).
-7. **References an outsider can't follow.**
+6. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
