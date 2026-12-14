@@ -10,8 +10,7 @@
 > wire, Gemini's, and Antigravity's lineage arrived in #292 and #293. The code
 > is authoritative.
 
-Sources: [v0-plan.md](v0-plan.md) §9 M3, `~/projects/newCo-X/docs/smart_router_brief.md`,
-`smart_router_routing_logic.md`, `smart_router_launch_post_v2.md`. This document
+Sources: [v0-plan.md](v0-plan.md) §9 M3. This document
 is the design for the step v0-plan.md's shipping order calls 3, 4 and 5; the three
 building blocks it depends on are built, deployed and measured in shadow.
 

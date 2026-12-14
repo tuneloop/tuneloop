@@ -12,10 +12,10 @@ so it is never run by anything but a person.
 Keys come from the environment, by name, and are sealed by `router publish`
 exactly as `gateway.py` does for the mocks: nothing here reads or prints one.
 
-    set -a; . ~/workspace/resolveml/fine_tune/evals/.env; set +a
+    # Export API keys for the providers you want to test (or source a local .env).
     cargo build
     TUNELOOP_TEST_DATABASE_URL=postgres://$USER@127.0.0.1:5432/tuneloop_check \\
-        python3 scripts/live-smoke.py [--provider together] [--model glm-5.3]
+        python3 scripts/live-smoke.py [--provider together] [--model glm-5.3] [--bedrock-region us-east-1]
 
 A provider whose variables are unset is skipped and says so. Each model gets:
 
@@ -56,6 +56,19 @@ CLAUDE_CODE_MAX_TOKENS = 32000
 def origin(url):
     parts = urllib.parse.urlsplit(url or "")
     return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else None
+
+
+def parse_upstream_ids(raw: str) -> dict[str, str]:
+    """Parse `model=deployment,model2=deployment2` overrides for Azure deployments."""
+    out: dict[str, str] = {}
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair:
+            continue
+        model, sep, upstream = pair.partition("=")
+        if sep and model.strip() and upstream.strip():
+            out[model.strip()] = upstream.strip()
+    return out
 
 
 # Provider instance -> what it needs and what to try. `models` are catalog ids,
@@ -115,7 +128,7 @@ PROVIDERS = {
     "bedrock": {
         "env": ["AWS_BEARER_TOKEN_BEDROCK"],
         "yaml": lambda: (
-            "  - id: bedrock\n    type: bedrock\n    region: us-east-1\n"
+            f"  - id: bedrock\n    type: bedrock\n    region: {os.environ.get('BEDROCK_REGION') or os.environ.get('AWS_REGION') or 'us-east-1'}\n"
             "    bearer_token_env: AWS_BEARER_TOKEN_BEDROCK\n"
         ),
         # Claude through InvokeModel, and everything else on runtime's
@@ -136,17 +149,17 @@ PROVIDERS = {
         ],
     },
     "azure": {
-        "env": ["AZURE_QWEN_KEY", "AZURE_QWEN_ENDPOINT"],
+        "env": ["AZURE_FOUNDRY_API_KEY", "AZURE_FOUNDRY_ENDPOINT"],
         # The endpoint is a plain field, so it is written into the document;
-        # only the key is sealed. The test resource's deployments are
-        # `gpt-5-mini` (the default name) and `DeepSeek-V4-Flash-0731` (not).
+        # only the key is sealed. Set AZURE_FOUNDRY_UPSTREAM_IDS="model=deployment,..."
+        # when your Azure deployment names differ from catalog model ids.
         "yaml": lambda: (
             "  - id: azure\n    type: azure-foundry\n"
-            f"    endpoint: {origin(os.environ['AZURE_QWEN_ENDPOINT'])}\n"
-            "    api_key_env: AZURE_QWEN_KEY\n"
+            f"    endpoint: {origin(os.environ['AZURE_FOUNDRY_ENDPOINT'])}\n"
+            "    api_key_env: AZURE_FOUNDRY_API_KEY\n"
         ),
         "models": ["gpt-5-mini", "deepseek-v4-flash"],
-        "upstream_ids": lambda: {"deepseek-v4-flash": "DeepSeek-V4-Flash-0731"},
+        "upstream_ids": lambda: parse_upstream_ids(os.environ.get("AZURE_FOUNDRY_UPSTREAM_IDS", "")),
     },
 }
 
@@ -385,8 +398,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--provider", action="append", choices=sorted(PROVIDERS))
     parser.add_argument("--model", action="append", help="catalog id; repeatable")
+    parser.add_argument(
+        "--bedrock-region",
+        default=os.environ.get("BEDROCK_REGION") or os.environ.get("AWS_REGION") or "us-east-1",
+        help="AWS region for the bedrock provider (default: BEDROCK_REGION, AWS_REGION, or us-east-1)",
+    )
     parser.add_argument("--bin", default="target/debug", help="where router and the gateway are")
     args = parser.parse_args()
+    os.environ["BEDROCK_REGION"] = args.bedrock_region
     gateway.use(args.bin)
 
     chosen = []

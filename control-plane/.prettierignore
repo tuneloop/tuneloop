@@ -1,4 +1,4 @@
 pnpm-lock.yaml
 *.md
-# Copied verbatim from enterprise (`pnpm import-drift` checks them): never reformatted.
+# Ported transcript parsers: kept in their original formatting.
 packages/import/src/enterprise

@@ -3496,10 +3496,7 @@ mod tests {
     /// A change to it is a change to every label from then on -- the
     /// fingerprint moves, and nothing in this suite says whether the labels
     /// moved with it. So it is made by editing the frozen copy on purpose,
-    /// beside a before/after replay on captured traffic
-    /// (`scripts/classifier-replay.py`), never as a side effect of tidying a
-    /// sentence. The prompt before the per-signal split is the replay's
-    /// `before` arm, `examples/classifier-replay/before-system-template.txt`.
+    /// never as a side effect of tidying a sentence.
     #[test]
     fn the_default_prompt_is_the_frozen_one() {
         assert_eq!(
