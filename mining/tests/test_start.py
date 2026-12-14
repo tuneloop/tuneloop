@@ -743,7 +743,7 @@ def test_a_subagent_in_a_worktree_of_its_own_runs_where_the_session_doesnt_say(m
     assert found.unmirrored == []
 
 
-@pytest.mark.parametrize("source", ["codex", "opencode", "Anthropic"])
+@pytest.mark.parametrize("source", ["codex", "opencode", "pi"])
 def test_a_harness_that_starts_each_command_afresh_runs_it_from_its_workdir_or_the_start(mirrors, source):
     """Codex, opencode and pi start each command in its own `workdir`, else where the session started: a `cd` moves
     only the line it is in."""

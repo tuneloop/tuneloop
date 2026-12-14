@@ -162,7 +162,7 @@ _MCP_LOCAL = ("mcp__node_repl__",)
 WORKTREE_CREATED = re.compile(r"Created worktree at [“\"']?(\S+?)[”\"']? on branch [“\"']?(\S+?)[”\"']?\.(?:\s|$)")
 
 # Agents whose shell doesn't keep a `cd` from one command to the next.
-FRESH_SHELL = {"opencode", "Anthropic", "codex", "antigravity"}
+FRESH_SHELL = {"opencode", "pi", "codex", "antigravity"}
 # The zsh options an agent runs each line with, beyond zsh's own defaults: Claude Code's wrapper sets these and leaves
 # `nomatch` on (2.1.326, `setopt` before its `eval`).
 ZSH_OPTIONS = {"claude-code": "NO_EXTENDED_GLOB NO_BARE_GLOB_QUAL NO_BRACE_CCL NO_MAGIC_EQUAL_SUBST"}
