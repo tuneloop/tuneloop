@@ -32,6 +32,7 @@ import {
   normalizeEmail,
   orgCount,
   readOnboardingSummary,
+  SignupClosedError,
   tooLongToHash,
   verifyPassword,
   type PgHandle,
@@ -43,6 +44,8 @@ import { parseOr400 } from './validate'
 export interface AuthDeps {
   db: PgHandle
   cookieSecure: boolean
+  /** Keep signup open after the first organization exists (`OPEN_SIGNUP`). */
+  openSignup: boolean
 }
 
 const email = z.string().trim().toLowerCase().email('a valid email is required')
@@ -105,11 +108,20 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
    * organization" or "sign in"; it changes wording and nothing else, and no
    * route behaves differently because of it.
    */
-  app.get('/api/auth/bootstrap', async () => ({ anyOrgs: (await orgCount(deps.db)) > 0 }))
+  app.get('/api/auth/bootstrap', async () => {
+    const anyOrgs = (await orgCount(deps.db)) > 0
+    return { anyOrgs, signupOpen: deps.openSignup || !anyOrgs }
+  })
 
   app.post('/api/auth/signup', async (request, reply) => {
     const body = parseOr400(SignupBody, request.body, reply)
     if (!body) return
+
+    // Fast-path before argon2 so closed deployments don't burn CPU on rejected
+    // signups; `onlyIfEmpty` enforces the same invariant transactionally.
+    if (!deps.openSignup && (await orgCount(deps.db)) > 0) {
+      return reply.code(403).send({ error: new SignupClosedError().message })
+    }
 
     // Hash BEFORE writing anything. argon2 is the step most likely to fail
     // mid-request -- memory pressure, an oversized input -- and hashing first
@@ -122,6 +134,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         email: body.email,
         passwordHash,
         name: body.name,
+        onlyIfEmpty: !deps.openSignup,
       })
       const sid = await createAuthSession(deps.db, created.userId)
       setSessionCookie(reply, sid, deps.cookieSecure)
@@ -138,6 +151,9 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
         },
       })
     } catch (err) {
+      if (err instanceof SignupClosedError) {
+        return reply.code(403).send({ error: err.message })
+      }
       if (err instanceof EmailTakenError) {
         return reply.code(409).send({ error: err.message })
       }

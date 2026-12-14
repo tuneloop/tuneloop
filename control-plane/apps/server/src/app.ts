@@ -47,6 +47,8 @@ import { registerUsageRoutes } from './routes/usage'
 
 export interface AppDeps {
   db: PgHandle
+  /** Off by default: closes signup after the first organization unless `OPEN_SIGNUP=true`. */
+  openSignup?: boolean
   /** Off only for plain-HTTP localhost development. */
   cookieSecure?: boolean
   /** The origin this control plane is reached at; null derives it per request. */
@@ -116,13 +118,14 @@ export async function buildApp(deps: AppDeps): Promise<FastifyInstance> {
   await app.register(fastifyMultipart, { limits: { fileSize: MAX_UPLOAD_BYTES, files: 1, fields: 4 } })
 
   const cookieSecure = deps.cookieSecure ?? true
+  const openSignup = deps.openSignup ?? false
   const publicOrigin = deps.publicOrigin ?? null
 
   // Before the routes: `onRequest` hooks fire in registration order, so
   // cookies are parsed by the time the session guard reads them.
   registerGuards(app, { db: deps.db, expectedOrigin: publicOrigin })
 
-  registerAuthRoutes(app, { db: deps.db, cookieSecure })
+  registerAuthRoutes(app, { db: deps.db, cookieSecure, openSignup })
   registerInviteRoutes(app, { db: deps.db, cookieSecure })
   registerMemberRoutes(app, { db: deps.db, publicOrigin })
   registerTeamRoutes(app, { db: deps.db })

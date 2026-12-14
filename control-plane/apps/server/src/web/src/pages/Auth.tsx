@@ -19,14 +19,16 @@ export function Auth() {
   const { refresh } = useSession()
   const [mode, setMode] = useState<'login' | 'signup'>('login')
   const [anyOrgs, setAnyOrgs] = useState<boolean | null>(null)
+  const [signupOpen, setSignupOpen] = useState<boolean>(false)
   const [error, setError] = useState<ApiError | Error | null>(null)
   const [busy, setBusy] = useState(false)
 
   useEffect(() => {
     auth
       .bootstrap()
-      .then(({ anyOrgs: existing }) => {
+      .then(({ anyOrgs: existing, signupOpen: open }) => {
         setAnyOrgs(existing)
+        setSignupOpen(open)
         setMode(existing ? 'login' : 'signup')
       })
       .catch(() => {})
@@ -73,7 +75,7 @@ export function Auth() {
             : 'Use the address your organization invited.'
       }
       footer={
-        anyOrgs === false && mode === 'signup' ? null : (
+        (anyOrgs === false && mode === 'signup') || !signupOpen ? null : (
           <>
             {mode === 'signup' ? 'Already have an account? ' : 'Setting up a new organization? '}
             <button

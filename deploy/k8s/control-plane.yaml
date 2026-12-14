@@ -225,7 +225,9 @@ metadata:
   labels:
     tuneloop.dev/part: control-plane
   annotations:
-    alb.ingress.kubernetes.io/scheme: internet-facing
+    # VPC-internal by default; patch to `internet-facing` in the cluster overlay
+    # only when operators reach the control plane without a VPC VPN.
+    alb.ingress.kubernetes.io/scheme: internal
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTPS":443}]'
     alb.ingress.kubernetes.io/ssl-policy: ELBSecurityPolicy-TLS13-1-2-2021-06

@@ -227,6 +227,46 @@ describe('bootstrap', () => {
   it('reports whether any organization exists, and nothing about them', async () => {
     const res = await h.app.inject({ method: 'GET', url: '/api/auth/bootstrap' })
     expect(res.statusCode).toBe(200)
-    expect(res.json()).toEqual({ anyOrgs: true })
+    expect(res.json()).toEqual({ anyOrgs: true, signupOpen: true })
+  })
+})
+
+describe('closed signup by default', () => {
+  it('allows the first organization, closes signup afterward, and lets only one concurrent first signup win', async () => {
+    const closed = await createHarness({ openSignup: false })
+    try {
+      const before = await closed.app.inject({ method: 'GET', url: '/api/auth/bootstrap' })
+      expect(before.statusCode).toBe(200)
+      expect(before.json()).toEqual({ anyOrgs: false, signupOpen: true })
+
+      const [r1, r2] = await Promise.all([
+        closed.app.inject({
+          method: 'POST',
+          url: '/api/auth/signup',
+          payload: { email: 'one@closed.test', password: 'correct-horse-battery', orgName: 'One Co' },
+        }),
+        closed.app.inject({
+          method: 'POST',
+          url: '/api/auth/signup',
+          payload: { email: 'two@closed.test', password: 'correct-horse-battery', orgName: 'Two Co' },
+        }),
+      ])
+      expect([r1.statusCode, r2.statusCode].sort()).toEqual([201, 403])
+
+      const after = await closed.app.inject({ method: 'GET', url: '/api/auth/bootstrap' })
+      expect(after.statusCode).toBe(200)
+      expect(after.json()).toEqual({ anyOrgs: true, signupOpen: false })
+
+      const third = await closed.app.inject({
+        method: 'POST',
+        url: '/api/auth/signup',
+        payload: { email: 'three@closed.test', password: 'correct-horse-battery', orgName: 'Three Co' },
+      })
+      expect(third.statusCode).toBe(403)
+      const orgs = await closed.db.all<{ id: string }>(`SELECT id FROM organizations`)
+      expect(orgs).toHaveLength(1)
+    } finally {
+      await closed.close()
+    }
   })
 })

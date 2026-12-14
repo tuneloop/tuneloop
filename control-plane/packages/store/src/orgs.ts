@@ -70,6 +70,14 @@ export class EmailTakenError extends Error {
   }
 }
 
+/** Thrown when signup is closed because an organization already exists. */
+export class SignupClosedError extends Error {
+  constructor() {
+    super('signup is closed; ask an administrator for an invitation')
+    this.name = 'SignupClosedError'
+  }
+}
+
 export interface NewOrg {
   orgId: string
   slug: string
@@ -93,7 +101,7 @@ export interface NewOrg {
  */
 export async function createOrgWithOwner(
   db: PgHandle,
-  input: { orgName: string; email: string; passwordHash: string; name: string | null },
+  input: { orgName: string; email: string; passwordHash: string; name: string | null; onlyIfEmpty?: boolean },
 ): Promise<NewOrg> {
   const base = slugify(input.orgName)
   for (let attempt = 0; attempt < 6; attempt++) {
@@ -104,6 +112,13 @@ export async function createOrgWithOwner(
     const orgId = newOrgId()
     try {
       return await db.tx(async (tx) => {
+        if (input.onlyIfEmpty) {
+          // Serialize first-org creation across concurrent signups on the same schema
+          // so only one request can claim the empty-deployment slot.
+          await tx.run(`SELECT pg_advisory_xact_lock(hashtext(current_schema() || ':first_org_signup'))`)
+          const existing = await tx.get<{ id: string }>(`SELECT id FROM organizations LIMIT 1`)
+          if (existing) throw new SignupClosedError()
+        }
         await tx.run(`INSERT INTO organizations (id, name, slug) VALUES ($1, $2, $3)`, [orgId, input.orgName, slug])
         const userId = await createActiveUser(tx, {
           orgId,

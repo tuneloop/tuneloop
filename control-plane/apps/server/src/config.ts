@@ -76,6 +76,13 @@ export interface ServerConfig {
   defaultBaseImage: string
 
   /**
+   * Whether to keep `POST /api/auth/signup` open after the first organization
+   * exists (`OPEN_SIGNUP=true` or `1`). Off by default so self-hosted
+   * deployments close signup after the initial admin creates the organization;
+   * subsequent users join via invitation.
+   */
+  openSignup: boolean
+  /**
    * Whether to set `Secure` on the session cookie. On behind TLS, off for
    * plain-HTTP localhost dev -- a `Secure` cookie is never sent over http://,
    * so leaving it on silently breaks login against http://localhost.
@@ -99,6 +106,7 @@ export function loadServerConfig(env: NodeJS.ProcessEnv = process.env): ServerCo
     routerBin: env.ROUTER_BIN?.trim() || 'router',
     sandboxProviders: parseSandboxProviders(env.SANDBOX_PROVIDERS),
     defaultBaseImage: env.SANDBOX_BASE_IMAGE?.trim() || DEFAULT_BASE_IMAGE,
+    openSignup: env.OPEN_SIGNUP === '1' || env.OPEN_SIGNUP?.trim().toLowerCase() === 'true',
     cookieSecure: env.CONTROL_PLANE_COOKIE_INSECURE !== '1',
     logLevel: env.LOG_LEVEL ?? 'info',
   }

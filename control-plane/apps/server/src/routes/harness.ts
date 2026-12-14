@@ -266,6 +266,8 @@ export async function createHarness(
     maxRepoBundleBytes?: number
     publicGatewayUrl?: string | null
     gatewayUrl?: string | null
+    /** Keep signup open for multi-tenant test isolation; pass `false` to test the closed-after-first-org default. */
+    openSignup?: boolean
   } = {},
 ): Promise<Harness> {
   const test = await createTestDb()
@@ -283,6 +285,7 @@ export async function createHarness(
     // never echoed back -- every authenticated assertion would fail for a
     // reason that has nothing to do with what it is testing.
     cookieSecure: false,
+    openSignup: options.openSignup ?? true,
     publicOrigin: 'https://cp.example',
     logLevel: 'silent',
     importClient: options.importClient ?? null,

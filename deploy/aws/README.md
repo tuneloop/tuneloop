@@ -242,6 +242,13 @@ deploy/deploy.sh --overlay "$OVERLAY" --dry-run
 grep -E 'host:|certificate-arn|role-arn' "deploy/.render/${CLUSTER}/all.yaml"
 ```
 
+The base Ingresses default to `alb.ingress.kubernetes.io/scheme: internal`
+(reachable only from inside the VPC, e.g. over a corporate VPN or Tailscale).
+If clients reach the cluster without a VPC VPN, patch
+`/metadata/annotations/alb.ingress.kubernetes.io~1scheme` to `internet-facing`
+on both Ingresses in your overlay. Signup closes automatically after the first
+organization is created unless `OPEN_SIGNUP=true` is set on the control plane.
+
 **The secrets**, one Secret the pods read, in a file git ignores (`secrets.yaml`
 beside `kustomization.yaml`). The database password and the configuration key
 are made here and never printed:
