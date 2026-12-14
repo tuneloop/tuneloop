@@ -45,17 +45,11 @@ stops a stranger at the first step.
    in to ghcr first. A package's visibility is set apart from the repository's
    *(inferred)*. Building from source (`docker-compose.build.yml`) needs no
    registry.
-3. **Our deployment is in the tree.** `deploy/clusters/` holds only our two
-   overlays (account, ECR, hosts, certificate and role ARNs), and no example.
-   `deploy/README.md` and `deploy/aws/README.md` give our account id, SSO
-   profile and bucket as the commands to run. `deploy/aws/cluster.yaml` attaches
-   our account's policy ARN, `deploy/k8s/studies-nodegroup.yaml` targets our
-   first cluster, and `deploy/k8s/classify-job.yaml` names our ECR image.
-4. **Our team's onboarding is the connection guide.** `deploy/CONNECT.md` opens
-   by telling the reader to ask a named team member for a key, names our gateway
-   host 13 times, and lists our organization's models and billing.
-   `.claude.env.example` points at our gateway too.
-5. **References an outsider can't follow.**
+3. **Our live cluster overlays are still in the tree.**
+   `deploy/clusters/tuneloop-router` and `deploy/clusters/tuneloop-k8s` hold
+   our account, ECR, hosts, certificate and role ARNs until moved to a private
+   deploy repository.
+4. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
@@ -129,14 +123,6 @@ stops a stranger at the first step.
      `issuetype = Bug`, and the trace accepts `/bug|defect/i`.
    - Ticket keys match case-insensitively when looking for a fix
      (`defects.ts`), and case-sensitively when linking a PR (`ticket-keys.ts`).
-9. **The deploy docs are wrong in three places.**
-    - `deploy/README.md` says `ANTHROPIC_API_KEY` in the Secret switches
-      subscription fallback, but no manifest reads it.
-    - `deploy/aws/README.md` says to replace `SET-FROM-STEP-4` in an overlay
-      that already holds our certificate ARN.
-    - `BLOB_S3_BUCKET` is marked optional everywhere, but on Kubernetes the
-      sessions worker can't rebuild without it, and mining silently falls back
-      to a pod-local folder.
 
 ## Running it locally (Compose)
 
@@ -151,17 +137,14 @@ stops a stranger at the first step.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| There's no example overlay: `deploy.sh` needs one in `deploy/clusters/`, and both there are ours. | `deploy/clusters/*` | env | blocks | `deploy/clusters/example/` with `SET-…` values, which `deploy.sh` already refuses |
 | `deploy.sh` works only with EKS and ECR: `aws eks describe-cluster`, `aws ecr get-login-password`, `aws ecr describe-images`. Even `--dry-run` calls AWS. | `deploy/deploy.sh` | env | blocks off AWS | The kube context in `cluster.env`; `docker buildx imagetools inspect`; a render-only dry run |
 | `deploy.sh` always builds, for `linux/amd64` only, and pushes to the overlay's registry. It can't deploy the published images. | `deploy/deploy.sh` | env | quality | Let an overlay name a published version and skip the build; multi-arch, as CI already builds |
-| The eksctl and Helm files are applied as they are, and they name our cluster, `us-east-1`, two zones and our policy ARN. | `deploy/aws/cluster.yaml`, `sandboxes-nodegroup.yaml`, `autoscaler*.yaml` | env | blocks as written | Templates, or placeholders eksctl refuses |
 | The base Ingresses are AWS Load Balancer Controller ones (class, annotations, the namespace's readiness-gate label). | `deploy/k8s/gateway.yaml`, `control-plane.yaml`, `namespace.yaml` | env | quality off AWS | An `aws` component, as `sandboxes` is |
 | The blob store is S3 or a local folder, in the gateway and in mining, with no GCS or Azure backend. The deploy docs cover S3 through IRSA only. | `crates/core/src/blob.rs`; `mining/src/tuneloop_mining/blobs.py`; `deploy/k8s/README.md` | env | blocks other clouds' storage | An S3-compatible endpoint documented (MinIO *(inferred)*); a backend per cloud |
 | The sandbox egress policy excludes eksctl's default CIDRs. They're commented as placeholders, but they're real values, so `deploy.sh`'s `SET-` guard can't catch a VPC that differs, and sandboxes there could reach it. | `deploy/k8s/sandboxes/sandboxes.yaml` | env | quality (security) | `SET-VPC-CIDR` values, patched per overlay |
 | On Kubernetes, "no network" is a pod label the namespace's NetworkPolicies select. A cluster that doesn't enforce NetworkPolicy gives every sandbox the network *(inferred)*. | `mining/src/tuneloop_mining/sandbox/kubernetes.py` `NETWORK_LABEL` | env | quality (security) | Check enforcement in the provider's `check()` |
 | The sandbox guide covers EKS, AL2023 and ECR only. `REGISTRY_USERNAME`/`REGISTRY_PASSWORD`, which the code takes, go unmentioned. | `deploy/k8s/SANDBOXES.md` | env | quality | A generic section: any `runsc` RuntimeClass, any registry |
 | Both Ingresses are `internet-facing`, and anyone who reaches the control plane can sign up. | `deploy/k8s/gateway.yaml`, `control-plane.yaml`; `TBD.md` | env | quality (security) | Internal by default, or signup closed after the first admin |
-| Our clusters' history is written as steps: moving an old Secret, deleting old Deployments, a certificate id, our DNS registrar. | `deploy/README.md`; `deploy/deploy.sh` | env | cosmetic | A changelog |
 
 ## CI and images
 

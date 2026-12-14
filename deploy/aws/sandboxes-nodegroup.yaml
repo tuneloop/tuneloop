@@ -2,7 +2,9 @@
 # rather than on Modal (deploy/aws/README.md, step 6; what it is for in
 # deploy/k8s/SANDBOXES.md):
 #
-#   eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml
+# Replace SET-CLUSTER-NAME and SET-AWS-REGION before running:
+#
+#   eksctl create nodegroup -f <your-sandboxes-nodegroup.yaml>
 #
 # Only sandbox pods land here: the `gvisor` RuntimeClass (deploy/k8s/sandboxes)
 # selects the label and tolerates the taint, and nothing else tolerates it.
@@ -16,8 +18,8 @@
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:
-  name: tuneloop-k8s
-  region: us-east-1
+  name: SET-CLUSTER-NAME
+  region: SET-AWS-REGION
 managedNodeGroups:
   - name: sandboxes
     instanceType: m6i.2xlarge

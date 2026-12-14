@@ -15,13 +15,21 @@ docker buildx create --name tuneloop --driver docker-container --bootstrap --use
 
 ## Log in to ECR — every 12 hours
 
+Set your AWS account and region once per shell (plus `AWS_PROFILE` if you use
+named profiles):
+
+```bash
+export AWS_ACCOUNT_ID=123456789012
+export AWS_REGION=us-east-1
+export REGISTRY="${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+```
+
 Not one-time setup. The token expires after 12 hours, and an expired one fails
 at the *push*, after the entire build has run:
 
 ```bash
-aws ecr get-login-password --region us-east-1 \
-  | docker login --username AWS --password-stdin \
-      762233744949.dkr.ecr.us-east-1.amazonaws.com
+aws ecr get-login-password --region "$AWS_REGION" \
+  | docker login --username AWS --password-stdin "$REGISTRY"
 ```
 
 Run it whenever a build ends in `denied: Your authorization token has expired`
@@ -40,14 +48,13 @@ one repository, and `deploy/deploy.sh` builds and rolls all three.
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
-cadences: a change to a form should not roll the data plane. Create the other
-two repositories once:
+cadences: a change to a form should not roll the data plane. Create the three
+repositories once:
 
 ```bash
-aws ecr create-repository --repository-name tuneloop-control-plane \
-    --region us-east-1 --profile AdministratorAccess-762233744949
-aws ecr create-repository --repository-name tuneloop-mining \
-    --region us-east-1 --profile AdministratorAccess-762233744949
+aws ecr create-repository --repository-name tuneloop-router --region "$AWS_REGION"
+aws ecr create-repository --repository-name tuneloop-control-plane --region "$AWS_REGION"
+aws ecr create-repository --repository-name tuneloop-mining --region "$AWS_REGION"
 ```
 
 The mining service needs more than its repository once: see
@@ -65,7 +72,7 @@ caught at the first edit.
 ## Build and push
 
 ```bash
-ECR=762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router
+ECR="${REGISTRY}/tuneloop-router"
 COMMIT=$(git rev-parse --short HEAD)
 
 docker buildx build \
@@ -140,22 +147,25 @@ dependency compilation into a real layer that registry cache can carry.
 
 ## Deploy
 
-Every deploy names its cluster. Each is an overlay of `deploy/k8s`,
-`deploy/clusters/<name>`, holding its images' registry, hosts, certificates
-and IAM roles, and a `cluster.env` and git-ignored `secrets.yaml` beside it
-([k8s/README.md](k8s/README.md)):
+Every deploy names its cluster overlay. Each is an overlay of `deploy/k8s`
+(starting from [`deploy/clusters/example/`](clusters/example)) holding its
+images' registry, hosts, certificates and IAM roles, with `cluster.env` and a
+git-ignored `secrets.yaml` beside it ([k8s/README.md](k8s/README.md)). Keep
+live overlays in a separate private repository and pass `--overlay <dir>` (or
+set `CLUSTERS_DIR`), or place them under `deploy/clusters/<name>`:
 
 ```bash
-deploy/deploy.sh --cluster tuneloop-router     # the first cluster: Modal sandboxes
-deploy/deploy.sh --cluster tuneloop-k8s        # the second: sandboxes in the cluster
+deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod
+# or, with CLUSTERS_DIR or an in-tree overlay:
+deploy/deploy.sh --cluster <name>
 ```
 
 It renders the overlay with each of our images pinned to this commit, and
 applies it one part at a time. By hand, the same for the gateway:
 
 ```bash
-deploy/deploy.sh --cluster <name> --dry-run                     # renders deploy/.render/<name>/all.yaml, pinned
-kubectl apply -f deploy/clusters/<name>/secrets.yaml           # not in git; see k8s/secrets.example.yaml
+deploy/deploy.sh --overlay <dir> --dry-run                      # renders deploy/.render/<name>/all.yaml, pinned
+kubectl apply -f <dir>/secrets.yaml                             # not in git; see k8s/secrets.example.yaml
 kubectl apply -f deploy/.render/<name>/all.yaml -l tuneloop.dev/part=gateway
 kubectl rollout restart deployment/gateway -n tuneloop
 kubectl rollout status  deployment/gateway -n tuneloop
@@ -165,11 +175,6 @@ The restart is required, not hygiene: `secretKeyRef` values are injected at
 container start, so a Secret change never reaches a running pod on its own.
 `deploy.sh` restarts a Deployment when the apply left its pod template as it
 was; a new image rolls it anyway.
-
-The first cluster's Secret was `deploy/k8s/secrets.yaml` before clusters
-had overlays. Move it once, to `deploy/clusters/tuneloop-router/secrets.yaml`;
-until then `deploy.sh` says it is absent and leaves the cluster's Secret as
-it is.
 
 Either half alone: `--only gateway` (the data plane, mining and replay
 included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
@@ -202,88 +207,36 @@ kubectl logs -n tuneloop -f job/<the name it printed>
 ```
 
 The Job runs the router the gateway runs: images are tagged by commit, and
-the file's `:latest` is no longer pushed.
+`classify-job.yaml` holds a placeholder image.
 
 `--hours` widens the window: edit the Job's `command` before creating it. One
 run at a time.
 
-It used to be a Deployment, `classify`, draining the queue around the clock.
-`kubectl apply` does not prune, so removing it from `gateway.yaml` left the
-object in the cluster: `kubectl delete deployment/classify -n tuneloop`, once.
-
 ### First time only: DNS and the certificate
 
-Two things in `control-plane.yaml` cannot be checked from this repository.
+Two things in `control-plane.yaml` and `gateway.yaml` cannot be checked from
+this repository (see [aws/README.md](aws/README.md) step 4 for the full
+walkthrough):
 
-- **The ACM certificate must cover `control-int.tuneloop.io`.** Done, as its
-  own certificate (`bb06a3f8-…`) rather than by reissuing the gateway's, which
-  stays single-SAN — a second certificate leaves a working one untouched. If
-  this ever has to be redone, `aws acm wait certificate-validated` prints
-  nothing on success; the silence *is* the confirmation, and the certificate id
-  the Ingress wants is the UUID at the end of the ARN.
-- **DNS lives at GoDaddy, not Route53** — this account has no hosted zone for
-  `tuneloop.io`, so both the validation CNAME and the host record are manual
-  edits there, and GoDaddy appends the zone itself (enter `control-int`, not
-  the FQDN, and no trailing dot on the value). Leave the validation CNAME in
-  place: ACM re-validates through it at renewal, so deleting it after issuance
-  presents as an expiry 13 months later.
-- **The Ingress creates its own ALB**, so `control-int.tuneloop.io` needs a
-  record pointing at it once it exists. Sharing the gateway's would mean adding
-  `alb.ingress.kubernetes.io/group.name` to *both* Ingresses, and adding that
-  annotation to an existing one recreates its load balancer — a new DNS name,
-  and every client pointed at the old one broken until the record catches up.
-  Worth doing deliberately, not as a side effect of adding a second service.
+- **The ACM certificate must cover both your gateway and control-plane
+  hostnames** (either one SAN certificate for both, or one certificate per
+  Ingress). Leave the DNS validation CNAME records in place after issuance so
+  ACM can re-validate at renewal.
+- **Shared vs. separate ALBs.** Adding `alb.ingress.kubernetes.io/group.name`
+  to both Ingresses (as [`deploy/clusters/example`](clusters/example) does)
+  shares a single ALB. Avoid adding `group.name` to an already-live Ingress
+  without a migration window: changing the group recreates the load balancer
+  with a new DNS name.
 
 ### Signing up is open
 
-Anyone who can reach `control-int.tuneloop.io` can create an organization. What
-they get is an empty one — no providers, no credentials, no keys, and no query
-in this codebase that reaches across `org_id` — but that is an argument rather
-than a control, and this Ingress is `internet-facing`.
+If your Ingresses are exposed on the public internet (`scheme: internet-facing`),
+anyone who can reach the control plane can create an organization unless
+signups are restricted or the Ingresses are kept internal to your VPC.
 
-### Switching the Anthropic provider between subscription-only and fallback
+### Provider credentials
 
-`ANTHROPIC_API_KEY` in the Secret is the switch, and nothing else has to
-change:
-
-| Secret entry | Behaviour for a caller who brings no credential |
-| --- | --- |
-| set to a key | falls back to it, billed to the org account |
-| blank, or absent | 403 `permission_error` from the gateway |
-
-Subscription callers are unaffected either way — their own `Authorization` is
-forwarded and takes priority over the org key whenever both exist.
-
-Deleting the key from the Secret works only because the env reference in
-`gateway.yaml` is marked `optional: true`; without that the pod fails with
-`CreateContainerConfigError` instead of applying the policy.
-
-**Deleting the line from `secrets.yaml` and re-applying does not remove it.**
-`kubectl apply` reports `secret/tuneloop-secrets configured` and leaves the key
-exactly where it was. The file writes `stringData:`, the API server
-materialises that into `data:` and drops `stringData` from the stored object,
-and the `last-applied-configuration` annotation records the `stringData` form.
-So the three-way merge resolves to "remove `ANTHROPIC_API_KEY` from
-`stringData`" — a field the live object does not have — and `.data` is never
-touched. Apply can never prune a `stringData` key, and it says nothing about
-having skipped it.
-
-Remove it explicitly, then restart so the change reaches a container:
-
-```bash
-kubectl patch secret tuneloop-secrets -n tuneloop --type=json \
-  -p='[{"op":"remove","path":"/data/ANTHROPIC_API_KEY"}]'
-
-kubectl rollout restart deployment/gateway -n tuneloop
-kubectl rollout status deployment/gateway -n tuneloop --timeout=5m
-```
-
-Verify, rather than trusting the apply output:
-
-```bash
-kubectl get secret tuneloop-secrets -n tuneloop -o jsonpath='{.data.ANTHROPIC_API_KEY}'
-```
-
-Empty output means it is gone. To put the key back, add it to `secrets.yaml`
-and apply — that direction works, because adding a `stringData` key does
-overwrite `data`. Only removal is one-way.
+Provider credentials are stored sealed inside each organization's published
+configuration snapshot (sealed with `TUNELOOP_CONFIG_KEY`), not in
+`tuneloop-secrets`. Configure or rotate them in the control plane UI (or via
+`router publish`; see [k8s/secrets.example.yaml](k8s/secrets.example.yaml)).

@@ -22,16 +22,17 @@
 # migrations make, and it runs this commit's `router`. The replay worker
 # (`replay`) runs the mining image, in a Deployment of its own.
 #
-# Which cluster is always named: each is an overlay of deploy/k8s,
-# deploy/clusters/<name>, with a cluster.env beside it (deploy/k8s/README.md).
-# Every image of ours is pushed and deployed as the commit's own tag, and
-# never as `:latest`: a deploy to one cluster must not change what another runs
-# on its next restart, as a shared moving tag would. (A cluster last deployed
-# by the script before overlays still runs `:latest`, so pushing it from here
-# would change that one.)
+# Which cluster is always named: each is an overlay of deploy/k8s, either under
+# $CLUSTERS_DIR/<name> (default deploy/clusters/<name>) or at any directory
+# passed via --overlay <dir> (for example in a separate private deploy repo),
+# with a cluster.env beside its kustomization.yaml (deploy/k8s/README.md).
+# Every image is pushed and deployed as the commit's own tag, never `:latest`,
+# so a deploy to one cluster never changes what another runs on its next
+# restart.
 #
 # Usage:
 #   deploy/deploy.sh --cluster <name>                    build, push, roll out, verify -- all
+#   deploy/deploy.sh --overlay <dir>                     same, using an overlay directory anywhere on disk
 #   deploy/deploy.sh --cluster <name> --dry-run          print what it would do and stop
 #   deploy/deploy.sh --cluster <name> --skip-build       roll out this commit's images, already in ECR
 #   deploy/deploy.sh --cluster <name> --images <commit>  roll out that commit's images, already in ECR,
@@ -50,6 +51,7 @@ set -euo pipefail
 
 NAMESPACE=tuneloop
 CLUSTER=""
+OVERLAY_ARG=""
 DRY_RUN=false
 SKIP_BUILD=false
 IMAGES=""
@@ -58,6 +60,7 @@ BUILDER=${BUILDER:-tuneloop}
 while [ $# -gt 0 ]; do
   case "$1" in
     --cluster)    shift; CLUSTER="${1:-}" ;;
+    --overlay)    shift; OVERLAY_ARG="${1:-}" ;;
     --dry-run)    DRY_RUN=true ;;
     --skip-build) SKIP_BUILD=true ;;
     --images)
@@ -90,18 +93,52 @@ run()  {
 }
 die()  { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
+CALLER_PWD=$PWD
 cd "$(dirname "$0")/.."
+REPO_ROOT=$PWD
+
+# Resolve a caller-supplied path relative to where deploy.sh was invoked.
+resolve_dir() {
+  local raw="$1"
+  case "$raw" in
+    /*) (cd "$raw" 2>/dev/null && pwd -P) ;;
+    *)  (cd "$CALLER_PWD/$raw" 2>/dev/null && pwd -P) ;;
+  esac
+}
 
 # --------------------------------------------------------------- the cluster
-CLUSTERS=$(ls deploy/clusters | tr '\n' ' ')
-[ -n "$CLUSTER" ] || die "which cluster? --cluster <name>, one of: $CLUSTERS"
-OVERLAY=deploy/clusters/$CLUSTER
-[ -f "$OVERLAY/cluster.env" ] || die "no cluster '$CLUSTER' ($OVERLAY/cluster.env): the clusters are $CLUSTERS"
-# CLUSTER_NAME (its EKS name), REGION, REGISTRY, DEFAULT_AWS_PROFILE.
+if [ -n "$CLUSTER" ] && [ -n "$OVERLAY_ARG" ]; then
+  die "pass either --cluster <name> or --overlay <dir>, not both"
+fi
+
+if [ -n "$OVERLAY_ARG" ]; then
+  OVERLAY=$(resolve_dir "$OVERLAY_ARG") || die "overlay directory not found: $OVERLAY_ARG"
+  CLUSTER=$(basename "$OVERLAY")
+  TARGET_ARGS="--overlay $OVERLAY_ARG"
+else
+  if [ -n "${CLUSTERS_DIR:-}" ]; then
+    CLUSTERS_ROOT=$(resolve_dir "$CLUSTERS_DIR") || die "CLUSTERS_DIR not found: $CLUSTERS_DIR"
+  else
+    CLUSTERS_ROOT="$REPO_ROOT/deploy/clusters"
+  fi
+  CLUSTERS=$(ls "$CLUSTERS_ROOT" 2>/dev/null | grep -v '^example$' | tr '\n' ' ' || true)
+  [ -n "$CLUSTER" ] || die "which cluster? pass --cluster <name> (under $CLUSTERS_ROOT: ${CLUSTERS:-none}) or --overlay <dir>"
+  OVERLAY="$CLUSTERS_ROOT/$CLUSTER"
+  [ -d "$OVERLAY" ] || die "no cluster '$CLUSTER' ($OVERLAY): available: ${CLUSTERS:-none} (or pass --overlay <dir>)"
+  TARGET_ARGS="--cluster $CLUSTER"
+fi
+
+[ -f "$OVERLAY/cluster.env" ] || die "missing $OVERLAY/cluster.env"
+[ -f "$OVERLAY/kustomization.yaml" ] || die "missing $OVERLAY/kustomization.yaml"
+# CLUSTER_NAME (its EKS name), REGION, REGISTRY, and optional DEFAULT_AWS_PROFILE.
 # shellcheck source=/dev/null
 . "$OVERLAY/cluster.env"
-AWS_PROFILE=${AWS_PROFILE:-$DEFAULT_AWS_PROFILE}
-export AWS_PROFILE
+AWS_PROFILE=${AWS_PROFILE:-${DEFAULT_AWS_PROFILE:-}}
+AWS_PROFILE_ARGS=()
+if [ -n "$AWS_PROFILE" ]; then
+  export AWS_PROFILE
+  AWS_PROFILE_ARGS=(--profile "$AWS_PROFILE")
+fi
 
 ECR=${REGISTRY}/tuneloop-router
 # A second repository, because the control plane is a second image: Node and a
@@ -125,7 +162,7 @@ say "preflight"
 # the current context is, and every kubectl call below names it: switching
 # contexts in another terminal mid-deploy (the current context is one setting
 # in ~/.kube/config) must not move the rest of a deploy to another cluster.
-ENDPOINT=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" --profile "$AWS_PROFILE" \
+ENDPOINT=$(aws eks describe-cluster --name "$CLUSTER_NAME" --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
              --query cluster.endpoint --output text) \
   || die "cannot read cluster $CLUSTER_NAME in $REGION from EKS (signed in? aws sso login)"
 CTX=""
@@ -147,15 +184,33 @@ printf '   context   %s\n' "$CTX"
 printf '   namespace %s\n' "$NAMESPACE"
 
 # The overlay, with each of our images pinned to this commit. Kustomize takes
-# no absolute paths, so the wrapper that pins them sits in the repo, in a
-# folder git ignores.
+# no absolute paths and rejects files outside the kustomization root, so the
+# wrapper sits inside deploy/.render/ (gitignored). When the overlay lives
+# outside deploy/clusters/<name> (e.g. via --overlay or CLUSTERS_DIR), stage a
+# copy (without secrets.yaml) into deploy/.render/<cluster>-overlay/, which is
+# the same depth below deploy/ as deploy/clusters/<name>/ so `../../k8s`
+# resolves unchanged.
 RENDER=deploy/.render/$CLUSTER
 mkdir -p "$RENDER"
+if [ "$OVERLAY" = "$REPO_ROOT/deploy/clusters/$CLUSTER" ]; then
+  OVERLAY_RESOURCE="../../clusters/$CLUSTER"
+else
+  STAGED="deploy/.render/${CLUSTER}-overlay"
+  rm -rf "$STAGED"
+  mkdir -p "$STAGED"
+  for f in "$OVERLAY"/*; do
+    [ -e "$f" ] || continue
+    base=$(basename "$f")
+    [ "$base" = "secrets.yaml" ] && continue
+    cp -R "$f" "$STAGED/$base"
+  done
+  OVERLAY_RESOURCE="../${CLUSTER}-overlay"
+fi
 cat > "$RENDER/kustomization.yaml" <<PIN
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - ../../clusters/$CLUSTER
+  - ${OVERLAY_RESOURCE}
 images:
   - {name: ${ECR}, newTag: ${TAG}}
   - {name: ${MINING_ECR}, newTag: ${TAG}}
@@ -199,7 +254,7 @@ if ! $SKIP_BUILD; then
   # fails at the push rather than at login.
   say "ECR login (expires every 12h)"
   if ! $DRY_RUN; then
-    aws ecr get-login-password --region "$REGION" --profile "$AWS_PROFILE" \
+    aws ecr get-login-password --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
       | docker login --username AWS --password-stdin "${ECR%%/*}"
   fi
 
@@ -281,15 +336,15 @@ if ! $SKIP_BUILD; then
   # broken invocation rather than a normal outcome. Confirm the tag actually
   # landed in the registry instead of trusting that it did.
   if ! $DRY_RUN; then
-    do_gateway && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+    do_gateway && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
         --repository-name "${ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the gateway build did not push"; }
-    do_control_plane && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+    do_control_plane && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
         --repository-name "${CP_ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the control-plane build did not push"; }
-    do_replay && { aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" \
+    do_replay && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
         --repository-name "${MINING_ECR#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the mining build did not push"; }
@@ -304,7 +359,7 @@ if $SKIP_BUILD; then
   # The images this deploy rolls must have been built: this commit's by an
   # earlier run at it, or the commit --images names.
   for repo in $(do_gateway && echo "$ECR") $(do_replay && echo "$MINING_ECR") $(do_control_plane && echo "$CP_ECR"); do
-    aws ecr describe-images --region "$REGION" --profile "$AWS_PROFILE" --repository-name "${repo#*/}" \
+    aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} --repository-name "${repo#*/}" \
         --image-ids imageTag="$TAG" --query 'imageDetails[0].imagePushedAt' --output text >/dev/null 2>&1 \
       || die "${repo}:${TAG} isn't in ECR: build it (drop --skip-build or --images)"
   done
@@ -546,11 +601,11 @@ fi
 say "deployed — $COMMIT to $CLUSTER"
 if [ -n "$MINING_LEFT" ]; then
   printf '\033[33mmining was busy and is still on its previous image.\033[0m Once it is idle:\n'
-  echo "  deploy/deploy.sh --cluster $CLUSTER --only mining --skip-build"
+  echo "  deploy/deploy.sh $TARGET_ARGS --only mining --skip-build"
 fi
 if [ -n "$REPLAY_LEFT" ]; then
   printf '\033[33mreplay was busy and is still on its previous image.\033[0m Once it is idle:\n'
-  echo "  deploy/deploy.sh --cluster $CLUSTER --only replay --skip-build"
+  echo "  deploy/deploy.sh $TARGET_ARGS --only replay --skip-build"
 fi
 cat <<'NEXT'
 Shadow-mode columns land on traffic served from now on. After a real session

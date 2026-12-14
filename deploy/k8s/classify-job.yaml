@@ -1,7 +1,8 @@
 # `router classify`, run once: label the last day's unlabelled turns, offline,
 # and exit. Shadow labels only -- nothing served or routed reads them.
 #
-#     kubectl create -f deploy/k8s/classify-job.yaml
+#     GATEWAY=$(kubectl get deployment/gateway -n tuneloop -o jsonpath='{.spec.template.spec.containers[0].image}')
+#     sed "s#image: .*tuneloop-router:.*#image: ${GATEWAY}#" deploy/k8s/classify-job.yaml | kubectl create -f -
 #     kubectl logs -n tuneloop -f job/<the name it printed>
 #
 # `create`, not `apply`: `generateName` gives every run a Job of its own, and
@@ -36,7 +37,7 @@ spec:
       serviceAccountName: gateway
       containers:
         - name: classify
-          image: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-router:latest
+          image: SET-REGISTRY/tuneloop-router:SET-TAG
           # Every turn in the window costs one classifier call. Widen with
           # `--hours`, e.g. ["router", "classify", "--hours", "72"].
           command: ["router", "classify"]
@@ -59,7 +60,6 @@ spec:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: BLOB_S3_BUCKET
-                  optional: true
             - name: BLOB_S3_PREFIX
               value: blobs
           resources:

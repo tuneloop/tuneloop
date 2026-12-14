@@ -1,6 +1,9 @@
 # Connecting to the gateway
 
-Ask Bharath for the gateway key if you don't have one.
+Mint a gateway key on your control plane's **Keys** page (or ask your
+organization admin). In the examples below, replace
+`https://gateway.example.com` with your gateway URL (or `http://localhost:4318`
+for a local Docker Compose stack).
 
 ---
 
@@ -9,7 +12,7 @@ Ask Bharath for the gateway key if you don't have one.
 
 ```bash
 unset CLAUDE_CODE_USE_BEDROCK
-export ANTHROPIC_BASE_URL=https://gateway-int.tuneloop.io
+export ANTHROPIC_BASE_URL=https://gateway.example.com
 export ANTHROPIC_CUSTOM_HEADERS="x-tuneloop-key: <your-gateway-key>"
 export ENABLE_TOOL_SEARCH=true
 export CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1
@@ -33,9 +36,9 @@ x-tuneloop-repo: $(basename "$PWD")"
 Codex needs nothing here: it already sends the repo path, its latest commit and
 whether the tree is dirty, in `x-codex-turn-metadata`.
 
-Pick any model from the [models](#complete-list-of-supported-models) list below with:
+Pick any model from your organization's [available models](#listing-available-models) with:
 ```bash
-claude --model=bedrock-claude-opus-5
+claude --model=bedrock/claude-opus-5
 ```
 
 ### Seeing what auto-routing chose
@@ -139,36 +142,32 @@ rules picked. It falls back to the organization's models only once your
 subscription's usage limit is reached.
 
 Use Anthropic models as you normally would. You are also free to pick any other
-model from the [models](#complete-list-of-supported-models) list below.
+model from your organization's [available models](#listing-available-models).
 
 ### Bedrock users
 
 No AWS credentials needed — the gateway handles Bedrock authentication.
 
-You will want the following optional configuration if you are using Anthropic
-models exclusively via Bedrock
+You can set optional default tier aliases if you use Anthropic models
+exclusively via Bedrock (check `GET /v1/models` for your organization's exact
+provider prefix and model IDs):
 
 ```bash
-export ANTHROPIC_DEFAULT_HAIKU_MODEL=bedrock-claude-haiku-4-5
-export ANTHROPIC_DEFAULT_SONNET_MODEL=bedrock-claude-sonnet-5
-export ANTHROPIC_DEFAULT_OPUS_MODEL=bedrock-claude-opus-5
+export ANTHROPIC_DEFAULT_HAIKU_MODEL=bedrock/claude-haiku-4-5
+export ANTHROPIC_DEFAULT_SONNET_MODEL=bedrock/claude-sonnet-5
+export ANTHROPIC_DEFAULT_OPUS_MODEL=bedrock/claude-opus-5
 ```
 
-Open the model picker with `/model` — the Bedrock models show up as:
-
-- `bedrock-claude-haiku-4-5`
-- `bedrock-claude-sonnet-5`
-- `bedrock-claude-opus-5`
-- `bedrock-claude-opus-4-8`
-- `bedrock-claude-fable-5-1`
+Open the model picker with `/model` to see the Bedrock models enabled for your
+organization.
 
 ---
 
 ## Codex
 
 Codex speaks only the OpenAI Responses API. The gateway translates it onward,
-so every model in the [list](#complete-list-of-supported-models) is reachable,
-`tuneloop-auto` included.
+so every model your organization enables ([listing available models](#listing-available-models))
+is reachable, `tuneloop-auto` included.
 
 Set the gateway key:
 
@@ -185,7 +184,7 @@ model_catalog_json = "~/.codex/tuneloop-models.json"
 
 [model_providers.tuneloop]
 name = "tuneloop"
-base_url = "https://gateway-int.tuneloop.io/v1"
+base_url = "https://gateway.example.com/v1"
 env_key = "TUNELOOP_API_KEY"
 wire_api = "responses"
 stream_idle_timeout_ms = 7200000
@@ -198,7 +197,7 @@ Then generate the model catalog the config names:
 
 ```bash
 codex debug models --bundled > /tmp/codex-bundled.json
-deploy/codex-models.py --gateway https://gateway-int.tuneloop.io \
+deploy/codex-models.py --gateway https://gateway.example.com \
   --bundled /tmp/codex-bundled.json > ~/.codex/tuneloop-models.json
 ```
 
@@ -234,7 +233,7 @@ ChatGPT credential:
 ```toml
 [model_providers.tuneloop]
 name = "tuneloop"
-base_url = "https://gateway-int.tuneloop.io/v1"
+base_url = "https://gateway.example.com/v1"
 env_http_headers = { "x-tuneloop-key" = "TUNELOOP_API_KEY" }
 wire_api = "responses"
 stream_idle_timeout_ms = 7200000
@@ -276,7 +275,7 @@ Add a provider to `~/.config/opencode/opencode.jsonc`:
       "npm": "@ai-sdk/anthropic",
       "options": {
         // The /v1 matters: the SDK appends `/messages` to this.
-        "baseURL": "https://gateway-int.tuneloop.io/v1",
+        "baseURL": "https://gateway.example.com/v1",
         "apiKey": "{env:TUNELOOP_API_KEY}"
       },
       "models": {
@@ -319,7 +318,7 @@ the gateway drops a PDF when it translates a Responses request to Messages.
 To generate the full block rather than maintaining it by hand:
 
 ```bash
-curl -s https://gateway-int.tuneloop.io/v1/models \
+curl -s https://gateway.example.com/v1/models \
   -H "authorization: Bearer $TUNELOOP_API_KEY" \
   | python3 -c 'import sys,json
 text_only = ("glm-5.3",)  # declared `supports_vision: false` in crates/core/data/providers.json
@@ -360,7 +359,7 @@ pi has no environment variable for a base URL. Add a provider to
 {
   "providers": {
     "tuneloop": {
-      "baseUrl": "https://gateway-int.tuneloop.io",
+      "baseUrl": "https://gateway.example.com",
       "api": "anthropic-messages",
       "apiKey": "$TUNELOOP_API_KEY",
       "compat": { "sendSessionAffinityHeaders": true, "forceAdaptiveThinking": true },
@@ -392,8 +391,8 @@ pi -p "next prompt" -c        # continue the last session headlessly
   Claude 5 models.** Without it pi takes a gateway model for an older Claude
   and sends a thinking budget, which Opus 5.5 and the other Claude 5 models
   refuse with a 400, and the gateway passes that refusal on.
-- pi lists only the models `models.json` names. Any id from the
-  [list](#complete-list-of-supported-models) works.
+- pi lists only the models `models.json` names. Any id from
+  `GET /v1/models` ([listing available models](#listing-available-models)) works.
 - **`"input": ["text", "image"]` is what lets a model see images.** pi takes a
   model without it as text-only, and before each request it swaps every image
   for "(image omitted: model does not support images)". That includes a
@@ -452,7 +451,7 @@ Send it on every request, as a static header:
 
   ```jsonc
   "options": {
-    "baseURL": "https://gateway-int.tuneloop.io/v1",
+    "baseURL": "https://gateway.example.com/v1",
     "apiKey": "{env:TUNELOOP_API_KEY}",
     "headers": { "x-tuneloop-synthetic": "replay" }
   }
@@ -462,7 +461,7 @@ Send it on every request, as a static header:
 
   ```json
   "tuneloop": {
-    "baseUrl": "https://gateway-int.tuneloop.io",
+    "baseUrl": "https://gateway.example.com",
     "headers": { "x-tuneloop-synthetic": "replay" },
     …
   }
@@ -486,7 +485,7 @@ The mining service marks its own calls `x-tuneloop-synthetic: mining`.
 Antigravity speaks Google GenAI (`v1beta`, `genai` wire protocol) natively against the gateway's `/v1beta/models` endpoints, relaying Gemini models directly and translating cross-wire to Claude, OpenAI, Bedrock, Azure, Together, and Fireworks models.
 
 ```bash
-export AGY_LLM_GATEWAY_URL=https://gateway-int.tuneloop.io
+export AGY_LLM_GATEWAY_URL=https://gateway.example.com
 export AGY_LLM_GATEWAY_API_KEY="<your-gateway-key>"
 export AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai
 export AGY_LLM_GATEWAY_TIER_PRO=tuneloop-auto
@@ -520,7 +519,7 @@ For the **Antigravity 2.0 desktop application** (when launched outside a shell e
 ```json
 {
   "gateway": {
-    "url": "https://gateway-int.tuneloop.io",
+    "url": "https://gateway.example.com",
     "apiKey": "<your-gateway-key>",
     "wireProtocol": "genai",
     "models": ["tuneloop-auto", "anthropic/claude-sonnet-5", "gemini/gemini-4-carbon"],
@@ -567,7 +566,7 @@ Unlike the statusline's endpoint these describe the request they are attached
 to, with no lag at all:
 
 ```bash
-curl -sD - -o /dev/null https://gateway-int.tuneloop.io/v1/messages \
+curl -sD - -o /dev/null https://gateway.example.com/v1/messages \
   -H "x-tuneloop-key: $TUNELOOP_API_KEY" \
   -H 'content-type: application/json' \
   -d '{"model":"tuneloop-auto","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}' \
@@ -578,146 +577,60 @@ curl -sD - -o /dev/null https://gateway-int.tuneloop.io/v1/messages \
 
 ## OpenCode Go models
 
-The model plan, not the agent — these are reachable from any client above.
-Models from an [OpenCode Go](https://opencode.ai/docs/go) subscription route
-through the gateway like any other provider. The gateway holds the OpenCode key,
-so you do not configure one.
+The model plan, not the agent — when your organization configures an
+[OpenCode Go](https://opencode.ai/docs/go) provider in the control plane, its
+models route through the gateway like any other provider. The gateway holds the
+OpenCode key, so individual developers do not configure one.
 
-These ids do not appear in `/model`, which only lists ids containing `claude` or
-`anthropic`. Set one explicitly:
+These ids do not appear in Claude Code's `/model`, which only lists ids
+containing `claude` or `anthropic`. Set one explicitly (check `GET /v1/models`
+for your organization's provider prefix, for example `opencode-go/`):
 
 ```bash
-claude --model opencode-go-deepseek-v4.1-flash
+claude --model opencode-go/deepseek-v4.1-flash
 ```
 
-All 28 models on the plan are reachable. The id is always `opencode-go-` plus
-OpenCode's own model id; the [models](#complete-list-of-supported-models) list below spells each one out, and
-`GET /v1/models` on the gateway serves the same set:
+Notes for OpenCode Go providers:
 
-| Family | Ids (`opencode-go-` + …) |
-| --- | --- |
-| DeepSeek | `deepseek-v4.1-flash`, `deepseek-v4-pro`, `deepseek-v4-flash`, `deepseek-v4-flash-vision-exp` |
-| GLM | `glm-5.3`, `glm-5.3-flash`, `glm-5.2`, `glm-5.1` |
-| Kimi | `kimi-k3`, `kimi-k2.7-code`, `kimi-k2.6` |
-| MiniMax | `minimax-m3`, `minimax-m2.7`, `minimax-m2.5` |
-| MiMo | `mimo-v2.5-pro`, `mimo-v2.5` |
-| Qwen | `qwen3.8-max`, `qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-plus` |
-| Hunyuan | `hy4-preview`, `hy3` |
-| Other | `grok-4.6`, `gpt-5.6-luna`, `longcat-2.0` |
-| Contributor | `muse-spark-1.3-contributor`, `muse-spark-1.2-contributor` |
-
-
-Two ids want a word of warning. `opencode-go-deepseek-v4-flash` needs the
-"models hosted in China" opt-in on your workspace's Go page. The two MiMo models
-stream their reasoning as inline `<think>` tags rather than in the field
-everything else uses, so their chain-of-thought currently shows up as visible
-text — tracked in [docs/chat-completions-adapter.md](../docs/chat-completions-adapter.md) §4.
-
-Two known rough edges:
-
-- **Usage limits are the subscription's, not yours.** The plan has 5-hour,
-  weekly and monthly caps that everyone pointed at this gateway shares. Captures
-  carry your key prefix, so consumption is attributable per person even though
-  the limit is not.
+- Some models hosted in China require the "models hosted in China" opt-in on
+  your workspace's OpenCode Go page.
+- Models that stream reasoning as inline `<think>` tags rather than in a
+  structured thinking field currently show their chain-of-thought as visible
+  text (see [docs/chat-completions-adapter.md](../docs/chat-completions-adapter.md) §4).
+- **Usage limits are the subscription's, not per user.** The plan has 5-hour,
+  weekly and monthly caps shared across everyone pointed at the same provider.
+  Captures carry your key prefix, so consumption is still attributable per
+  person in Usage.
 
 ---
 
-## Complete list of supported models
+## Listing available models
 
-These are the exact IDs you will use to connect to the gateway. `GET /v1/models`
-serves this same set — an id that is not here is not refused, it falls through
-to the default provider for the wire and reaches an upstream that has never
-heard of it, so copy rather than guess.
+The models available to you depend on the providers configured for your
+organization in the control plane. Query `GET /v1/models` with your gateway key
+for the exact list:
 
-### Anthropic — your own subscription
+```bash
+curl -s https://gateway.example.com/v1/models \
+  -H "authorization: Bearer $TUNELOOP_API_KEY" \
+  | python3 -c 'import sys, json; print("\n".join(m["id"] for m in json.load(sys.stdin)["data"]))'
+```
 
-Only if you have a Claude subscription: the gateway forwards your credential to
-Anthropic and you keep your billing relationship. It holds no Anthropic key of
-its own, so without a subscription these come back as a 403 asking you to send
-yours.
+An unknown model id is not refused — it falls through to the default provider
+for the wire and reaches an upstream that may not recognise it, so copy ids
+from `GET /v1/models` rather than guessing.
 
-- `claude-opus-5`
-- `claude-sonnet-5`
-- `claude-haiku-4-5`
-- `claude-fable-5-1`
+Common model id patterns:
 
-Any other `claude-*` id reaches Anthropic too — the four above are what the
-`/model` picker lists, but a newer id routes the day Anthropic ships it.
-`claude-*` is a routing pattern rather than a model, so asking for it literally
-is refused.
-
-### OpenAI — your own subscription
-
-If you have a ChatGPT subscription: the gateway forwards your credential to
-OpenAI and you keep your billing relationship. It holds no OpenAI key of its
-own for this path, so without a subscription these come back as a 403. Claude
-Code's credential is Anthropic's, so from Claude Code these are always a 403.
-
-- `gpt-6-astra`
-- `gpt-5.6-sol`
-- `gpt-5.6-terra`
-- `gpt-5.6-luna`
-- `gpt-5.5`
-- `gpt-5.2`
-
-Legacy ids such as `gpt-5.3-codex` still route via `codex -m` even though they
-are not advertised. Any other `gpt-*` id reaches OpenAI too — the six above are
-what the Codex picker offers, but a newer id routes the day OpenAI ships it.
-
-### OpenAI — platform API (org account)
-
-If you don't have a ChatGPT subscription: use these ids instead, and they bill
-the org's OpenAI account.
-
-- `openai-platform-gpt-6-astra`
-- `openai-platform-gpt-5.6-sol`
-- `openai-platform-gpt-5.6-terra`
-- `openai-platform-gpt-5.6-luna`
-- `openai-platform-gpt-5.5`
-- `openai-platform-gpt-5.2`
-
-### Claude via Bedrock — our API key, and we have credits
-
-- `bedrock-claude-haiku-4-5`
-- `bedrock-claude-sonnet-5`
-- `bedrock-claude-opus-5`
-- `bedrock-claude-opus-4-8`
-- `bedrock-claude-fable-5-1`
-
-The `/model` picker shows every one but Haiku with a `[1m]` suffix — a Claude
-Code context-window hint. Either spelling routes to the same place.
-
-### OpenCode Go — one shared $10 subscription
-
-All 28 models on the plan. These do not appear in `/model`, so set one with
-`--model`. The usage caps and the two rough edges are described under
-[OpenCode Go models](#opencode-go-models) above.
-
-- `opencode-go-deepseek-v4.1-flash`
-- `opencode-go-deepseek-v4-pro`
-- `opencode-go-deepseek-v4-flash`
-- `opencode-go-deepseek-v4-flash-vision-exp`
-- `opencode-go-kimi-k3`
-- `opencode-go-minimax-m3`
-- `opencode-go-minimax-m2.7`
-- `opencode-go-minimax-m2.5`
-- `opencode-go-qwen3.8-max`
-- `opencode-go-qwen3.8-flash`
-- `opencode-go-qwen3.7-max`
-- `opencode-go-qwen3.7-plus`
-- `opencode-go-qwen3.6-plus`
-- `opencode-go-gpt-5.6-luna`
-- `opencode-go-grok-4.6`
-- `opencode-go-muse-spark-1.3-contributor`
-- `opencode-go-muse-spark-1.2-contributor`
-- `opencode-go-glm-5.3`
-- `opencode-go-glm-5.3-flash`
-- `opencode-go-glm-5.2`
-- `opencode-go-glm-5.1`
-- `opencode-go-kimi-k2.7-code`
-- `opencode-go-kimi-k2.6`
-- `opencode-go-mimo-v2.5-pro`
-- `opencode-go-mimo-v2.5`
-- `opencode-go-hy4-preview`
-- `opencode-go-hy3`
-- `opencode-go-longcat-2.0`
+- **`tuneloop-auto`** (and any custom routing models your organization defines):
+  routes each turn according to your organization's routing configuration.
+- **Bare `claude-*` / `gpt-*` ids** (when your organization enables an
+  Anthropic or OpenAI subscription provider): forward your own Claude or
+  ChatGPT subscription credential to Anthropic or OpenAI so you keep your
+  existing billing relationship. Without a matching subscription credential,
+  requests return `403`.
+- **Provider-prefixed ids** (for example `bedrock/claude-opus-5`,
+  `openai-platform/gpt-6-astra`, `anthropic/claude-sonnet-5`): billed to the
+  provider credentials your organization published in the control plane.
+  Models with a 1M context window may also appear with a `[1m]` suffix for
+  Claude Code; either spelling routes to the same upstream model.

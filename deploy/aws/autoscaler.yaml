@@ -1,7 +1,9 @@
 # The cluster autoscaler's IAM role and ServiceAccount (deploy/aws/README.md,
 # step 6), for the sandbox node group:
 #
-#   eksctl create iamserviceaccount -f deploy/aws/autoscaler.yaml --approve
+# Replace SET-CLUSTER-NAME and SET-AWS-REGION before running:
+#
+#   eksctl create iamserviceaccount -f <your-autoscaler.yaml> --approve
 #
 # The policy is the autoscaler's own recommended one (its AWS README), written
 # out rather than eksctl's `autoScaler` well-known policy, whose actions eksctl
@@ -11,15 +13,15 @@
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:
-  name: tuneloop-k8s
-  region: us-east-1
+  name: SET-CLUSTER-NAME
+  region: SET-AWS-REGION
 iam:
   withOIDC: true
   serviceAccounts:
     - metadata:
         name: cluster-autoscaler
         namespace: kube-system
-      roleName: tuneloop-k8s-cluster-autoscaler
+      roleName: SET-CLUSTER-NAME-cluster-autoscaler
       attachPolicy:
         Version: "2012-10-17"
         Statement:
