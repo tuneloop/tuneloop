@@ -202,6 +202,17 @@ link you pass on by hand, because nothing here sends mail.
 never sent over `http://`, so without it you sign in and land back on the sign-in
 form with nothing to read.
 
+| Also reads | Default | |
+|---|---|---|
+| `PORT` / `HOST` | `4400` / `0.0.0.0` | |
+| `CONTROL_PLANE_ORIGIN` | unset | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
+| `PUBLIC_GATEWAY_URL` | unset | The gateway origin shown in setup snippets, when `TUNELOOP_GATEWAY_URL` is an in-cluster or container-network address |
+| `BLOB_S3_BUCKET` (and `BLOB_S3_PREFIX`) or `ROUTER_BLOB_DIR` | unset | The gateway's blob store, set as the gateway has it. Imported repos are written there and refused with a 503 without one; `router labels` reads it |
+| `ROUTER_BIN` | `router` | The binary the idle pass labels turns with ([docs/artifacts.md](docs/artifacts.md) §13). Without a working one, sessions get no labels and so no review links |
+| `SANDBOX_PROVIDERS` | unset | Sandboxes this deployment offers for task replay: a comma list of `kubernetes` and `docker`; anything else stops the server at boot. Modal is always offered, on an organization's own token ([docs/session-analytics.md](docs/session-analytics.md)) |
+| `SANDBOX_BASE_IMAGE` | ours | The public image sandboxes start from when an organization names none |
+| `LOG_LEVEL` | `info` | |
+
 For frontend work, `pnpm dev` runs the API under `tsx watch` and
 `pnpm --filter @tuneloop/cp-server dev:web` runs Vite with hot reload, proxying
 `/api` to the API.
