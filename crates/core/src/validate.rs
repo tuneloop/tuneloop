@@ -30,8 +30,8 @@
 //!
 //! The gap that leaves is real and worth naming: a control plane that seals
 //! under the wrong key publishes a snapshot this accepts and the gateway then
-//! refuses. `TBD.md` carries it. The control plane can close it on its own side
-//! by opening what it just sealed, which is C2's business.
+//! refuses. The control plane can close it on its own side by opening what it
+//! just sealed, which is C2's business.
 //!
 //! ## One error, not all of them
 //!

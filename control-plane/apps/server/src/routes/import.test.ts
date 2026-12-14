@@ -135,9 +135,9 @@ describe('a whole document', () => {
   })
 
   /**
-   * `TBD.md`: *"Ordering is stored but cannot be changed after creation"* --
-   * a list's order is its fallback sequence, and nothing could set a position
-   * after a row was created. A document has an order, so importing one sets it.
+   * Ordering used to be stored and then fixed at creation -- a list's order is
+   * its fallback sequence, and nothing could set a position after a row was
+   * created. A document has an order, so importing one sets it.
    */
   it('takes its order from the document, for providers and every list', async () => {
     await importDoc(owner, FULL)

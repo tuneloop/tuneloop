@@ -239,7 +239,7 @@ Two things in `control-plane.yaml` cannot be checked from this repository.
 Anyone who can reach `control-int.tuneloop.io` can create an organization. What
 they get is an empty one — no providers, no credentials, no keys, and no query
 in this codebase that reaches across `org_id` — but that is an argument rather
-than a control, and this Ingress is `internet-facing`. `TBD.md` carries it.
+than a control, and this Ingress is `internet-facing`.
 
 ### Switching the Anthropic provider between subscription-only and fallback
 

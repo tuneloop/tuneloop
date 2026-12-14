@@ -12,7 +12,7 @@
 Status: **built and dogfooded against the live provider** — 2026-09-11.
 Steps 1-4 of §8 are done; the `<think>` splitter and a real Claude Code session
 remain. Referenced from
-[PLAN.md](../PLAN.md) §10. The motivating case is in
+[v0-plan.md](v0-plan.md) §10. The motivating case is in
 [opencode-go-provider.md](opencode-go-provider.md) §4.
 
 Fourteen models on the OpenCode Go plan — the whole GLM family, `kimi-k2.7-code`,
@@ -177,7 +177,7 @@ The `signature` on an Anthropic thinking block is not a problem here: the
 upstream never sees it, and OpenCode does not validate signatures (a replayed
 `"abc-123"` was accepted). What must survive is the thinking *text*.
 
-This is the first concrete instance of PLAN.md §10's "reasoning-state affinity"
+This is the first concrete instance of v0-plan.md §10's "reasoning-state affinity"
 seam where getting it wrong is a hard 400 rather than degraded quality.
 
 ---

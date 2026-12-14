@@ -6,7 +6,7 @@ correct them. This is the other half: what the deployed blocks actually recorded
 while serving, which is the only place cluster traffic differs from a replay --
 new models, concurrent subagents, other people's sessions.
 
-Five questions, in the order PLAN.md §9 "Where this stands" asks them:
+Five questions, in the order docs/v0-plan.md §9 "Where this stands" asks them:
 
     mix        the distribution of turn kinds, and the drift alarm -- several
                harness classes match on strings the client owns, so a client

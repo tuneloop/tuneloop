@@ -10,9 +10,9 @@
 > wire, Gemini's, and Antigravity's lineage arrived in #292 and #293. The code
 > is authoritative.
 
-Sources: [PLAN.md](../PLAN.md) §9 M3, `~/projects/newCo-X/docs/smart_router_brief.md`,
+Sources: [v0-plan.md](v0-plan.md) §9 M3, `~/projects/newCo-X/docs/smart_router_brief.md`,
 `smart_router_routing_logic.md`, `smart_router_launch_post_v2.md`. This document
-is the design for the step PLAN.md's shipping order calls 3, 4 and 5; the three
+is the design for the step v0-plan.md's shipping order calls 3, 4 and 5; the three
 building blocks it depends on are built, deployed and measured in shadow.
 
 > **Tiers are superseded** by [tierless-routing.md](tierless-routing.md)
@@ -59,9 +59,9 @@ an L1 cache in front of Redis, `predicted_complexity` and `domain`.
 > in [tierless-routing.md § The decision](tierless-routing.md#the-decision).
 
 Two specs disagree and this resolves them. The brief's routing logic holds on a
-warm downgrade except across `plan → implement`; PLAN.md §3 replaces the hold
+warm downgrade except across `plan → implement`; v0-plan.md §3 replaces the hold
 with expected-value arithmetic, which is where its 33% replayed saving comes
-from. **We build PLAN.md's version.** Escalation is never cost-gated — that is
+from. **We build v0-plan.md's version.** Escalation is never cost-gated — that is
 the product's quality claim — so EV governs the downgrade branch only.
 
 Per request arriving on `tuneloop-auto`:
@@ -130,7 +130,7 @@ bias the whole ladder has; they only look contradictory written side by side.
 
 ### The arithmetic
 
-From PLAN.md §3, with three corrections — see below:
+From v0-plan.md §3, with three corrections — see below:
 
 ```
 prefix = read₀ + write₀
@@ -178,7 +178,7 @@ floor errs toward holding, which is this ladder's bias everywhere else.
 provider actually reported, not an estimate, and replayed against the next
 turn's usage it lands within a median 0%.
 
-**The correction: PLAN.md charged the whole prefix at the target's write rate,
+**The correction: v0-plan.md charged the whole prefix at the target's write rate,
 always.** That is the assumption §3 below says not to make — warmth is a
 question about a model, not about a conversation — and for two years of this
 document §2 and §3 disagreed about it in writing while the code followed §2.
@@ -197,11 +197,11 @@ direction. `requests.target_prefix_tokens` (migration 016) records the clamped
 figure, not the raw probe, so the clamp is auditable in the one place it matters.
 
 **The horizon is API calls, not user turns**, and getting that wrong once
-inverted PLAN.md's entire conclusion. Counted in user turns the same horizon
+inverted v0-plan.md's entire conclusion. Counted in user turns the same horizon
 reads median 0. Seed `N` from config, refresh it on a timer from capture, and
 fall back to the measured median.
 
-Note the cluster's horizon is **median 3** against the corpus's 6. PLAN.md's
+Note the cluster's horizon is **median 3** against the corpus's 6. v0-plan.md's
 33% figure assumes the longer one, so **the EV replay is re-run against cluster
 horizons before that number is quoted anywhere** — fewer switches are
 EV-positive over a shorter horizon.
@@ -264,7 +264,7 @@ to get classified routing.
 One function, one test per harness — `lineage.rs`. Today's `agent_id`
 (`capture.rs:160`, `record.rs:578`) is the raw Claude Code header and is **null
 on every Codex row**, so a key built on it would collapse a Codex parent and all
-its subagents into one pin — in a session where PLAN.md records 29 of 32
+its subagents into one pin — in a session where v0-plan.md records 29 of 32
 requests as subagent traffic. Populating it for Codex is an improvement, not a
 break, but historical rows will not match and a query spanning the change has to
 know that.
@@ -408,9 +408,9 @@ the incumbent — the two sections contradicted each other in writing, and the
 code followed §2. Both now say the same thing; see §2's arithmetic for what the
 omission cost and which direction it erred in.
 
-### Why not in-process, and one correction to PLAN.md
+### Why not in-process, and one correction to v0-plan.md
 
-PLAN.md's replica row says a session landing on a pod that did not serve its
+v0-plan.md's replica row says a session landing on a pod that did not serve its
 previous turn *"reads cold: a systematic undercount, in the safe direction."*
 That is true in shadow and **false once routing is live.** Cold means *switching
 is free*: the algorithm applies the target tier and unlocks cross-family
@@ -890,7 +890,7 @@ value would do.
 - Models are **gateway model ids**, resolved through the registry, so credential,
   region, transport and price list are decided in one place.
 - **`effort:` is rejected at load, not accepted and ignored.** §10 explains the
-  punt; a field that parses and does nothing is the exact failure PLAN.md cites
+  punt; a field that parses and does nothing is the exact failure v0-plan.md cites
   against the Go router's `NormalizationNotes`.
 - **Every tier model is resolved at startup**, failing there rather than on the
   first request. `classifier.model` sets the precedent (`cli/main.rs:891`) — and
@@ -1077,7 +1077,7 @@ returns `Cold` and the algorithm takes `apply(target)` with **no EV arithmetic
 at all**. There is nothing to rebuild, so the switch is free. A spawn is the one
 moment where a routing decision costs nothing but the classifier call.
 
-And it is where the money is. PLAN.md puts subagents at 47% of captured bytes,
+And it is where the money is. v0-plan.md puts subagents at 47% of captured bytes,
 387 of 942 requests, and one Codex session where 91% of spend was a subagent's.
 Inheriting the parent's tier means a developer who asks for a plan (→ t3) runs
 every subsequent exploration subagent at t3 — which is exactly the "82% of tokens
@@ -1090,7 +1090,7 @@ cheaper per spawn and forfeits the largest single saving available.
 ### What is left, and it is calibration rather than design
 
 The classifier prompt was written for developer asks and benchmarked on them; a
-subagent's prompt is written by the parent model. PLAN.md notes ~30% of
+subagent's prompt is written by the parent model. v0-plan.md notes ~30% of
 classified asks are already agent-to-agent machinery, and the resynced prompt
 sends "machinery with no work in flight" to `other`. If spawns come back
 overwhelmingly `other`, classification still happens — it just yields a constant,
@@ -1125,7 +1125,7 @@ group by 1;
 | | why, and what it costs |
 |---|---|
 | **Effort as part of a tier** | The brief's t3/t4 are one model at `high` and `max`, so punting collapses them. Effort passes through as the client sent it, consistent with §2's "client's parameters are used as given". Its own design pass after routing lands: effort is part of the cache key, so applying it at a seam and not on continuations misses cache on every one — silent, and 5-10x. It is also not a splice — `reasoning.effort` and `thinking.budget_tokens` are usually *absent* rather than present, so inserting one means a real parse and reserialize on every `auto` request, and on Anthropic it interacts with `max_tokens`. |
-| **Reasoning-state affinity / safe switch points** | At a user seam the previous assistant turn's thinking blocks are in history carrying signatures only the issuer verifies. PLAN.md §10 calls for "a notion of a safe switch point" and none exists. Whether Opus→Sonnet within one provider preserves validity — and whether `claude-opus-5` and `bedrock-claude-opus-5` are one family or two — is checkable against captures, because we hold both sides. Do that before the algorithm's `family` concept gets a definition by default. |
+| **Reasoning-state affinity / safe switch points** | At a user seam the previous assistant turn's thinking blocks are in history carrying signatures only the issuer verifies. v0-plan.md §10 calls for "a notion of a safe switch point" and none exists. Whether Opus→Sonnet within one provider preserves validity — and whether `claude-opus-5` and `bedrock-claude-opus-5` are one family or two — is checkable against captures, because we hold both sides. Do that before the algorithm's `family` concept gets a definition by default. |
 | **An L1 cache in front of Redis** | Makes the common case free and turns a Redis outage into today's per-pod behaviour instead of every in-flight conversation switching models mid-turn. Revisit once Redis latency through the gateway is measured rather than assumed. |
 | **A permanent holdout arm** | The counterfactual inverts at go-live: shadow knows what it would have done, live knows only what it did. A holdout fraction is the only way the savings figure stays measured rather than modelled. Deferred, which means the number after go-live is an estimate and should be described as one. |
 | ~~**`predicted_complexity`**~~ | **Landed in R6.** The classifier emits it alongside `task_type` from one tool call, `Match` reads on it, and precedence became true narrowest-wins to accommodate a dimension that co-occurs with `task_type`. The re-benchmark was skipped deliberately: the prompt is ported from `classify-turns.ts` rather than written, so agreement with the offline processor is the check. No shipped rule reads it yet. |
@@ -1490,7 +1490,7 @@ dropped entirely. The fourth is the one worth recording. The script's original
 on — so it passed under a mutation that removed the guard, and tested nothing
 about it. The fix was a security-monitor step: an own-lineage harness call is
 the only class that reaches the decision branch and still must not classify.
-This is PLAN.md §1a's lesson arriving again — check that a matcher can ever see
+This is v0-plan.md §1a's lesson arriving again — check that a matcher can ever see
 what it claims to test.
 
 Four things the milestone turned up that the design did not say:
@@ -1573,7 +1573,7 @@ the one this paragraph was describing.
 
 *Exit*: the EV replay re-run on **cluster** horizons, and the savings figure
 computed from real counterfactuals rather than the corpus's 33%. Also the thing
-PLAN.md flags as missing and still is: nothing in a response says "this was a
+v0-plan.md flags as missing and still is: nothing in a response says "this was a
 debug turn", so `task_type` has no ground truth. A hand-labelled sample taken
 *before* any prompt tuning, or agreement with `classify-turns.ts` on shared
 sessions, is what turns a well-formed distribution into a validated one — and
@@ -1591,7 +1591,7 @@ What *is* established is the arithmetic (unit-tested against the formula worked
 by hand, and against the monotonicity the hysteresis argument rests on) and the
 end-to-end behaviour (asserted both ways in `scripts/routing-check.py`). What is
 not established is what either is worth on real traffic. **Nothing should quote
-a savings number until that replay runs**, and PLAN.md's 33% in particular
+a savings number until that replay runs**, and v0-plan.md's 33% in particular
 remains a corpus-horizon figure that §2 already required re-running.
 
 **Met in mechanism, and the exit criterion R4 wrote can fail.** R3's could not,

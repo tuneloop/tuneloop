@@ -1,15 +1,15 @@
 /**
  * Two migration runners, one database.
  *
- * `TBD.md` opened this as a known hazard when R2 put `organizations` in the
- * gateway's ledger while `docs/control-plane.md` also listed it under C0.
+ * This was a known hazard once R2 put `organizations` in the gateway's ledger
+ * while `docs/control-plane.md` also listed it under C0.
  * The rule taken was ownership by reader, and the two constraints it implies
  * are asserted here rather than left to a deployment to discover: **the
  * control plane must not create `organizations`**, and **its ledger must not
  * be `schema_migrations`**.
  *
- * The second one is worth stating precisely, because `TBD.md` guessed at the
- * mechanism and guessed wrong. The two runners would not collide on a key --
+ * The second one is worth stating precisely, because the first guess at the
+ * mechanism was wrong. The two runners would not collide on a key --
  * the gateway records a bare stem (`001_init`) and this one records a filename
  * (`001_users.sql`), so they would coexist in one table by accident. What
  * actually breaks is the *shape*: the gateway's ledger is

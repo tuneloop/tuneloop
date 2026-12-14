@@ -45,11 +45,12 @@ alter table requests add column if not exists classifier_model text;
 
 -- What asking cost, priced through the same table as everything else.
 --
--- PLAN.md §3 says the published savings figure should net out escalation cost.
--- The classifier is the same kind of charge and is easier to forget, because
--- it does not appear as a request row anywhere -- the worker calls Bedrock
--- directly, off the inbound path, so these calls are invisible to `router
--- stats`. Recording it here is the only place the net figure can come from.
+-- docs/v0-plan.md §3 says the published savings figure should net out
+-- escalation cost. The classifier is the same kind of charge and is easier to
+-- forget, because it does not appear as a request row anywhere -- the worker
+-- calls Bedrock directly, off the inbound path, so these calls are invisible to
+-- `router stats`. Recording it here is the only place the net figure can come
+-- from.
 alter table requests add column if not exists classifier_cost_usd double precision;
 alter table requests add column if not exists classifier_input_tokens bigint;
 alter table requests add column if not exists classifier_output_tokens bigint;

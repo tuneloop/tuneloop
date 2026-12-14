@@ -1,6 +1,18 @@
 # Tuneloop Router — V0 Plan
 
-Sources: `~/projects/newCo-X/docs/smart_router_brief.md`, `smart_router_launch_post_v2.md`, `~/projects/tuneloop-enterprise` (pricing table, conventions), and [docs/litellm-notes.md](docs/litellm-notes.md) — a deep read of LiteLLM as prior art. Read that second document alongside this one; most decisions below cite it.
+> **Design record, not kept current** (2026-12-14). This was `PLAN.md` at the
+> repo root, and its status section stops at 2026-09-13. M0–M2 were built, and
+> M3's routing decision went on in [auto-routing.md](auto-routing.md) and
+> [tier-fallback.md](tier-fallback.md). Most of what §1 leaves out of scope has
+> since been built: routing rules and `model: auto`, multi-tenancy and a web
+> control plane ([control-plane.md](control-plane.md)). The configuration file
+> in §4 is gone: the gateway reads a published snapshot from Postgres, and
+> providers list their models through the catalog rather than by glob
+> ([provider-types-and-catalog.md](provider-types-and-catalog.md)). §2's reasons
+> for Rust, for Bedrock only as an upstream and for forwarding bytes as they
+> came still hold. The code is authoritative.
+
+Sources: the product brief and launch post, `tuneloop-enterprise` (pricing table, conventions), and [litellm-notes.md](litellm-notes.md) — a deep read of LiteLLM as prior art. Read that last one alongside this one; most decisions below cite it.
 
 ## 1. What V0 is
 
@@ -156,7 +168,7 @@ quoted anywhere.
 | Shadow table across replicas | **not needed yet** — the table is in-memory per process, and `gateway.yaml` is `replicas: 1`. At two or more, a session landing on a pod that did not serve its previous turn reads cold: a systematic undercount, in the safe direction. Decide before scaling, not before |
 | Shadow table on the request path | **open, and now the top of the list** — it lives in the writer, where a `&mut` needs no lock and where completion-order scoring produces the 13 false warms above. A request-path probe reads in arrival order and observes at `message_start`, so the inversion becomes unrepresentable rather than fixed. Costs a lock and a `model: auto` gate on the parse (§5 rule 1) |
 | M3 — session correlation with the enterprise store, eval export | not started |
-| OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) |
+| OpenCode Go as a provider; `optional:` providers; notional pricing for subscription turns | **provider entry, per-provider pricing and the cost-basis column done**, not yet dogfooded; `count_tokens` and per-developer credentials deferred — [docs/opencode-go-provider.md](opencode-go-provider.md) |
 
 A non-streaming request from an Anthropic client to a converted model — Claude
 Code's fallback when a stream fails — is answered by asking the upstream to
@@ -331,7 +343,7 @@ expectation the UI then has to contradict.
 plan rather than metered credit changes what `cost_usd` means, forces a
 per-provider price matrix in place of one vendor per wire, and makes a credential
 a function of principal as well as provider. Worked through for the first such
-provider in [docs/opencode-go-provider.md](docs/opencode-go-provider.md).
+provider in [docs/opencode-go-provider.md](opencode-go-provider.md).
 
 ## 5. The hot path
 
@@ -1352,13 +1364,13 @@ the launch post says.
 | Client-side retries | Codex ships `stream_max_retries = 5` and `request_max_retries = 4`, so one logical turn can arrive as several requests. Until they can be told apart, record counts, cost totals and eval datasets all over-count. Measure before choosing a signal. |
 | Eval datasets | `requests` + blobs already are the dataset; the export is a query. |
 | Full AWS credential chain | Behind `CredentialProvider`. Profile, SSO, IMDS, ECS task role and STS assume-role become an added impl. |
-| Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. **Revised:** a subscription turn now records a *notional* dollar cost at list price rather than no price at all, with a separate column stating the cost basis — subscription credits burn against published per-model rates, so the number is meaningful. Quota utilization stays a distinct, provider-shaped field. [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §5. |
+| Quota fields for subscription traffic | Header shapes for both credential modes are recorded in §7. **Revised:** a subscription turn now records a *notional* dollar cost at list price rather than no price at all, with a separate column stating the cost basis — subscription credits burn against published per-model rates, so the number is meaningful. Quota utilization stays a distinct, provider-shaped field. [docs/opencode-go-provider.md](opencode-go-provider.md) §5. |
 | Vertex as an upstream | Structurally the same problem as Bedrock — OAuth instead of SigV4, and `rawPredict` instead of InvokeModel. Whatever M1 learns should generalise. |
-| `count_tokens` on a provider that does not serve it | A provider capability, not a transport property — today's check keys on `Transport`. Deliberately left degraded until captures say what breaking it actually costs an agent. [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §3. |
-| ~~Per-provider price matrix~~ | **Resolved.** A provider names its own list with `price_list:`, defaulting to the wire's when unset; carried on `Resolved` and keyed by list plus *upstream* model id, so the same model from three hosts prices three ways. `Wire::price_list()` survives only as that default. Remaining: DeepSeek carries its Off-Peak rate because a time dimension would change the schema shared with `tuneloop-enterprise` — [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §4. |
-| Per-principal provider credentials | `CredentialProvider` again, from the other direction: a credential as a function of principal *and* provider rather than a static env lookup. Pooling one subscription across developers burns one set of limits, so this gates offering a subscription provider to more than one person. Three shapes and the security tradeoff in [docs/opencode-go-provider.md](docs/opencode-go-provider.md) §2. |
+| `count_tokens` on a provider that does not serve it | A provider capability, not a transport property — today's check keys on `Transport`. Deliberately left degraded until captures say what breaking it actually costs an agent. [docs/opencode-go-provider.md](opencode-go-provider.md) §3. |
+| ~~Per-provider price matrix~~ | **Resolved.** A provider names its own list with `price_list:`, defaulting to the wire's when unset; carried on `Resolved` and keyed by list plus *upstream* model id, so the same model from three hosts prices three ways. `Wire::price_list()` survives only as that default. Remaining: DeepSeek carries its Off-Peak rate because a time dimension would change the schema shared with `tuneloop-enterprise` — [docs/opencode-go-provider.md](opencode-go-provider.md) §4. |
+| Per-principal provider credentials | `CredentialProvider` again, from the other direction: a credential as a function of principal *and* provider rather than a static env lookup. Pooling one subscription across developers burns one set of limits, so this gates offering a subscription provider to more than one person. Three shapes and the security tradeoff in [docs/opencode-go-provider.md](opencode-go-provider.md) §2. |
 | ~~Prompt caching across a conversion~~ | **Resolved.** A Responses client carries no `cache_control` — OpenAI caches on its own — so a converted Anthropic request arrived marked nowhere and cached nothing, with no error and a faithfully-recorded larger bill. Two breakpoints are now injected into spare capacity: end of system, end of conversation. Client breakpoints are counted first and never rewritten, because exceeding Anthropic's four is a 400. Keyed on the Anthropic *target*, so a future converter into that format inherits it. |
-| ~~Reasoning effort and tool choice across a conversion~~ | **Resolved.** Both were dropped in every direction. A dropped effort hands the upstream its own default; a dropped `tool_choice` turns a forced call optional. One normalised ladder, clamped per vocabulary — [docs/chat-completions-adapter.md](docs/chat-completions-adapter.md) §3. |
+| ~~Reasoning effort and tool choice across a conversion~~ | **Resolved.** Both were dropped in every direction. A dropped effort hands the upstream its own default; a dropped `tool_choice` turns a forced call optional. One normalised ladder, clamped per vocabulary — [docs/chat-completions-adapter.md](chat-completions-adapter.md) §3. |
 | Redaction, multi-tenancy, budgets, dashboard | Untouched. Capture stays local-only until redaction exists. |
 
 ## 11. Risks

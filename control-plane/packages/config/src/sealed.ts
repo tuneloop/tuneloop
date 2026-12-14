@@ -359,12 +359,12 @@ export function openCredential(key: MasterKey, orgId: string, credential: Sealed
  * Seal, then open what was just sealed, and refuse a credential that does not
  * come back.
  *
- * `TBD.md` asks for exactly this, and it is worth being precise about what it
- * catches and what it does not. It **cannot** tell that this deployment holds a
- * different key from the gateway's -- both sides would round-trip under their
- * own. What it catches is this module disagreeing with itself: a nonce reused,
- * a tag misplaced, a key of the wrong length that slipped past parsing. Cheap,
- * and it fails at the form rather than in a snapshot thirty seconds later.
+ * It is worth being precise about what this catches and what it does not. It
+ * **cannot** tell that this deployment holds a different key from the
+ * gateway's -- both sides would round-trip under their own. What it catches
+ * is this module disagreeing with itself: a nonce reused, a tag misplaced, a
+ * key of the wrong length that slipped past parsing. Cheap, and it fails at
+ * the form rather than in a snapshot thirty seconds later.
  *
  * The comparison is constant-time out of habit rather than need -- both sides
  * are material this process already holds -- because the alternative is a
