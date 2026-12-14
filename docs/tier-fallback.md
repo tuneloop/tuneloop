@@ -9,7 +9,7 @@
 > authoritative.
 
 Sources: [auto-routing.md](auto-routing.md) §8, §10, §13, [v0-plan.md](v0-plan.md)
-§5 rule 6 and §10, `~/projects/newCo-X/docs/smart_router_launch_post_v2.md`.
+§5 rule 6 and §10.
 It was written as the design, before any of it was built. It assumes
 auto-routing.md's R5 (rules + EV) and R6 (turn shadow off) are done, and picks
 up as R7.

@@ -1,11 +1,8 @@
 # Session analytics in the router
 
-Bringing the parts of `~/projects/tuneloop-enterprise` that matter into this
-repo, with the gateway's capture as the way session content arrives. A
-one-time import of a developer's existing sessions is the one other way in
-(§2). Background, measurements and the reasoning behind each decision are in
-`~/projects/newCo-X/docs/oss_plan.md` and the discussion of 2026-10-22. This
-document is the plan of record.
+Bringing session analytics into this repo, with the gateway's capture as the
+way session content arrives. A one-time import of a developer's existing
+sessions is the one other way in (§2). This document is the plan of record.
 
 Status (2026-12-11):
 - **Built:** E0; E2; E3's Sessions tab, with the block partition but without

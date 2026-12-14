@@ -50,11 +50,10 @@ stops a stranger at the first step.
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
      history.
-   - The private codebase that much of the analysis and import code was ported
-     from: `~/projects/tuneloop-enterprise` and `newCo-X` in docs, and the
-     `enterprise/` folders in `control-plane/packages/analysis` and `import`.
-     `control-plane/scripts/import-drift.ts` diffs against that checkout, and
-     `scripts/classifier-replay.py` sources its `.env`.
+   - Historical references to the internal codebase that much of the analysis
+     and import code was ported from (`enterprise/` folders in
+     `control-plane/packages/analysis` and `import`, and historical design
+     records in `docs/`).
 
 ### What blocks another organization
 
@@ -314,11 +313,8 @@ Paths are under `control-plane/`; `web/` is `apps/server/src/web/`.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| `classifier-replay.py --prod` runs psql in our cluster's Postgres pod and reads our bucket with our admin profile. Its usage sources a `.env` from the private codebase. | `scripts/classifier-replay.py` | env | blocks `--prod` (the local mode works) | `--bucket`, `--profile`, the default AWS chain |
-| `live-smoke.py` sources a `.env` from another private path, fixes Bedrock to `us-east-1`, names our Azure test deployment, and lists the models our accounts reach. | `scripts/live-smoke.py` | env | quality | `--region`; names from the environment; lists as examples |
 | `routing-replay.py` and `show-body.py` read bodies only from `./blobs`, never S3, so against a cluster every body is missing. | `scripts/routing-replay.py`; `scripts/show-body.py` | env | quality | Read through `router` or `BLOB_S3_BUCKET` |
-| `shadow-report.py` prints our corpus's monitor share as the baseline, and `--since` defaults to our first shadow day. | `scripts/shadow-report.py` | data | tuning | The baseline from the window; 30 days |
-| The AWS guide uses our values throughout (it does say to change them), plus macOS-only tooling notes. Design records give our host and AWS profile as instructions, and cite our prod measurements and the private codebase. | `deploy/aws/README.md`; `docs/control-plane.md`; `docs/statusline.md`; `deploy/codex-models.py` | env | quality in the guide; cosmetic in records | Variables set once at the top; generic hosts |
+| Design records cite our prod measurements and earlier internal docs. | `docs/control-plane.md`; `docs/statusline.md` | env | cosmetic | Generic examples |
 | There's no docs index. README points at three docs, and `docs/` mixes living docs, frozen design records and `*-ux` PR records. | `README.md`; `docs/` | env | quality | A `docs/README.md` listing each doc and its tier |
 
 ## Thresholds tuned on our data
