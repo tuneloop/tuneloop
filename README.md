@@ -10,7 +10,7 @@ Two processes over one Postgres:
 | **control plane** | The web app. Organizations, people, providers, credentials, models, routing and gateway keys — all rows, so onboarding is a form rather than a redeploy. TypeScript. | `control-plane/` |
 | `router` | The CLI: read what was captured, migrate, publish a configuration from a file, mint keys, run the classifier. | `crates/cli/` |
 
-The gateway reads a **published snapshot** from Postgres and never a file; the control plane compiles one from its rows and asks the gateway to validate it before writing. `docs/control-plane.md` is the design, `TBD.md` is the ledger of what is deliberately not done, and `deploy/README.md` is the cluster.
+The gateway reads a **published snapshot** from Postgres and never a file; the control plane compiles one from its rows and asks the gateway to validate it before writing. `docs/control-plane.md` is the design and `deploy/README.md` is the cluster.
 
 ## Running the whole thing locally
 
@@ -155,7 +155,7 @@ provider credentials and it derives the bearer the gateway's validator expects,
 so two processes holding different keys fail at the first configuration edit
 with a sentence saying exactly that — not at the first request. Save it: it is
 the only thing that opens credentials already in the database, and there is no
-second key slot to rotate through (`TBD.md`).
+second key slot to rotate through.
 
 #### 2. Migrations, gateway first
 

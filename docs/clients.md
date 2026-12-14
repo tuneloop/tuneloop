@@ -6,7 +6,8 @@ does with it. Configuration is in [deploy/CONNECT.md](../deploy/CONNECT.md).
 Supported: Claude Code, Codex, opencode, pi, and Google Antigravity (`agy` CLI,
 Antigravity IDE, and Antigravity 2.0), on the Anthropic Messages, OpenAI
 Responses, and Google GenAI (`v1beta`) APIs. Chat completions from a client is
-not supported, and Hermes is not yet (TBD.md, Clients).
+not supported, and Hermes is not yet: it sends no session id to a
+custom endpoint.
 
 ## 1. Formats
 

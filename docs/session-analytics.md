@@ -642,7 +642,7 @@ How it differs from the plan below:
       GitHub owner opens it with no account here and registers the App for
       the organization. After installing they land on a public page; nothing
       is recorded without a session.
-    - Not built: entering an App by hand (`TBD.md`).
+    - Not built: entering an App by hand.
 
 ### E5 — The replay driver, as a shared engine
 
@@ -1052,7 +1052,7 @@ Still open on 2026-12-11: 2, 6, 7 and 8.
 1. ~~**Where decoding happens.**~~ Decided 2026-10-26: a Rust worker writes the
    complete `Session` (E2).
 2. **Raw body retention.** Bodies grow with the square of session length and
-   are ~94% of stored bytes, with no retention policy today (`PLAN.md`). Once
+   are ~94% of stored bytes, with no retention policy today (`v0-plan.md` §7). Once
    sessions are rebuilt, keep the rebuilt form and expire raw bodies after N
    days?
 3. ~~**Untracked files in the start context.**~~ Moot since 2026-12-11: E1,

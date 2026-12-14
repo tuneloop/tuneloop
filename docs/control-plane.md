@@ -1433,6 +1433,9 @@ the table. The per-org claim and requeue are unchanged.
 
 ## Track in `TBD.md` from day one
 
+*`TBD.md` was deleted on 2026-12-14 as out of date. `git show 16351b3:TBD.md` reads its last
+version.*
+
 - CSRF rests on `SameSite=Lax` alone in the borrowed pattern — add a token or Origin check.
 - Key **expiry** is exact (checked in-process) but **revocation** still has up to 30s of lag, inherited
   and documented. Decide whether that asymmetry is acceptable.

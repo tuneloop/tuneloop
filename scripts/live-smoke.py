@@ -122,7 +122,7 @@ PROVIDERS = {
         # /openai: GPT and the open models as global profiles over Responses,
         # and MiniMax, in-region only, over chat completions.
         # gpt-5.5 rather than 5.4: Bedrock's streaming Responses for gpt-5.4
-        # stalls after `response.created` (TBD.md).
+        # stalls after `response.created`.
         "models": [
             "claude-haiku-4-5",
             "claude-fable-5-2",

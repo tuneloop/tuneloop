@@ -75,12 +75,12 @@ update requests
 --
 -- It was the raw `x-claude-code-agent-id` header: correct for Claude Code and
 -- **null on every Codex row**, so a key built on it would collapse a Codex
--- parent and all its subagents into one pin -- in a session where PLAN.md
--- records 29 of 32 requests as subagent traffic. From here it is the derived
--- lineage id: Claude Code's header as before, and on Codex the `thread_id` out
--- of `x-codex-turn-metadata`, null when that equals the session (the main
--- thread) so the "null means the developer's own thread" convention holds on
--- both wires.
+-- parent and all its subagents into one pin -- in a session where
+-- docs/v0-plan.md records 29 of 32 requests as subagent traffic. From here it
+-- is the derived lineage id: Claude Code's header as before, and on Codex the
+-- `thread_id` out of `x-codex-turn-metadata`, null when that equals the session
+-- (the main thread) so the "null means the developer's own thread" convention
+-- holds on both wires.
 --
 -- Deliberately not `thread_id`'s cousin `agent_name`, which the design
 -- document originally called for: the corpus shows it is a path naming a

@@ -287,7 +287,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * key this deployment holds.
    *
    * **This is the check the validator structurally cannot do**, and it closes
-   * the gap `docs/control-plane.md` and `TBD.md` both name.
+   * the gap `docs/control-plane.md` names.
    * `/internal/config/validate` substitutes a placeholder for every sealed blob
    * (`config::structural_opener`), which is what makes it stateless -- whether a
    * blob decrypts is a property of a *key*, not of a document. The control plane

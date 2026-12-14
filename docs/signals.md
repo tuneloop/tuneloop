@@ -453,7 +453,7 @@ query. Two purpose-built partial indexes exist for the same reason —
 `requests_task_type` (007), "the distribution query, which is the thing this
 column set exists to answer", and `requests_predicted_complexity` (013), which
 carries `task_type` as a second key because "the interesting table is the two
-crossed". `TBD.md` has a `GROUP BY task_type` cut queued for the usage screen.
+crossed". A `GROUP BY task_type` cut for the usage screen was planned on them too.
 All of that has to be rebuilt against jsonb, and the history has to be
 backfilled before the columns can go.
 

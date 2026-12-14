@@ -11,7 +11,7 @@
 
 Status: **§1, §4 and §5 built** (2026-09-11); `count_tokens` and per-developer
 credentials deferred with reasons below. Not yet dogfooded through a real
-session, which is the one remaining step that needs live traffic. Referenced from [PLAN.md](../PLAN.md)
+session, which is the one remaining step that needs live traffic. Referenced from [v0-plan.md](v0-plan.md)
 §4. Findings below marked *verified* were checked against the live endpoint; the
 probing was deliberately minimal, because Go's terms expect coding-agent traffic
 and hand-rolled request loops are what they discourage. Validate the rest by
@@ -25,7 +25,7 @@ Messages, OpenAI chat-completions and Responses at three paths under one host.
 It is the first provider we configure that is neither metered API credit nor a
 first-party subscription, and that is what makes it interesting: it forces the
 per-provider price matrix, a cost basis for subscription turns, and per-principal
-credentials, each of which PLAN.md holds open as a seam.
+credentials, each of which v0-plan.md holds open as a seam.
 
 ---
 
@@ -196,7 +196,7 @@ facts about the provider rather than about how we reach it.
 
 `Wire::price_list()` returning one vendor name per wire is the stand-in that
 breaks here: DeepSeek Flash at $0.14/$0.28 per Mtok would be priced at Claude
-rates. PLAN.md already names z.ai as the case that breaks it; OpenCode makes it
+rates. v0-plan.md already names z.ai as the case that breaks it; OpenCode makes it
 real.
 
 **Built.** A provider now names its own list with `price_list:`, defaulting to

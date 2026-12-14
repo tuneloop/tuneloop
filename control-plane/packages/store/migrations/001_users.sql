@@ -21,7 +21,7 @@ create table if not exists users (
     -- address would make "which account is this" unanswerable without also
     -- asking for an organization at the login form. The cost is real and
     -- stated rather than hidden: one person cannot hold accounts in two
-    -- organizations on one address. `TBD.md` carries it.
+    -- organizations on one address.
     email         text        not null unique,
     -- Null until the account is claimed. A `pending` row has been invited and
     -- has no password yet; `verifyPassword` returns false for a null hash

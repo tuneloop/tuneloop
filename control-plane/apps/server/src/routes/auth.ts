@@ -13,8 +13,8 @@
  * Signup is open, and on a self-hosted box that means a stranger who can reach
  * the port can create an organization of their own. What they get is an empty
  * one: no providers, no credentials, no keys, and no query in this codebase
- * that can reach across `org_id`. `TBD.md` carries it, because "empty and
- * isolated" is an argument and not a control.
+ * that can reach across `org_id`. "Empty and isolated" is an argument, though,
+ * and not a control.
  */
 import type { FastifyInstance } from 'fastify'
 import { z } from 'zod'

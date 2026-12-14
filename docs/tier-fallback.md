@@ -8,7 +8,7 @@
 > `CacheScope::SELF_HOSTED`, and `first_servable` is `pick_among`. The code is
 > authoritative.
 
-Sources: [auto-routing.md](auto-routing.md) §8, §10, §13, [PLAN.md](../PLAN.md)
+Sources: [auto-routing.md](auto-routing.md) §8, §10, §13, [v0-plan.md](v0-plan.md)
 §5 rule 6 and §10, `~/projects/newCo-X/docs/smart_router_launch_post_v2.md`.
 It was written as the design, before any of it was built. It assumes
 auto-routing.md's R5 (rules + EV) and R6 (turn shadow off) are done, and picks
@@ -117,7 +117,7 @@ via `carries_a_decision` at `shadow.rs:303-307`.
 `forward.rs:107-123` splits the response into `Relay::Stream` (live `Incoming`,
 committed) and `Relay::Failed` (fully drained `Bytes`, nothing written to the
 client). Only the second is retryable, plus the `Err(ForwardError::Unreachable)`
-arm. This matches PLAN.md:343 rule 6 and costs almost nothing, because a 429 or
+arm. This matches v0-plan.md §5 rule 6 and costs almost nothing, because a 429 or
 503 arrives before the first byte by definition.
 
 Worth knowing: a mid-stream error is currently recorded as a **success** —

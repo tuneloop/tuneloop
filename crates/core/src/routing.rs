@@ -43,7 +43,7 @@
 //! list that cannot say so collapses them — and the design document punts that
 //! deliberately (§10: effort is part of the cache key, so applying it at a seam
 //! and not on continuations misses cache on every continuation, silently, at
-//! 5-10x). The failure to avoid is the one PLAN.md names against the Go
+//! 5-10x). The failure to avoid is the one docs/v0-plan.md names against the Go
 //! router's `NormalizationNotes`: a field that parses and does nothing. A list
 //! entry is a bare model id, so there is nowhere to write one, and an object
 //! entry fails to parse.
@@ -85,8 +85,9 @@ pub struct Routing {
     /// capture.
     ///
     /// **API calls, not user turns**, and getting that wrong once inverted
-    /// PLAN.md's entire conclusion: counted in user turns the same horizon
-    /// reads a median of 0, and an EV that multiplies by zero never moves.
+    /// docs/v0-plan.md's entire conclusion: counted in user turns the same
+    /// horizon reads a median of 0, and an EV that multiplies by zero never
+    /// moves.
     #[serde(default = "default_horizon_calls")]
     pub horizon_calls: u32,
     /// What one call in that horizon is expected to *emit*.
@@ -194,9 +195,9 @@ pub struct Routing {
 
 /// The seed for [`Routing::horizon_calls`], and the number the cluster
 /// actually measures: a median of 3 API calls per decision, against the replay
-/// corpus's 6. PLAN.md's 33% saving assumes the longer horizon, which is why
-/// §2 requires the EV replay to be re-run on cluster horizons before that
-/// figure is quoted anywhere.
+/// corpus's 6. docs/v0-plan.md's 33% saving assumes the longer horizon, which
+/// is why §2 requires the EV replay to be re-run on cluster horizons before
+/// that figure is quoted anywhere.
 fn default_horizon_calls() -> u32 {
     3
 }
@@ -5255,9 +5256,10 @@ rules:
     /// **only the horizon changes**.
     ///
     /// That is §2's sharpest claim made testable: *"the horizon is API calls,
-    /// not user turns, and getting that wrong once inverted PLAN.md's entire
-    /// conclusion."* Over one call the 100k-token rebuild is not worth it; over
-    /// twenty it plainly is, and nothing else about the turn is different.
+    /// not user turns, and getting that wrong once inverted docs/v0-plan.md's
+    /// entire conclusion."* Over one call the 100k-token rebuild is not worth
+    /// it; over twenty it plainly is, and nothing else about the turn is
+    /// different.
     #[test]
     fn the_horizon_decides_whether_a_downgrade_is_worth_it() {
         let short = routing(&format!("{LISTS}\nhorizon_calls: 1"));

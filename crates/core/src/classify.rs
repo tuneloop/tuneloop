@@ -1,10 +1,11 @@
 //! What kind of work a turn is asking for.
 //!
-//! Two fields, `task_type` and `predicted_complexity`, from one call — PLAN.md
-//! §4's "classify all three fields, route on one", one field short. `steering`
-//! is still not taken: unlike complexity it would reach *into* §3's algorithm
-//! rather than widening the config, because a turn that corrects the agent is an
-//! escalation signal and escalation is `arbitrate`'s business, not a rule's.
+//! Two fields, `task_type` and `predicted_complexity`, from one call —
+//! docs/v0-plan.md §4's "classify all three fields, route on one", one field
+//! short. `steering` is still not taken: unlike complexity it would reach
+//! *into* §3's algorithm rather than widening the config, because a turn that
+//! corrects the agent is an escalation signal and escalation is `arbitrate`'s
+//! business, not a rule's.
 //!
 //! Complexity widens what [`crate::routing::Match`] can express and changes
 //! nothing about how a tier is chosen once a rule has named one. §3's algorithm
@@ -873,17 +874,17 @@ fn truncate(text: &str, max: usize) -> String {
 /// which made the prompt a policy -- a core rule, an ordered decision
 /// procedure, task boundaries -- aimed at the two errors the shadow corpus
 /// shows: `coding:explore` absorbing anything interrogative (our largest coding
-/// bucket, 76% of it the harness's own activity caption, PLAN.md §1a), and
-/// agent-to-agent reports and continuation summaries read as work. Both fixes
-/// survive, split by whom they are about. "A question asked inside a task
+/// bucket, 76% of it the harness's own activity caption, docs/v0-plan.md §1a),
+/// and agent-to-agent reports and continuation summaries read as work. Both
+/// fixes survive, split by whom they are about. "A question asked inside a task
 /// belongs to that task" and "machinery while a task is in flight belongs to
 /// that task" are here; `task_type`'s deliverables, its phases (explore now
-/// among them), its satellites and its definition of `other` are on
-/// `task_type` in [`crate::signal::Signals::seed`], and complexity's "pick the
-/// LOWER one" is on `complexity`. Before the split, step 2 defined every
-/// `task_type` value here while the seed's values had empty descriptions, so a
-/// decision model's `choices` carried bare names and an organization that
-/// renamed a value still got a prompt about `coding:explore`.
+/// among them), its satellites and its definition of `other` are on `task_type`
+/// in [`crate::signal::Signals::seed`], and complexity's "pick the LOWER one"
+/// is on `complexity`. Before the split, step 2 defined every `task_type` value
+/// here while the seed's values had empty descriptions, so a decision model's
+/// `choices` carried bare names and an organization that renamed a value still
+/// got a prompt about `coding:explore`.
 ///
 /// One rendering for an LLM, the whole prompt as its system message; another
 /// for a decision model, which has no system slot: each question's

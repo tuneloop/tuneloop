@@ -15,8 +15,7 @@ snapshots stop loading and each organization republishes.
 
 - **A ladder is a second thing to author.** Beside the rules there are tiers,
   their order, which tier each rule names, and the constraint that a model
-  sits in only one tier. The routing editor can't even reorder tiers today
-  (TBD.md).
+  sits in only one tier. The routing editor can't even reorder tiers today.
 - **It makes studies a judgement call.** For [session config
   replay](session-config-replay.md), a candidate like "planning on sol" has to
   be placed in the ladder, and where it goes changes when the router moves

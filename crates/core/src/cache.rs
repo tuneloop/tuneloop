@@ -94,10 +94,11 @@
 //!
 //! ## Cost
 //!
-//! This walks the parsed body, which [the hot-path rules](../../../PLAN.md)
-//! forbid. The exemption is narrow and deliberate: it runs only on requests
-//! that carry a routing decision — 3.5% of captured traffic — and those are
-//! already paying for a classifier call measured in hundreds of milliseconds.
+//! This walks the parsed body, which [the hot-path
+//! rules](../../../docs/v0-plan.md) forbid. The exemption is narrow and
+//! deliberate: it runs only on requests that carry a routing decision — 3.5% of
+//! captured traffic — and those are already paying for a classifier call
+//! measured in hundreds of milliseconds.
 
 use std::collections::HashMap;
 
@@ -402,9 +403,9 @@ pub enum Partition<'a> {
 /// that means something different depending on which backend answered would
 /// make every measurement taken against one of them unusable against the other.
 ///
-/// **Why it has to move out of process at all.** PLAN.md reasoned that a
-/// session landing on a pod that did not serve its previous turn "reads cold: a
-/// systematic undercount, in the safe direction". That is true in shadow and
+/// **Why it has to move out of process at all.** docs/v0-plan.md reasoned that
+/// a session landing on a pod that did not serve its previous turn "reads cold:
+/// a systematic undercount, in the safe direction". That is true in shadow and
 /// false the moment routing is live, because *cold means switching is free* —
 /// the algorithm applies the target tier and unlocks cross-family options. A
 /// false cold then buys a full prefix rebuild the router priced at zero, which
