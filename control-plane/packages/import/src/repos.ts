@@ -16,7 +16,10 @@ export function repoOfRemote(remote: string | null | undefined): string | null {
   const r = remote?.trim()
   if (!r) return null
   const m = URL_REMOTE.exec(r) ?? (r.includes('://') ? null : SCP_REMOTE.exec(r))
-  if (!m?.groups) return null
+  if (!m?.groups) {
+    if (!r.includes('://') && !r.includes(':') && !r.startsWith('/') && validName(r)) return r
+    return null
+  }
   const path = trimSlashes(trimSlashes(m.groups.path!).replace(/\.git$/, ''))
   const host = m.groups.host!.toLowerCase()
   const name = host === 'github.com' ? path : `${host}/${path}`

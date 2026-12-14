@@ -118,15 +118,7 @@ stops a stranger at the first step.
 
 ### Bugs found on the way
 
-1. **A declared repo hides better git evidence.**
-   - `crates/core/src/session/git.rs` `start_of` returns the `x-tuneloop-*`
-     header's start first, even when only the repo is declared. That's what
-     `deploy/CONNECT.md` tells Claude Code users to send.
-   - So Claude Code's branch, commit and dirty files, and Codex's workspace
-     header, are dropped.
-   - Mining can't resolve the declared name either: `mirror.repo_of_remote`
-     takes only URLs and `host:path`.
-2. **pi is recognised by the wrong label.**
+1. **pi is recognised by the wrong label.**
    - `crates/core/src/session/assemble.rs` `Vocabulary::of` and mining's
      `rules.FRESH_SHELL` key on `Anthropic`, the Anthropic JS SDK's default
      user agent.
