@@ -21,10 +21,11 @@ gateway and its migrations, the session rebuilder, the control plane and its
 migrations, and the mining and replay workers. Sandboxes are containers on
 this machine's own Docker.
 
-You need Docker with Compose and, to import sessions, Node 22 or later on
-this machine. A study needs memory and disk on the machine itself, not only
-in Docker's share of it: read [Memory and disk](#memory-and-disk) before the
-first one.
+You need Docker 28 or later with Compose and Buildx (Docker 28 is required for
+image mounts in local Docker sandboxes, and Buildx builds sandbox/harness
+images) and, to import sessions, Node 22 or later on this machine. A study needs
+memory and disk on the machine itself, not only in Docker's share of it: read
+[Memory and disk](#memory-and-disk) before the first one.
 
 The images are published to GitHub's registry and, until this repository is
 public, private: sign in to it once, with a token that can read packages.
@@ -118,22 +119,30 @@ A footprint near Docker's whole share with little of it in RAM, and swap
 counts rising while a study runs, mean the machine is swapping. Give Docker
 less memory, or run fewer sandboxes at once.
 
+On Linux (Docker Engine directly on the host, with no VM):
+
+```sh
+docker stats --no-stream   # per-container memory and CPU
+free -h                    # host RAM and swap
+vmstat 2 3                 # watch si/so (swap in/out)
+```
+
 **Disk.** Everything a study writes lands on the machine's own disk.
-Docker's disk is a file on it that grows as Docker writes, up to the size
-set in Settings → Resources, and macOS swap uses the same disk. Plan for
-about 5 GB of images (the stack, the sandbox image, the harnesses), a
-snapshot of a few GB for each session studied, and a running sandbox's
-build: a cold build of a Rust workspace's tests writes about 5 GB. If
-Docker's disk fills, Postgres stops, and the stack goes down with it.
-Check both:
+On macOS Docker Desktop, Docker's disk is a file that grows as Docker writes,
+up to the size set in Settings → Resources, and macOS swap uses the same disk.
+Plan for about 5 GB of images (the stack, the sandbox image, the harnesses), a
+snapshot of a few GB for each session studied, and a running sandbox's build: a
+cold build of a Rust workspace's tests writes about 5 GB. If Docker's disk
+fills, Postgres stops, and the stack goes down with it. Check both:
 
 ```sh
 df -h ~           # free space on the machine
 docker system df  # what Docker holds: images, containers, volumes, build cache
-du -h ~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw  # space Docker's disk file takes now
+# macOS Docker Desktop: space Docker's disk file takes now (`ls -l` shows the max size)
+du -h ~/Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw
+# Linux Docker Engine: free space on Docker's data root
+df -h /var/lib/docker
 ```
-
-`ls -l` shows that file at its maximum size, not the space it takes.
 
 ### By hand
 
