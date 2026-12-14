@@ -987,7 +987,7 @@
           {
             "id": "azure",
             "type": "azure-foundry",
-            "endpoint": "https://relvy.services.ai.azure.com",
+            "endpoint": "https://acme.services.ai.azure.com",
             "credential": {
               "kind": "api_key",
               "key": {
@@ -1071,7 +1071,7 @@
           {
             "id": "anthropic",
             "type": "anthropic-platform",
-            "endpoint": "https://relvy.services.ai.azure.com",
+            "endpoint": "https://acme.services.ai.azure.com",
             "models": [
               "claude-opus-5"
             ]

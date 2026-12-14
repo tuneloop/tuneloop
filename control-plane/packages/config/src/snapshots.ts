@@ -399,7 +399,7 @@ export function snapshotCases(): SnapshotCase[] {
         providers: [
           {
             ...provider('azure', 'azure-foundry', ['claude-opus-5', 'gpt-5-mini', 'deepseek-v4-flash'], {
-              endpoint: 'https://relvy.services.ai.azure.com',
+              endpoint: 'https://acme.services.ai.azure.com',
               credential: { kind: 'api_key', key: SEALED },
             }),
             models: [
@@ -428,7 +428,7 @@ export function snapshotCases(): SnapshotCase[] {
       rows({
         providers: [
           provider('anthropic', 'anthropic-platform', ['claude-opus-5'], {
-            endpoint: 'https://relvy.services.ai.azure.com',
+            endpoint: 'https://acme.services.ai.azure.com',
           }),
         ],
       }),

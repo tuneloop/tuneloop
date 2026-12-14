@@ -231,7 +231,7 @@ fn asks_in(message: &Value) -> Vec<String> {
 /// a mention is a token someone typed, so the token boundary is the real one,
 /// and trailing prose punctuation comes off the end rather than into the path.
 /// An email address is not a mention because its token does not *start* with
-/// `@` — `bbhat@relvy.ai` is one token, and `strip_prefix` declines it.
+/// `@` — `alice@example.com` is one token, and `strip_prefix` declines it.
 fn mentions_in(ask: &str) -> Vec<&str> {
     ask.split_whitespace()
         .filter_map(|token| token.strip_prefix('@'))

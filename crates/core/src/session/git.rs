@@ -369,12 +369,12 @@ mod tests {
             "session_id": "01a165aa-e567-7773-a811-96b17ce6c000",
             "request_kind": "turn",
             "workspaces": {
-                "/Users/bharathbhat/projects/tuneloop-router": {
+                "/Users/dev/projects/tuneloop-router": {
                     "associated_remote_urls": {"origin": "git@github.com:tuneloop/tuneloop-router.git"},
                     "latest_git_commit_hash": "6c660405a4abadca6c6f4a9f5a77c6bad620b8e0",
                     "has_changes": true
                 },
-                "/Users/bharathbhat/projects/tuneloop-router/.codex/worktrees/fix": {
+                "/Users/dev/projects/tuneloop-router/.codex/worktrees/fix": {
                     "associated_remote_urls": {"origin": "git@github.com:tuneloop/tuneloop-router.git"},
                     "latest_git_commit_hash": "f1c79c6ee3be07b24e04cf4ecf698f28e179d187",
                     "has_changes": false
@@ -392,16 +392,14 @@ mod tests {
             got,
             [
                 Checkout {
-                    path: Some("/Users/bharathbhat/projects/tuneloop-router".into()),
+                    path: Some("/Users/dev/projects/tuneloop-router".into()),
                     remote: Some("git@github.com:tuneloop/tuneloop-router.git".into()),
                     commit: Some("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0".into()),
                     branch: None,
                     dirty: Some(true),
                 },
                 Checkout {
-                    path: Some(
-                        "/Users/bharathbhat/projects/tuneloop-router/.codex/worktrees/fix".into()
-                    ),
+                    path: Some("/Users/dev/projects/tuneloop-router/.codex/worktrees/fix".into()),
                     remote: Some("git@github.com:tuneloop/tuneloop-router.git".into()),
                     commit: Some("f1c79c6ee3be07b24e04cf4ecf698f28e179d187".into()),
                     branch: None,
@@ -443,11 +441,11 @@ mod tests {
 
     #[test]
     fn each_agents_system_prompt_names_its_working_directory() {
-        let dir = Some("/Users/bharathbhat/projects/tuneloop-router".to_string());
+        let dir = Some("/Users/dev/projects/tuneloop-router".to_string());
         // Claude Code 2.1.311, opencode 1.18 and pi, as captured.
-        let claude_code = " - Primary working directory: /Users/bharathbhat/projects/tuneloop-router\n - Is a git repository: true\n";
-        let opencode = "<env>\n  Working directory: /Users/bharathbhat/projects/tuneloop-router\n  Workspace root folder: /Users/bharathbhat/projects/tuneloop-router\n  Is directory a git repo: yes\n</env>";
-        let pi = "- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\nCurrent working directory: /Users/bharathbhat/projects/tuneloop-router";
+        let claude_code = " - Primary working directory: /Users/dev/projects/tuneloop-router\n - Is a git repository: true\n";
+        let opencode = "<env>\n  Working directory: /Users/dev/projects/tuneloop-router\n  Workspace root folder: /Users/dev/projects/tuneloop-router\n  Is directory a git repo: yes\n</env>";
+        let pi = "- When reading pi docs or examples, resolve docs/... under Additional docs and examples/... under Examples, not the current working directory\nCurrent working directory: /Users/dev/projects/tuneloop-router";
         for text in [claude_code, opencode, pi] {
             assert_eq!(working_directory(text), dir, "{text}");
         }
@@ -458,7 +456,7 @@ mod tests {
     }
 
     /// Claude Code's block, as captured from a session through the gateway.
-    const GIT_STATUS: &str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: main\n\nMain branch (you will usually use this for PRs): main\n\nGit user: Bharath Bhat\n\nStatus:\nM .claude.env.local\n?? docs/notes.md\n\nRecent commits:\n6c66040 Merge pull request #77 from tuneloop/overage-not-preferred\n3daf2d9 Merge pull request #76 from tuneloop/reset-times\n\nClaude Code attached this context automatically; it isn't part of the user's message.\n</system-reminder>";
+    const GIT_STATUS: &str = "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# gitStatus\nThis is the git status at the start of the conversation. Note that this status is a snapshot in time, and will not update during the conversation.\n\nCurrent branch: main\n\nMain branch (you will usually use this for PRs): main\n\nGit user: Alex Rivera\n\nStatus:\nM .claude.env.local\n?? docs/notes.md\n\nRecent commits:\n6c66040 Merge pull request #77 from tuneloop/overage-not-preferred\n3daf2d9 Merge pull request #76 from tuneloop/reset-times\n\nClaude Code attached this context automatically; it isn't part of the user's message.\n</system-reminder>";
 
     #[test]
     fn claude_codes_git_status_block_gives_its_branch_head_and_dirty_files() {

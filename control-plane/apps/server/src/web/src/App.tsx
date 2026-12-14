@@ -166,23 +166,7 @@ export function App() {
         )}
       </main>
       <footer className="mt-9 flex flex-wrap items-center justify-center gap-2.5 border-t border-border px-7 pb-9 pt-7 text-[13px] text-muted-fg">
-        <span>
-          Built by the team at{' '}
-          <a href="https://tuneloop.io" target="_blank" rel="noopener" className="text-primary hover:underline">
-            Tuneloop
-          </a>
-        </span>
-        <span className="text-border">·</span>
-        <a href="/docs/control-plane.md" className="text-primary hover:underline">
-          Control plane docs
-        </a>
-        <span className="text-border">·</span>
-        <a
-          href="mailto:founders@tuneloop.io?subject=control%20plane%20feedback"
-          className="text-primary hover:underline"
-        >
-          Send feedback
-        </a>
+        <span>Tuneloop Router</span>
       </footer>
     </div>
   )
