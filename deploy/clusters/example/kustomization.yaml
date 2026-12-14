@@ -119,3 +119,12 @@ patches:
   #               env:
   #                 - name: SNAPSHOT_REGISTRY
   #                   value: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/SET-CLUSTER-NAME-snapshots
+  # - target: {kind: NetworkPolicy, name: egress-to-internet, namespace: tuneloop-sandboxes}
+  #   patch: |
+  #     - op: replace
+  #       path: /spec/egress/0/to/0/ipBlock/except
+  #       value:
+  #         - 169.254.169.254/32
+  #         - 192.168.0.0/16
+  #         - 100.64.0.0/10
+  #         - 10.100.0.0/16
