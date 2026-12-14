@@ -55,17 +55,7 @@ stops a stranger at the first step.
    by telling the reader to ask a named team member for a key, names our gateway
    host 13 times, and lists our organization's models and billing.
    `.claude.env.example` points at our gateway too.
-5. **Our people and resources in code.**
-   - A team member's email is the example in `crates/core/src/classify.rs`
-     `mentions_in`'s doc comment.
-   - A developer's home path and name are in `crates/core/src/session/git.rs`'s
-     tests and in `mining/tests/fixtures/harness/pi-*.jsonl`.
-   - Our Azure resource name is in `control-plane/packages/config/src/snapshots.ts`,
-     `crates/core/data/compiled-snapshots.json` and `crates/core/src/compile.rs`'s tests.
-   - A person's key name is in `docs/synthetic-traffic.md`.
-   - The control plane's footer links our site and mails feedback to our
-     founders' address, from every deployment (`web/src/App.tsx`).
-6. **References an outsider can't follow.**
+5. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
@@ -152,9 +142,7 @@ stops a stranger at the first step.
      `issuetype = Bug`, and the trace accepts `/bug|defect/i`.
    - Ticket keys match case-insensitively when looking for a fix
      (`defects.ts`), and case-sensitively when linking a PR (`ticket-keys.ts`).
-9. **The footer's "Control plane docs" link** (`/docs/control-plane.md`) gets
-   the app's own page, since the server serves no docs.
-10. **The deploy docs are wrong in three places.**
+9. **The deploy docs are wrong in three places.**
     - `deploy/README.md` says `ANTHROPIC_API_KEY` in the Secret switches
       subscription fallback, but no manifest reads it.
     - `deploy/aws/README.md` says to replace `SET-FROM-STEP-4` in an overlay
@@ -366,7 +354,7 @@ Paths are under `control-plane/`; `web/` is `apps/server/src/web/`.
 |---|---|---|---|---|
 | Onboarding picks the "workhorse" and small models by regex over our providers' model names, falls back to two fixed ids, and treats one model as text-only by name. | `web/src/lib/onboarding-gateway.ts` | env | quality: stale as catalogs change | Roles and modalities from the catalog |
 | The analysis model is offered from a fixed ranking of five ids. | `packages/store/src/analysis-setup.ts` `DEFAULT_ANALYSIS_MODELS` | env | cosmetic (the admin picks) | Rank from the catalog |
-| The header names the repo, and the footer links our site and our feedback address. | `web/src/App.tsx` | env | cosmetic | Product name and feedback address from configuration |
+| The header names the repo. | `web/src/App.tsx` | env | cosmetic | Product name from configuration |
 
 ## Scripts and docs
 

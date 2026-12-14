@@ -2187,7 +2187,7 @@ mod tests {
     #[test]
     fn an_azure_resource_serves_each_model_at_its_own_path_under_its_own_name() {
         let out = compiled(&format!(
-            "providers:\n  - id: azure\n    type: azure-foundry\n    endpoint: https://relvy.services.ai.azure.com/\n    credential: {KEY}\n    models: [claude-opus-5, gpt-5-mini, {{id: deepseek-v4-flash, upstream_id: DeepSeek-V4-Flash-0731}}]\n"
+            "providers:\n  - id: azure\n    type: azure-foundry\n    endpoint: https://acme.services.ai.azure.com/\n    credential: {KEY}\n    models: [claude-opus-5, gpt-5-mini, {{id: deepseek-v4-flash, upstream_id: DeepSeek-V4-Flash-0731}}]\n"
         ));
         let r = registry(&out);
         let claude = r
@@ -2195,13 +2195,13 @@ mod tests {
             .unwrap();
         assert_eq!(
             claude.base_url,
-            "https://relvy.services.ai.azure.com/anthropic"
+            "https://acme.services.ai.azure.com/anthropic"
         );
         assert_eq!(claude.wire, Wire::AnthropicMessages);
         let gpt = r
             .resolve("azure/gpt-5-mini", Wire::OpenaiResponses)
             .unwrap();
-        assert_eq!(gpt.base_url, "https://relvy.services.ai.azure.com/openai");
+        assert_eq!(gpt.base_url, "https://acme.services.ai.azure.com/openai");
         let deepseek = r
             .resolve("azure/deepseek-v4-flash", Wire::AnthropicMessages)
             .unwrap();
@@ -2292,17 +2292,17 @@ mod tests {
             example: "https://NAME.services.ai.azure.com".to_string(),
         };
         assert_eq!(
-            check_endpoint("https://Relvy.services.ai.azure.com/", &spec).unwrap(),
-            "https://relvy.services.ai.azure.com"
+            check_endpoint("https://Acme.services.ai.azure.com/", &spec).unwrap(),
+            "https://acme.services.ai.azure.com"
         );
         for bad in [
-            "http://relvy.services.ai.azure.com",
-            "https://relvy.services.ai.azure.com/openai/v1/chat/completions",
+            "http://acme.services.ai.azure.com",
+            "https://acme.services.ai.azure.com/openai/v1/chat/completions",
             "https://evil.example.com",
             "https://services.ai.azure.com",
             "https://a.b.services.ai.azure.com",
-            "https://relvy.services.ai.azure.com.evil.com",
-            "https://user@relvy.services.ai.azure.com",
+            "https://acme.services.ai.azure.com.evil.com",
+            "https://user@acme.services.ai.azure.com",
         ] {
             assert!(check_endpoint(bad, &spec).is_err(), "{bad} was accepted");
         }

@@ -82,7 +82,7 @@ describe('providers', () => {
           provider({
             providerKey: 'azure',
             providerType: 'azure-foundry',
-            endpoint: 'https://relvy.services.ai.azure.com',
+            endpoint: 'https://acme.services.ai.azure.com',
             models: [model('gpt-5.4', 0), { ...model('claude-opus-5', 1), upstreamId: 'opus-prod' }],
           }),
         ],
@@ -91,7 +91,7 @@ describe('providers', () => {
     expect(compiled.providers[0]).toEqual({
       id: 'azure',
       type: 'azure-foundry',
-      endpoint: 'https://relvy.services.ai.azure.com',
+      endpoint: 'https://acme.services.ai.azure.com',
       models: ['gpt-5.4', { id: 'claude-opus-5', upstream_id: 'opus-prod' }],
     })
   })
