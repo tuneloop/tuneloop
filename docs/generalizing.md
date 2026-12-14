@@ -37,15 +37,12 @@ a living doc: when a row is fixed, delete it in the same PR.
 None of these is a generalization, but each one leaks something of ours or
 stops a stranger at the first step.
 
-1. **No license.** There is no LICENSE, CONTRIBUTING or SECURITY file.
-   `Cargo.toml` says `license = "UNLICENSED"`, `mining/pyproject.toml` names no
-   license, and `control-plane/package.json` is `private`.
-2. **The quick start pulls private images.** `docker-compose.yml` pulls
+1. **The quick start pulls private images.** `docker-compose.yml` pulls
    `ghcr.io/tuneloop/{router,control-plane,mining}`, and the README says to sign
    in to ghcr first. A package's visibility is set apart from the repository's
    *(inferred)*. Building from source (`docker-compose.build.yml`) needs no
    registry.
-3. **References an outsider can't follow.**
+2. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
