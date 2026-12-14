@@ -27,26 +27,16 @@ images) and, to import sessions, Node 22 or later on this machine. A study needs
 memory and disk on the machine itself, not only in Docker's share of it: read
 [Memory and disk](#memory-and-disk) before the first one.
 
-The images are published to GitHub's registry and, until this repository is
-public, private: sign in to it once, with a token that can read packages.
-
-```sh
-gh auth refresh -h github.com -s read:packages
-gh auth token | docker login ghcr.io -u <your GitHub login> --password-stdin
-```
-
-Then:
-
 ```sh
 echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # once, and keep it
 docker compose up -d
 ```
 
-That pulls the images of the version `docker-compose.yml` names, about 2 GB.
-The image sandboxes start from (about 1.8 GB) and the harnesses (about
-1.4 GB) are public, and are pulled when the first session is prepped and the
-first study starts. `TUNELOOP_CONFIG_KEY` seals every credential you enter,
-so a new key means entering them again.
+That pulls the published images from GitHub Container Registry for the version
+`docker-compose.yml` names (about 2 GB). The image sandboxes start from (about
+1.8 GB) and the harnesses (about 1.4 GB) are pulled when the first session is
+prepped and the first study starts. `TUNELOOP_CONFIG_KEY` seals every credential
+you enter, so a new key means entering them again.
 
 To run this checkout's own code instead, when you are working on it or its
 version isn't published, build every image from source (Compose 2.17 or

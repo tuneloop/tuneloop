@@ -85,11 +85,26 @@ def test_the_bundle_names_every_version_and_the_dockerfile_itself():
     assert re.search(r"(^|,)dockerfile=[0-9a-f]{12}(,|$)", b), b
 
 
-def test_the_published_image_is_named_by_its_bundle():
+def test_the_published_image_is_named_by_its_bundle(monkeypatch):
     """Published from CI for every bundle (.github/workflows/images.yml), so two installs on the same pins run the
     same bytes; a new version, or a changed Dockerfile, is a new tag."""
+    monkeypatch.delenv("SANDBOX_HARNESS_IMAGE", raising=False)
     tag = hashlib.sha256(harness_image.bundle().encode()).hexdigest()[:12]
     assert harness_image.published() == f"ghcr.io/tuneloop/harness:{tag}"
+
+
+def test_sandbox_harness_image_env_overrides_repository_or_full_ref(monkeypatch):
+    tag = hashlib.sha256(harness_image.bundle().encode()).hexdigest()[:12]
+    monkeypatch.setenv("SANDBOX_HARNESS_IMAGE", "  ")
+    assert harness_image.published() == f"ghcr.io/tuneloop/harness:{tag}"
+    monkeypatch.setenv("SANDBOX_HARNESS_IMAGE", "ghcr.io/acme/harness")
+    assert harness_image.published() == f"ghcr.io/acme/harness:{tag}"
+    monkeypatch.setenv("SANDBOX_HARNESS_IMAGE", "localhost:5000/acme/harness")
+    assert harness_image.published() == f"localhost:5000/acme/harness:{tag}"
+    monkeypatch.setenv("SANDBOX_HARNESS_IMAGE", "registry.internal/harness:custom")
+    assert harness_image.published() == "registry.internal/harness:custom"
+    monkeypatch.setenv("SANDBOX_HARNESS_IMAGE", "registry.internal/harness@sha256:deadbeef")
+    assert harness_image.published() == "registry.internal/harness@sha256:deadbeef"
 
 
 @db_only
