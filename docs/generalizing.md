@@ -103,15 +103,6 @@ stops a stranger at the first step.
 
 ### Bugs found on the way
 
-1. **pi is recognised by the wrong label.**
-   - `crates/core/src/session/assemble.rs` `Vocabulary::of` and mining's
-     `rules.FRESH_SHELL` key on `Anthropic`, the Anthropic JS SDK's default
-     user agent.
-   - pi 1.1 sends `pi (darwin …)` (the fixture in `lineage.rs`), which
-     `record.rs` `harness_from_user_agent` labels `pi`.
-   - So every tool in a captured pi session reads as `other`, and pi replays
-     with a persistent shell. Any other client on the SDK's default user agent
-     is read with pi's tool names.
 3. **Patch and notebook writes have no path.** Mining's `session.path_of` reads
    neither `target.paths` nor `notebook_path`. opencode's `apply_patch`
    (`patchText`) gets no path in the gateway or the import. So the grader's

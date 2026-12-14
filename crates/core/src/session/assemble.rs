@@ -1095,7 +1095,7 @@ impl Vocabulary {
             "claude-code" => Vocabulary::ClaudeCode,
             "codex" => Vocabulary::Codex,
             "opencode" => Vocabulary::OpenCode,
-            "Anthropic" => Vocabulary::Pi,
+            "pi" => Vocabulary::Pi,
             "antigravity" => Vocabulary::Antigravity,
             _ => Vocabulary::Unknown,
         }
@@ -2511,7 +2511,8 @@ mod tests {
         let turns = vec![turn(0, json!([ask()]), &reply(json!([bash])))];
         for (source, expected) in [
             ("opencode", CanonicalAction::Shell),
-            ("Anthropic", CanonicalAction::Shell),
+            ("pi", CanonicalAction::Shell),
+            ("Anthropic", CanonicalAction::Other),
             ("curl", CanonicalAction::Other),
         ] {
             let session = rebuild(source, "s1", &turns).unwrap();

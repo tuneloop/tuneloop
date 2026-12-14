@@ -239,10 +239,11 @@ def test_a_shell_that_does_not_keep_its_folder_starts_where_the_agent_says():
     s = step(call("bash", "shell", {"command": "ls", "workdir": "/r/sub"}), oc)
     assert (s["command"], s["cwd_after"]) == ("cd /r/sub && ls", "/r")
     assert (
-        step(call("bash", "shell", {"command": "cd sub && ls"}), plan.Context(source="Anthropic", cwd="/r"))[
-            "cwd_after"
-        ]
+        step(call("bash", "shell", {"command": "cd sub && ls"}), plan.Context(source="pi", cwd="/r"))["cwd_after"]
         == "/r"
+    )
+    assert "cwd_after" not in step(
+        call("bash", "shell", {"command": "cd sub && ls"}), plan.Context(source="Anthropic", cwd="/r")
     )
     assert "cwd_after" not in step(call("Bash", "shell", {"command": "cd sub && ls"}))
 
@@ -302,13 +303,18 @@ def test_a_check_line_still_moves_the_shell_as_its_cd_did():
         assert step(call("Bash", "shell", {"command": cmd}))["kind"] == "skip", why
     failed = call("Bash", "shell", {"command": "cd sub && cargo build && cd target"}, "error[E0425]", is_error=True)
     assert step(failed)["kind"] == "skip", "Claude Code read no folder back after a line that failed"
-    pi = plan.Context(source="pi", cwd="/r")
-    assert step(failed, pi)["command"] == "cd sub", "the build failed or passed: only the first cd is known to have run"
+    other = plan.Context(source="custom", cwd="/r")
+    assert step(failed, other)["command"] == "cd sub", (
+        "the build failed or passed: only the first cd is known to have run"
+    )
     assert step(call("Bash", "shell", {"command": "cd sub && pytest"}, agent="a1"))["kind"] == "skip", "a subagent's"
     reset = step(call("Bash", "shell", {"command": "cd /tmp && pytest"}, "1 passed\nShell cwd was reset to /r"))
     assert (reset["command"], reset["cwd_after"]) == ("cd /tmp", "/r")
-    opencode = plan.Context(source="opencode", cwd="/r")
-    assert step(call("bash", "shell", {"command": "cd sub && cargo test"}), opencode)["kind"] == "skip", "keeps no cd"
+    for source in ("opencode", "pi"):
+        ctx = plan.Context(source=source, cwd="/r")
+        assert step(call("bash", "shell", {"command": "cd sub && cargo test"}), ctx)["kind"] == "skip", (
+            f"{source} keeps no cd"
+        )
 
 
 def test_claude_codes_worktree_tools_make_and_leave_a_worktree():
