@@ -5,7 +5,7 @@
 > not covered here. The code is authoritative.
 
 Sources: [auto-routing.md](auto-routing.md) §3, §4, §7, §8, §13,
-[tier-fallback.md](tier-fallback.md) §3.1, §3.11, [CONNECT.md](../deploy/CONNECT.md),
+[tier-fallback.md](tier-fallback.md) §3.1, §3.11, [CONNECT.md](../../deploy/CONNECT.md),
 Claude Code's `statusLine` setting, and `~/projects/router` — an OSS router whose
 statusline is the closest prior art and answers a narrower question than this one.
 **S1, S2 and S3 are built** — see §5 for what each one landed and where the

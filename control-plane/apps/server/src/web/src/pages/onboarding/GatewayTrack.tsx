@@ -319,7 +319,7 @@ export function GatewayTrack({
           <p className="border-t border-border pt-3 text-[12px] text-muted-fg">
             Full reference — including Claude Code statusline scripts, subagent routing, and full model catalog IDs — is
             in <code className="font-mono text-fg">deploy/CONNECT.md</code> and{' '}
-            <code className="font-mono text-fg">docs/clients.md</code> in this repository.
+            <code className="font-mono text-fg">docs/internal/clients.md</code> in this repository.
           </p>
         </CardBody>
       </Card>

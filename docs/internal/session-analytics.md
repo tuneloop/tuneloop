@@ -570,7 +570,7 @@ How it differs from the plan below:
   - Until E6 it counts only explicit links: sessions that opened the PR,
     touched the ticket, or were linked by hand.
   - Don't publish the number before E6. Inferred links will change it.
-- **Synthetic sessions are left out** (`docs/synthetic-traffic.md`). PR and
+- **Synthetic sessions are left out** (`docs/internal/synthetic-traffic.md`). PR and
   ticket linkage, cost per artifact and E6's line attribution skip a session
   marked `sessions.synthetic`, since a replay's spend charged to a PR is wrong.
   Spend and usage still count it.
@@ -838,7 +838,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     data is classified again over its continuations at the organization's
     `classifier.recheck` schedule, as live routing does, and a continuation a
     live re-run already answered is not asked again
-    (docs/classifier-not-enough-data.md §5). Unlike live routing, it asks
+    (docs/internal/classifier-not-enough-data.md §5). Unlike live routing, it asks
     again for every `llm` signal, whether or not a rule reads it and whether
     or not the organization routes (dataset-builder.md, decision 5).
   - **The segmenter** (`mining/src/tuneloop_mining/segment.py`, a port of
@@ -919,7 +919,7 @@ Port `eval/taskreplay` from a hand-run laptop CLI to worker jobs:
     it, each call tagged with its dataset (`x-tuneloop-dataset`). So the
     gateway prices it, and a dataset's model spend is summed from `requests`.
     A dataset never picks a session marked synthetic (`sessions.synthetic`,
-    `docs/synthetic-traffic.md`), and the mining model's calls mark their own
+    `docs/internal/synthetic-traffic.md`), and the mining model's calls mark their own
     (`x-tuneloop-synthetic: mining`). For a ready dataset,
     the Benchmarks tab shows how many candidates have their snapshot and their
     draft and how many tasks are frozen, and refreshes until it is done.

@@ -2,7 +2,7 @@
 
 What the mining service's Kubernetes provider needs
 (`mining/src/tuneloop_mining/sandbox/kubernetes.py`; design in
-`docs/session-analytics.md`, E5), on top of the service's own setup
+`docs/internal/session-analytics.md`, E5), on top of the service's own setup
 ([MINING.md](MINING.md)). The in-cluster objects are the
 [`sandboxes`](sandboxes/kustomization.yaml) component, which a cluster's
 overlay takes ([README.md](README.md), "Overlays"); this is what sits outside
@@ -109,7 +109,7 @@ own digest (`sha256-<hex>`), so a lifecycle rule that expires untagged images
 leaves them alone. Don't add one that expires tagged images: a study's runs
 and judgments start from its sessions' snapshots, and so do the runs added to
 it later and a later study's of the same sessions, since a session's prep
-serves every study (docs/studies.md, "Adding to a study"). Leave tags mutable;
+serves every study (docs/internal/studies.md, "Adding to a study"). Leave tags mutable;
 two copies of the same image push the same tag.
 
 **The mining service** (ServiceAccount `tuneloop/mining`, through IRSA): its
@@ -137,7 +137,7 @@ from (a deployment's mirror of ours, an organization's own). Public images
 egress to them. It copies each image from elsewhere into `tuneloop-snapshots`
 once: a base image before its first pod, the harness image once per harness
 bundle, when an organization's study starts (`KubernetesProvider.pull`;
-docs/sandbox-images.md).
+docs/internal/sandbox-images.md).
 
 **The nodes** pull sandbox images from `tuneloop-snapshots` with the node
 role. A managed node group's role has `AmazonEC2ContainerRegistryPullOnly` (or

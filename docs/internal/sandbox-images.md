@@ -205,7 +205,7 @@ The import-time trigger (2026-11-18: the agent wrote for an import's whole
 batch once it settled) is gone: in the 2026-11-18 run it wrote for 8 repos when
 the study needed one, and the first study's preps never used the image.
 
-**What the study shows** (its steps, AL-295: docs/studies.md "A study's
+**What the study shows** (its steps, AL-295: docs/internal/studies.md "A study's
 steps"; layout in [benchmarks-ux.md](benchmarks-ux.md)): the harness image,
 the base image, the agent's run and each build, then the preps, runs and
 judging, each with its time, and skipped when an earlier study made it. A

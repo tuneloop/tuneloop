@@ -1,6 +1,6 @@
 # Benchmarks UX Overhaul
 
-Design and implementation summary for bringing the `/benchmarks` tab (`SessionReplay.tsx`, `pages/studies/*`, `pages/benchmarks/*`, `SandboxPanel.tsx`, `SandboxImage.tsx`, `routes/studies.ts`, and `packages/store/src/studies.ts`) into visual, structural, and plain-language alignment with `Metrics` (`docs/metrics-ux.md`), `Artifacts` (`docs/artifacts-ux.md`), and `Onboarding`.
+Design and implementation summary for bringing the `/benchmarks` tab (`SessionReplay.tsx`, `pages/studies/*`, `pages/benchmarks/*`, `SandboxPanel.tsx`, `SandboxImage.tsx`, `routes/studies.ts`, and `packages/store/src/studies.ts`) into visual, structural, and plain-language alignment with `Metrics` (`docs/internal/metrics-ux.md`), `Artifacts` (`docs/internal/artifacts-ux.md`), and `Onboarding`.
 
 ---
 

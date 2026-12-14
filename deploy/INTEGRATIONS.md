@@ -16,7 +16,7 @@ Both are read-only, and both are read by polling: tuneloop asks GitHub and Jira
 every few minutes. Neither sends anything to tuneloop, so a deployment needs
 no inbound access from either, only outbound HTTPS to them.
 
-How it works underneath is in [docs/artifacts.md](../docs/artifacts.md).
+How it works underneath is in [docs/internal/artifacts.md](../docs/internal/artifacts.md).
 
 ---
 
@@ -142,7 +142,7 @@ from a sync of your Jira projects:
   the session's commits and pull requests name, with their parents and
   epics, and, with Jira connected, up to 10 tickets assigned to the
   session's owner while it ran. The owner is matched to Jira by their
-  sign-in email. How it works is in [docs/artifacts.md](../docs/artifacts.md)
+  sign-in email. How it works is in [docs/internal/artifacts.md](../docs/internal/artifacts.md)
   §13.
 
 Without Jira connected, those tickets show with their key only, and their cost
@@ -153,7 +153,7 @@ With GitHub connected too, tuneloop also reads Jira's closed bugs for the
 Metrics tab's defect rate: the Bugs closed in the last 30 days at first,
 then every Bug updated since the last read. Each is traced to the pull
 request that introduced it. These show on the Metrics tab, not as tickets on
-the Artifacts tab. How it works is in [docs/metrics.md](../docs/metrics.md)
+the Artifacts tab. How it works is in [docs/internal/metrics.md](../docs/internal/metrics.md)
 §6.
 
 Only Jira Cloud (`*.atlassian.net`) is supported, not Jira Data Center.

@@ -306,7 +306,7 @@ confirmed.
   support 2, scope 1, decisions 2). The weights are my call. A
   `wrong_or_broken` correctness caps the score at 0.3, as for implement.
   These are the defaults: a study keeps its own copy, edited or not
-  (docs/studies.md, "Grading").
+  (docs/internal/studies.md, "Grading").
 - Decisions are marked honoured, violated or n/a, and scored on the host as
   honoured over honoured plus violated. N/a is defined as "the outcome has
   nothing it is about", so a run that never built a part loses under

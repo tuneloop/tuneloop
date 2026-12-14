@@ -316,7 +316,7 @@ Three mirrors had to move together: `router.config.yaml`, its copy in
 `deploy/k8s/gateway.yaml`, and `scripts/routing-check.py`. **R5 removed the
 first two**: configuration is published per organization now, and the harness
 compiles its own. One mirror is left, and the drift tests that guarded the
-other two are gone with them — see `docs/control-plane.md`'s R5 notes for what
+other two are gone with them — see `docs/internal/control-plane.md`'s R5 notes for what
 that costs.
 
 ## 5. Milestones

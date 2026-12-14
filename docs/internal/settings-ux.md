@@ -1,6 +1,6 @@
 # Settings UX Overhaul
 
-Design and implementation summary for bringing the `/settings` tab (`Settings.tsx`, `Members.tsx`, `TeamsPanel.tsx`, `GithubPanel.tsx`, `JiraPanel.tsx`, `AnalysisPanel.tsx`, `settings-route.ts`, `routes/members.ts`, `routes/github.ts`, and `packages/store/src/invites.ts`) into visual, structural, and plain-language alignment with `Metrics` (`docs/metrics-ux.md`), `Artifacts` (`docs/artifacts-ux.md`), `Benchmarks` (`docs/benchmarks-ux.md`), and `Gateway` (`docs/gateway-ux.md`).
+Design and implementation summary for bringing the `/settings` tab (`Settings.tsx`, `Members.tsx`, `TeamsPanel.tsx`, `GithubPanel.tsx`, `JiraPanel.tsx`, `AnalysisPanel.tsx`, `settings-route.ts`, `routes/members.ts`, `routes/github.ts`, and `packages/store/src/invites.ts`) into visual, structural, and plain-language alignment with `Metrics` (`docs/internal/metrics-ux.md`), `Artifacts` (`docs/internal/artifacts-ux.md`), `Benchmarks` (`docs/internal/benchmarks-ux.md`), and `Gateway` (`docs/internal/gateway-ux.md`).
 
 ---
 

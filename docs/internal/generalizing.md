@@ -296,7 +296,7 @@ Paths are under `control-plane/`; `web/` is `apps/server/src/web/`.
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
 | `routing-replay.py` and `show-body.py` read bodies only from `./blobs`, never S3, so against a cluster every body is missing. | `scripts/routing-replay.py`; `scripts/show-body.py` | env | quality | Read through `router` or `BLOB_S3_BUCKET` |
-| Design records cite our prod measurements and earlier internal docs. | `docs/control-plane.md`; `docs/statusline.md` | env | cosmetic | Generic examples |
+| Design records cite our prod measurements and earlier internal docs. | `docs/internal/control-plane.md`; `docs/internal/statusline.md` | env | cosmetic | Generic examples |
 | There's no docs index. README points at three docs, and `docs/` mixes living docs, frozen design records and `*-ux` PR records. | `README.md`; `docs/` | env | quality | A `docs/README.md` listing each doc and its tier |
 
 ## Thresholds tuned on our data

@@ -387,7 +387,7 @@ does.
 - **The bug opens in its row,** not a drawer, and links `origin_session_id` /
   `fix_session_id` to `/sessions?win=all&session=<id>` when the viewer has
   permission to open that session; `artifacts` deduplicates origin PRs when
-  one PR caused multiple bugs (`docs/metrics-ux.md`, AL-329).
+  one PR caused multiple bugs (`docs/internal/metrics-ux.md`, AL-329).
 - **Not shown yet:** the bugs by root-cause category (enterprise's
   composition chart), and the insight's category on a bug.
 

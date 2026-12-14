@@ -33,7 +33,7 @@ the decisions.
   mounted) → run.
   Task mining's later stages were never used, and task mining is gone (#213).
 - **Two paths** (#205, on main with #196 on 2026-11-20:
-  docs/local-session-import.md, piece 9 and Status, step 5). A whole-session
+  docs/internal/local-session-import.md, piece 9 and Status, step 5). A whole-session
   study, models to try against a baseline model with no rule entries, runs
   each model as itself with no draft, needs no signals, classifier or
   published routing, and is the dialog's first form. A rule with entries, as
@@ -434,7 +434,7 @@ two loops the way task mining and replay split:
     (AL-264). It may nudge a candidate that has changed nothing where the
     session did, once, and send a message it skipped earlier once that
     message applies. It ends only when neither applies and the candidate
-    isn't waiting on the user (`docs/task-replay.md` §5.4).
+    isn't waiting on the user (`docs/internal/task-replay.md` §5.4).
   - a candidate blocked on its environment (a branch, a credential, a tool
     the sandbox lacks, which nothing the user said supplies) is ended by the
     simulated user (`blocked`), or by the cell after its third answer in a
@@ -560,7 +560,7 @@ that drops a task is recorded as a flag `{kind, why, …}`, with what it found:
   the snapshot lacks, from git's own words when a command that succeeded when
   recorded fails replayed (`snapshot.missing_refs`), with the steps. It
   catches the branches the mirror can't recover from pull requests
-  (`docs/replay-git-gaps.md` §1): never pushed, or deleted with no pull
+  (`docs/internal/replay-git-gaps.md` §1): never pushed, or deleted with no pull
   request.
 
 A flag lists at most 12 steps. `verdict` still drops a task on any flag, but
@@ -1021,7 +1021,7 @@ the prep is `running`. What an ended prep last wrote stays in the row, unread.
 
 Before its first run, a first study on a new machine waits on several things
 the page used to cover with one line: the harness image, the base image, the
-recipe agent and its repo's image build (docs/sandbox-images.md), then the
+recipe agent and its repo's image build (docs/internal/sandbox-images.md), then the
 session preps. Most are made once and kept, so a second study of the same
 repos skips straight to its preps and runs. The study page lists them as
 steps, in order (AL-295), through its runs and their pairwise judging
@@ -1298,7 +1298,7 @@ and the study, session and run pages is in
   admins. The sandbox setup above the list is edited by admins only, and
   shown read-only to everyone else (#297; its reads are `canReadConfig`).
   Re-running existing runs is offered to admins only.
-- **New study opens on a study of models alone** (docs/local-session-import.md,
+- **New study opens on a study of models alone** (docs/internal/local-session-import.md,
   piece 9), its baseline model prefilled from the chosen sessions; routing
   by signals, with the current-routing baseline and its base routing, is
   the other form. Effort starts at `high` ("Effort"). It sends `rubrics`
@@ -1471,7 +1471,7 @@ Where the code decided something this design did not say.
 - **Readiness** (`readiness` in `studies.ts`; `unready`, and a 409 on
   create): something published, a sandbox setup with the mining model and
   its key, and its repos: an installed GitHub App, or a repo imported from a
-  developer's machine (docs/local-session-import.md, step 4). A study that
+  developer's machine (docs/internal/local-session-import.md, step 4). A study that
   routes by signals (an entry that matches something, or a current-routing
   baseline) needs a published classifier too (`unreadySignals`), and a
   current-routing baseline needs a published routing. Before #291 every

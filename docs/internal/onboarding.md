@@ -31,7 +31,7 @@ Every infrastructure chore sat *in front* of the user's own data, and internal c
 
 ### Non-goals (out of scope)
 - **Invited user onboarding (`/invite`):** Onboarding teammates invited into an existing organization is a separate project. Non-admin roles never see this admin setup flow.
-- **Signal-based / rule-based routing studies in onboarding:** Onboarding creates a whole-session model comparison study (`docs/studies.md`, "Two paths"), which requires no signals, classifier, or published routing rules.
+- **Signal-based / rule-based routing studies in onboarding:** Onboarding creates a whole-session model comparison study (`docs/internal/studies.md`, "Two paths"), which requires no signals, classifier, or published routing rules.
 - **Parallelizing import and provider configuration:** Keep the wizard sequential and predictable for v1.
 
 ---
@@ -98,7 +98,7 @@ Full-Screen Onboarding View (no main app nav; "Skip setup →" always available)
 ### 3.0 Minimal First-Run Admin Account (`Auth.tsx`)
 When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
 - **Form fields:** Only **Email** and **Password** (minimum 12 characters).
-- **Defaults:** `orgName` defaults to `"Personal"` (an owner renames it under `Settings`), and `name` is omitted. We keep real user + organization creation rather than a container-log generated password so ownership, keys, and `docs/control-plane.md`'s multi-org invariants stay untouched without forcing users to grep `docker compose logs`.
+- **Defaults:** `orgName` defaults to `"Personal"` (an owner renames it under `Settings`), and `name` is omitted. We keep real user + organization creation rather than a container-log generated password so ownership, keys, and `docs/internal/control-plane.md`'s multi-org invariants stay untouched without forcing users to grep `docker compose logs`.
 - **Copy:**
   - Heading: `Set up your admin account`
   - Description: `Creates your admin account on this Tuneloop instance.` (#279 dropped "local")
@@ -154,7 +154,7 @@ When `GET /api/auth/bootstrap` returns `{ anyOrgs: false }`:
 ### 3.4 Step 3 — Connect Providers & Pick Models
 Combines provider setup and study model selection into one cohesive screen without making the user select models twice.
 
-- **Important rule for this step:** Studies bill per token through the Mining key (`docs/studies.md`, "The rule becomes configs"). Subscription pass-through provider types (`anthropic-subscription`, `openai-subscription`, where `allowClientCredential && billing === 'subscription'`) **cannot** serve background replays and are omitted from Step 3's provider picker, accompanied by a clear one-line note:
+- **Important rule for this step:** Studies bill per token through the Mining key (`docs/internal/studies.md`, "The rule becomes configs"). Subscription pass-through provider types (`anthropic-subscription`, `openai-subscription`, where `allowClientCredential && billing === 'subscription'`) **cannot** serve background replays and are omitted from Step 3's provider picker, accompanied by a clear one-line note:
   > `Session replay calls models in the background and requires an API key billed per token (Claude Pro/Max and ChatGPT Plus subscriptions cannot run replays).`
 
 - **Part A — Connect Model Providers:**
@@ -240,7 +240,7 @@ Entered when the user clicks *"Point your coding agents at our gateway to captur
 
 - **Step B2 — Connect Your Coding Agent:**
   - Mints a gateway API key (`POST /api/keys` with `name: "Default"`) only when the user has no active gateway key (`lib/onboarding-gateway-key.ts`, #286), and displays it once with a `Copy` button. The raw key lives in component memory alone, never `sessionStorage`. Coming back to B2 (a reload, or `Skip setup` then `Finish setup`) with a key already held shows that key's prefix and a `<your-gateway-key>` placeholder in the snippets, and `Mint new key` mints a fresh one on request.
-  - **Tabbed harness setup instructions** (`Claude Code` | `Codex` | `opencode` | `pi` | `Antigravity`, the last since #293), adapted from `deploy/CONNECT.md` with the deployment's real gateway URL (`http://localhost:4318` under local `docker compose`) and the freshly minted `tl_sk_…` key pre-interpolated into copyable snippets, plus links to full client docs (`docs/clients.md` / `deploy/CONNECT.md`). The Claude Code tab also gives a `~/.claude/settings.json` `env` block, which overrides shell exports, and sets `ANTHROPIC_API_KEY` only when no Claude subscription provider is connected (#285).
+  - **Tabbed harness setup instructions** (`Claude Code` | `Codex` | `opencode` | `pi` | `Antigravity`, the last since #293), adapted from `deploy/CONNECT.md` with the deployment's real gateway URL (`http://localhost:4318` under local `docker compose`) and the freshly minted `tl_sk_…` key pre-interpolated into copyable snippets, plus links to full client docs (`docs/internal/clients.md` / `deploy/CONNECT.md`). The Claude Code tab also gives a `~/.claude/settings.json` `env` block, which overrides shell exports, and sets `ANTHROPIC_API_KEY` only when no Claude subscription provider is connected (#285).
   - **Live connection check (non-blocking):**
     - Polls every 3 seconds for any captured request on the org (`requests` count > 0, or a lightweight `hasCapturedTraffic` field on onboarding status).
     - Shows `Listening for your first request…` → flips to `✓ Connected! Received your first request.` as soon as they send `"hi"` from their agent.
@@ -386,7 +386,7 @@ Avoid duplicating existing forms and validation logic in `control-plane/apps/ser
 - **Transcripts uploaded without git repos (`reposImported = 0`):**
   - E.g. sessions run in `~/Desktop` scratch folders with no git repo. Step 1's status explains that session replay needs git-backed sessions so sandboxes can check out the starting commit, and either lets them import a git project folder (`--dir`) or switch to Gateway capture.
 - **`mining_defaults` (`study_rubrics`) not written yet on fast boot:**
-  - The `replay` worker writes default rubrics into `mining_defaults` on startup (`docs/studies.md`, "Grading"). If the user reaches Step 4 while `studyOptions.defaults.rubrics` is still `null`, `POST /api/studies` without `rubrics` edits already uses the server/mining defaults; only opening the rubric editor waits on `defaults.rubrics`.
+  - The `replay` worker writes default rubrics into `mining_defaults` on startup (`docs/internal/studies.md`, "Grading"). If the user reaches Step 4 while `studyOptions.defaults.rubrics` is still `null`, `POST /api/studies` without `rubrics` edits already uses the server/mining defaults; only opening the rubric editor waits on `defaults.rubrics`.
 - **Single-model provider configuration:**
   - A comparison study requires at least 1 candidate model distinct from the baseline (`≥ 2` distinct models total, since effort defaults to `high` for both). Step 3 disables `Continue` with a clear prompt (`Select at least one model to compare against the baseline`) until ≥ 2 models are available or a second model/provider is added.
 - **Deployment without Docker sandboxes (`SANDBOX_PROVIDERS` unset on K8s):**

@@ -29,7 +29,7 @@ providers:
 
 Adding a second host for the same model (e.g., Claude Opus 5 from an Anthropic subscription and from Bedrock) creates a model-id namespace collision—only one provider can claim the bare name, so the other is renamed by hand (`bedrock-claude-opus-5`, `openai-platform-gpt-5.5`). Capability flags can silently drift between the two entries, producing the failure mode documented in `config.rs`: *"an omitted capability attracts traffic the model cannot serve."*
 
-Wire is set per provider, but some hosts serve different models over different wires. OpenCode Go serves each model over exactly one API shape and 500s on the others (`docs/opencode-go-provider.md`, "One model, one format"), so today one subscription is configured as three providers, one per wire.
+Wire is set per provider, but some hosts serve different models over different wires. OpenCode Go serves each model over exactly one API shape and 500s on the others (`docs/internal/opencode-go-provider.md`, "One model, one format"), so today one subscription is configured as three providers, one per wire.
 
 Model pricing is today a separate `models.json` file keyed on `(price_list, upstream_id)`, with no enforcement that a catalog entry points to an actual price.
 
