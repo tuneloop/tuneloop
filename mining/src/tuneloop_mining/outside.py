@@ -44,6 +44,7 @@ from . import reach, rules
 from .llm import Declined, ModelError, Usage
 from .reach import External, each, runs_code
 from .session import Call, applied, command_of, path_of
+from .start import home_of
 
 # 2: a session's other mirrored repos are checkouts of its sandbox (AL-223), so a call reading one is no longer
 # outside: every call is asked again. 3: so are the worktrees of the start's repo it worked in (AL-230). 4: a call
@@ -112,15 +113,21 @@ def _clip(text: str, n: int) -> str:
     )
 
 
+def _expand_home(path: str, home: str | None) -> str:
+    if home and (path == "~" or path.startswith("~/")):
+        return home + path[1:]
+    return path
+
+
 def heredoc_writes(cmd: str, base: str) -> list[tuple[str, str, bool]]:
     """(absolute path, content, append) for each file a shell line writes from a
     heredoc: `cat > f <<'EOF'`, `cat <<EOF > f`, `cat >> f`, `tee [-a] f`, in
     order. The folder follows the line's `cd`s and its variables; an unquoted
     delimiter's body is taken only when it expands nothing, and a path that
     still holds a variable is skipped."""
-    home = (re.match(r"^(/(?:Users|home)/[^/]+)", base) or [None])[0]
+    home = home_of(base)
     lines, out, env, here, i = cmd.split("\n"), [], {}, base, 0
-    resolve = lambda p: os.path.normpath(os.path.join(here, (home + p[1:]) if home and p.startswith("~/") else p))
+    resolve = lambda p: os.path.normpath(os.path.join(here, _expand_home(p, home)))
     while i < len(lines):
         line = lines[i]
         m = _HEREDOC.search(line)
@@ -199,11 +206,12 @@ class Files:
     def scripts(self, call: Call, cwd: str) -> dict[str, str]:
         """{path: source} of the code files a command runs that the session wrote."""
         here, cmd = self._here(call, cwd), command_of(call)
+        home = home_of(here) or home_of(cwd)
         m = re.match(r"\s*cd\s+(\S+)", cmd)
-        base = os.path.normpath(os.path.join(here, os.path.expanduser(m.group(1)))) if m else here
+        base = os.path.normpath(os.path.join(here, _expand_home(m.group(1), home))) if m else here
         out = {}
         for raw in _CODE_FILE.findall(cmd):
-            path = os.path.normpath(os.path.join(base, raw))
+            path = os.path.normpath(os.path.join(base, _expand_home(raw, home)))
             if path in self.content:
                 out[path] = self.content[path]
             elif hit := next((p for p in self.content if p.endswith("/" + raw.lstrip("./"))), None):

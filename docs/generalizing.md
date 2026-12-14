@@ -118,10 +118,7 @@ stops a stranger at the first step.
    outside-writes list and the viewer's Files tab miss these writes.
 5. **No empty-repo base.** `plan.py` always writes `"empty": False`, so a
    session that created its repo can't be replayed.
-6. **The worker's home stands in for the developer's.** `outside.Files.scripts`
-   expands `cd ~/x` with the worker's `HOME`. The two `home_of` functions
-   (`start.py`, `replay/cell.py`) also disagree on `/root`.
-7. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
+6. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
    though `crates/core/data/models.json` has changed 24 times since, so a stored
    cost can't say which rates priced it.
 8. **The defect code is inconsistent.**

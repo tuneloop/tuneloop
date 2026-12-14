@@ -68,8 +68,9 @@ class Checkout:
     worktree: bool = False
 
 
-def home_of(path: str) -> str | None:
-    m = re.match(r"^(/Users/[^/]+|/home/[^/]+|/root)(?:/|$)", path)
+def home_of(path: str | None) -> str | None:
+    """The developer's home folder, from a path in their session: `~` means what it meant there."""
+    m = re.match(r"^(/Users/[^/]+|/home/[^/]+|/root)(?:/|$)", path or "")
     return m.group(1) if m else None
 
 

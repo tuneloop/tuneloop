@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import gzip
 import json
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -40,6 +39,7 @@ from ..llm import Model, Unavailable
 from ..messages import Declined, ModelError
 from ..sandbox import Limits, Provider, SandboxError, SandboxUnavailable
 from ..session import unix
+from ..start import home_of
 from . import (
     attachments,
     cli_stub,
@@ -301,12 +301,6 @@ def stamped(message: str, when: float | None) -> str:
     if not when:
         return message
     return f"[Current time: {datetime.fromtimestamp(when, UTC).strftime('%a %Y-%m-%d %H:%M UTC')}]\n\n{message}"
-
-
-def home_of(cwd: str | None) -> str | None:
-    """The developer's home folder, from where the task starts: `~` means what it meant there."""
-    m = re.match(r"^(/Users/[^/]+|/home/[^/]+)(/|$)", cwd or "")
-    return m.group(1) if m else None
 
 
 def _times(session: dict) -> dict[str, float]:

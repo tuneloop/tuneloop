@@ -258,3 +258,37 @@ def test_the_model_names_the_programs_a_call_reached_outside_through_as_the_call
     got = classify(model, PROJECT, calls, classified=set(), judged=set())
     assert {f["tool_id"]: f["programs"] for f in got.classes} == {"bq": ["bq"], "py": ["kubectl"], "cat": []}
     assert "programs" in model.asked[0]["system"]
+
+
+def test_files_scripts_expands_tilde_against_the_developers_home_not_the_workers(monkeypatch):
+    from tuneloop_mining.outside import Files
+
+    monkeypatch.setenv("HOME", "/worker/other")
+    files = Files()
+    files.see(write("/home/dev/tools/probe.py", "print('dev')\n"), "/home/dev/repo")
+    files.see(write("/worker/other/tools/probe.py", "print('worker')\n"), "/home/dev/repo")
+    got = files.scripts(shell("cd ~/tools && python3 probe.py"), "/home/dev/repo")
+    assert got == {"/home/dev/tools/probe.py": "print('dev')\n"}
+
+    root_files = Files()
+    root_files.see(write("/root/tools/check.py", "print('root')\n"), "/root/repo")
+    root_files.see(write("/worker/other/tools/check.py", "print('worker')\n"), "/root/repo")
+    assert root_files.scripts(shell("cd ~/tools && python3 check.py"), "/root/repo") == {
+        "/root/tools/check.py": "print('root')\n"
+    }
+
+
+def test_home_of_agrees_on_root_across_start_and_cell():
+    from tuneloop_mining import start
+    from tuneloop_mining.replay import cell
+
+    for path, expected in (
+        ("/Users/dev/repo", "/Users/dev"),
+        ("/home/dev/repo", "/home/dev"),
+        ("/root/repo", "/root"),
+        ("/root", "/root"),
+        ("/workspaces/repo", None),
+        (None, None),
+    ):
+        assert start.home_of(path) == expected, path
+        assert cell.home_of(path) == expected, path
