@@ -45,11 +45,7 @@ stops a stranger at the first step.
    in to ghcr first. A package's visibility is set apart from the repository's
    *(inferred)*. Building from source (`docker-compose.build.yml`) needs no
    registry.
-3. **Our live cluster overlays are still in the tree.**
-   `deploy/clusters/tuneloop-router` and `deploy/clusters/tuneloop-k8s` hold
-   our account, ECR, hosts, certificate and role ARNs until moved to a private
-   deploy repository.
-4. **References an outsider can't follow.**
+3. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
