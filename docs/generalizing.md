@@ -130,12 +130,7 @@ stops a stranger at the first step.
    - So every tool in a captured pi session reads as `other`, and pi replays
      with a persistent shell. Any other client on the SDK's default user agent
      is read with pi's tool names.
-3. **The Codex title check scans the whole history.** `turn.rs`
-   `responses_requests_a_title` tests every input item, not the last. Once a
-   developer's own "Generate a … title" message is in the history, every later
-   Responses turn reads as a title side call, and the rebuild skips it
-   *(inferred)*.
-4. **Patch and notebook writes have no path.** Mining's `session.path_of` reads
+3. **Patch and notebook writes have no path.** Mining's `session.path_of` reads
    neither `target.paths` nor `notebook_path`. opencode's `apply_patch`
    (`patchText`) gets no path in the gateway or the import. So the grader's
    outside-writes list and the viewer's Files tab miss these writes.
