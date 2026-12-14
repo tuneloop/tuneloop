@@ -14,7 +14,7 @@ was deleted after task mining was removed (read it with
 `git show 7faf4b1^:docs/generalizing.md`). Its rows that still hold are carried
 over here; the last section lists the ones that don't.
 
-Status as of 2026-12-11, at `7176cef`. Every row was found by reading the code;
+Status as of 2026-12-14, at `158299fc`. Every row was found by reading the code;
 nothing was run. *(inferred)* marks a consequence that wasn't traced to the end.
 Rows name a file and a symbol rather than a line, so they survive edits. This is
 a living doc: when a row is fixed, delete it in the same PR.
@@ -74,7 +74,8 @@ stops a stranger at the first step.
 - **AWS to deploy.** `deploy.sh` is EKS and ECR, the Ingresses are ALB, the blob
   store is S3 (or a local folder), and ambient registry auth is ECR's.
 - **Kubernetes sandboxes can't build images.** So there's no recipe agent and no
-  per-repo image there, and the harness image can only be pulled from our ghcr.
+  per-repo image there; the harness image is pulled (overridable via
+  `SANDBOX_HARNESS_IMAGE`).
 - **Private package registries.** Nothing hands a snapshot install or a recipe
   build a registry token *(inferred)*.
 - **Non-Latin names.** Signal values must be printable ASCII, so task types
@@ -85,13 +86,13 @@ stops a stranger at the first step.
 
 ### Bugs found on the way
 
-3. **Patch and notebook writes have no path.** Mining's `session.path_of` reads
+1. **Patch and notebook writes have no path.** Mining's `session.path_of` reads
    neither `target.paths` nor `notebook_path`. opencode's `apply_patch`
    (`patchText`) gets no path in the gateway or the import. So the grader's
    outside-writes list and the viewer's Files tab miss these writes.
-5. **No empty-repo base.** `plan.py` always writes `"empty": False`, so a
+2. **No empty-repo base.** `plan.py` always writes `"empty": False`, so a
    session that created its repo can't be replayed.
-6. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
+3. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
    though `crates/core/data/models.json` has changed 24 times since, so a stored
    cost can't say which rates priced it.
 
@@ -374,5 +375,5 @@ All **tuning**: right for our traffic and machines, unchecked for anyone else's.
 - **The mirror is lost on every deploy.** It's on a persistent volume, synced in
   the background.
 - **The deploy files hard-code one account.** `deploy/k8s` is a base that names
-  no cluster, with an overlay per cluster. Our overlays are still the only ones
-  (above).
+  no cluster, with `deploy/clusters/example/` as a placeholder overlay and
+  `deploy/deploy.sh --overlay <dir>` for external overlays.
