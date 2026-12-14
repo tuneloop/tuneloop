@@ -92,3 +92,21 @@ describe('PUBLIC_GATEWAY_URL and resolveGatewayOrigin', () => {
     ).toBe('http://127.0.0.1:4318')
   })
 })
+
+describe('OPEN_SIGNUP', () => {
+  const withOpenSignup = (value: string | undefined) =>
+    loadServerConfig({
+      DATABASE_URL: 'postgres://cp.test/db',
+      ...(value === undefined ? {} : { OPEN_SIGNUP: value }),
+    }).openSignup
+
+  it('defaults to false and turns on only for true or 1', () => {
+    expect(withOpenSignup(undefined)).toBe(false)
+    expect(withOpenSignup('')).toBe(false)
+    expect(withOpenSignup('false')).toBe(false)
+    expect(withOpenSignup('0')).toBe(false)
+    expect(withOpenSignup('true')).toBe(true)
+    expect(withOpenSignup(' TRUE ')).toBe(true)
+    expect(withOpenSignup('1')).toBe(true)
+  })
+})

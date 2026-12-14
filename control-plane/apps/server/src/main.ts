@@ -69,6 +69,7 @@ const app = await buildApp({
   blobs,
   blobWriter,
   configKey,
+  openSignup: config.openSignup,
   cookieSecure: config.cookieSecure,
   publicOrigin: config.publicOrigin,
   publicGatewayUrl: config.publicGatewayUrl,

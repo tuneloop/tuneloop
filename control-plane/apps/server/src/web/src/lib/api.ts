@@ -108,7 +108,7 @@ export interface Member {
 
 export const auth = {
   me: () => api.get<Me>('/api/auth/me'),
-  bootstrap: () => api.get<{ anyOrgs: boolean }>('/api/auth/bootstrap'),
+  bootstrap: () => api.get<{ anyOrgs: boolean; signupOpen: boolean }>('/api/auth/bootstrap'),
   login: (email: string, password: string) => api.post<Me>('/api/auth/login', { email, password }),
   signup: (input: { email: string; password: string; orgName?: string; name?: string }) =>
     api.post<Me>('/api/auth/signup', input),

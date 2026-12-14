@@ -128,7 +128,6 @@ stops a stranger at the first step.
 | The sandbox egress policy excludes eksctl's default CIDRs. They're commented as placeholders, but they're real values, so `deploy.sh`'s `SET-` guard can't catch a VPC that differs, and sandboxes there could reach it. | `deploy/k8s/sandboxes/sandboxes.yaml` | env | quality (security) | `SET-VPC-CIDR` values, patched per overlay |
 | On Kubernetes, "no network" is a pod label the namespace's NetworkPolicies select. A cluster that doesn't enforce NetworkPolicy gives every sandbox the network *(inferred)*. | `mining/src/tuneloop_mining/sandbox/kubernetes.py` `NETWORK_LABEL` | env | quality (security) | Check enforcement in the provider's `check()` |
 | The sandbox guide covers EKS, AL2023 and ECR only. `REGISTRY_USERNAME`/`REGISTRY_PASSWORD`, which the code takes, go unmentioned. | `deploy/k8s/SANDBOXES.md` | env | quality | A generic section: any `runsc` RuntimeClass, any registry |
-| Both Ingresses are `internet-facing`, and anyone who reaches the control plane can sign up. | `deploy/k8s/gateway.yaml`, `control-plane.yaml`; `TBD.md` | env | quality (security) | Internal by default, or signup closed after the first admin |
 
 ## CI and images
 
