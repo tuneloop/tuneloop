@@ -478,9 +478,11 @@ and under `patches`, one for mining and one like it for the replay workers
 ```
 
 The component's egress policy keeps sandboxes out of the VPC, the pods and
-the services, by CIDR: check its values (in
-[`sandboxes.yaml`](../k8s/sandboxes/sandboxes.yaml)) against the cluster's,
-and patch them in the overlay where they differ.
+the services, by CIDR. [`sandboxes.yaml`](../k8s/sandboxes/sandboxes.yaml)
+leaves `SET-VPC-CIDR`, `SET-POD-CIDR` and `SET-SERVICE-CIDR` placeholders so
+`deploy.sh` refuses to deploy until the cluster overlay patches
+`NetworkPolicy/egress-to-internet` with the cluster's real CIDRs (keeping
+`169.254.169.254/32`):
 
 ```bash
 aws ec2 describe-vpcs --region "$AWS_REGION" --vpc-ids "$VPC" \

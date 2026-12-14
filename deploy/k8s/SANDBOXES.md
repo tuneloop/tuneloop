@@ -77,11 +77,26 @@ every pod in `tuneloop` (which has no policies) lose their network as they
 restart. In the default mode a new pod is open until its policies are
 applied.
 
-Then check the CIDRs in [`sandboxes/sandboxes.yaml`](sandboxes/sandboxes.yaml)'s
-`egress-to-internet` policy against the cluster's (the VPC, pod and service
-CIDRs; eksctl's VPC defaults to 192.168.0.0/16, and EKS then gives services
-10.100.0.0/16). Where they differ, the cluster's overlay patches them.
-`deploy.sh` applies the component's objects before mining and replay.
+Then patch the `SET-*-CIDR` placeholders in
+[`sandboxes/sandboxes.yaml`](sandboxes/sandboxes.yaml)'s `egress-to-internet`
+policy in the cluster's overlay with the cluster's VPC, pod and service CIDRs
+(plus any peered VPCs, VPNs or Transit Gateway routes; keep
+`169.254.169.254/32` for instance metadata):
+
+```yaml
+- target: {kind: NetworkPolicy, name: egress-to-internet, namespace: tuneloop-sandboxes}
+  patch: |
+    - op: replace
+      path: /spec/egress/0/to/0/ipBlock/except
+      value:
+        - 169.254.169.254/32
+        - <vpc-cidr>
+        - <pod-cidr>
+        - <service-cidr>
+```
+
+`deploy.sh` refuses to deploy while any `SET-` placeholder remains, and applies
+the component's objects before mining and replay.
 
 ## 3. ECR and IAM
 

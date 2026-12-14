@@ -68,18 +68,18 @@ spec:
             cidr: 0.0.0.0/0
             except:
               - 169.254.169.254/32  # instance metadata: the node's IAM role
-              # PLACEHOLDER: the VPC's CIDR (and any secondary CIDRs).
+              # Patch this `except` list in the cluster overlay with the cluster's
+              # VPC CIDR (and any secondary CIDRs), pod CIDR, service CIDR, and any
+              # peered VPCs, VPNs or Transit Gateway routes. `deploy.sh` refuses to
+              # deploy while any `SET-` placeholder remains.
               #   aws ec2 describe-vpcs --vpc-ids <vpc> --query 'Vpcs[].CidrBlockAssociationSet[].CidrBlock'
-              - 192.168.0.0/16
-              # PLACEHOLDER: the pod CIDR. With the VPC CNI pods take VPC
-              # addresses, so this is the VPC's, unless custom networking
-              # puts them on a secondary CIDR, often in 100.64.0.0/10.
-              - 100.64.0.0/10
-              # PLACEHOLDER: the service CIDR.
+              - SET-VPC-CIDR
+              # With the VPC CNI pods take VPC addresses, unless custom networking
+              # puts them on a secondary CIDR (often in 100.64.0.0/10).
+              - SET-POD-CIDR
               #   aws eks describe-cluster --name <cluster> \
               #     --query cluster.kubernetesNetworkConfig.serviceIpv4Cidr
-              - 10.100.0.0/16
-              # Add peered VPCs, VPNs and Transit Gateway routes here too.
+              - SET-SERVICE-CIDR
     - to:
         - namespaceSelector:
             matchLabels:
