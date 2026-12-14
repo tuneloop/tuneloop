@@ -47,21 +47,24 @@ them ([SANDBOXES.md](SANDBOXES.md)).
 The manifests here are a [Kustomize](https://kustomize.io) base
 ([kustomization.yaml](kustomization.yaml)) that names no cluster: images are
 bare names, hosts are `example.com`, and no ServiceAccount names an IAM role.
-Each cluster is an overlay of it, in `deploy/clusters/<name>/`:
+Start from [`deploy/clusters/example/`](../clusters/example) to create an
+overlay for your cluster (either in a separate private deploy repository passed
+via `deploy/deploy.sh --overlay <dir>`, or under `deploy/clusters/<name>/`):
 
 - `kustomization.yaml`: the images' registry, the hosts and certificates, the
   control plane's origin, the ServiceAccounts' roles, and, for sandboxes in
   the cluster, the [`sandboxes`](sandboxes) component and its snapshot
   registry;
-- `cluster.env`: what `deploy.sh` needs besides, its cloud name, region,
-  registry and AWS profile;
+- `cluster.env`: what `deploy.sh` needs besides — its cloud name, region,
+  registry, and optional default AWS profile;
 - `secrets.yaml`: the cluster's Secret, which git ignores
   ([secrets.example.yaml](secrets.example.yaml)).
 
-`deploy/deploy.sh --cluster <name>` renders the overlay with each of our images
-pinned to the commit it deploys (never a shared `:latest`, which a deploy to
-one cluster would change under another), refuses a render that still holds a
-placeholder, and applies it one part at a time. Each object is labelled
+`deploy/deploy.sh --overlay <dir>` (or `--cluster <name>`, reading from
+`$CLUSTERS_DIR`, default `deploy/clusters`) renders the overlay with each of
+our images pinned to the commit it deploys (never a shared `:latest`, which a
+deploy to one cluster would change under another), refuses a render that still
+holds a placeholder, and applies it one part at a time. Each object is labelled
 `tuneloop.dev/part`, so a part is `kubectl apply -l tuneloop.dev/part=<part>`:
 
 1. `namespace`, then the cluster's `secrets.yaml`;
@@ -75,10 +78,11 @@ placeholder, and applies it one part at a time. Each object is labelled
 To see what a deploy would change before it does:
 
 ```bash
-deploy/deploy.sh --cluster <name> --dry-run        # renders deploy/.render/<name>/all.yaml, pinned to HEAD
+deploy/deploy.sh --overlay <dir> --dry-run         # renders deploy/.render/<name>/all.yaml, pinned to HEAD
 kubectl diff -f deploy/.render/<name>/all.yaml --context <its context>
 ```
 
-Left out of the base: [classify-job.yaml](classify-job.yaml), a Job made by
-hand with `kubectl create`, which names the first cluster's image; and
-[studies-nodegroup.yaml](studies-nodegroup.yaml), eksctl's.
+Left out of the base: [classify-job.yaml](classify-job.yaml), a one-off Job
+template run with `kubectl create` (substituting the gateway's running image);
+and [studies-nodegroup.yaml](studies-nodegroup.yaml), an eksctl template for the
+studies node pool.

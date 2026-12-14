@@ -16,7 +16,9 @@ deploy/k8s/secrets.yaml
 __pycache__/
 /mirrors
 
-# Each cluster's secrets (deploy/clusters/<name>/secrets.yaml), and what
-# deploy.sh renders from its overlay.
+# Local cluster overlays (keep only the example template in git), any secrets,
+# and what deploy.sh renders from an overlay.
+deploy/clusters/*
+!deploy/clusters/example/
 deploy/clusters/*/secrets.yaml
 deploy/.render/

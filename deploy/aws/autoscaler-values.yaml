@@ -1,7 +1,8 @@
-# The cluster autoscaler's chart values (deploy/aws/README.md, step 6):
+# The cluster autoscaler's chart values (deploy/aws/README.md, step 6).
+# Replace SET-CLUSTER-NAME and SET-AWS-REGION before running:
 #
 #   helm install cluster-autoscaler autoscaler/cluster-autoscaler --version 9.60.0 \
-#     -n kube-system -f deploy/aws/autoscaler-values.yaml
+#     -n kube-system -f <your-autoscaler-values.yaml>
 #
 # It sizes the sandbox node group alone: a sandbox that no node has room for
 # adds a node, up to the group's maxSize, and a node that has run no sandbox
@@ -9,17 +10,17 @@
 # stay as eksctl made them.
 fullnameOverride: cluster-autoscaler
 cloudProvider: aws
-awsRegion: us-east-1
+awsRegion: SET-AWS-REGION
 image:
   tag: v1.37.0 # the cluster's minor version: it simulates the scheduler, and versions apart differ subtly
 autoDiscovery:
-  clusterName: tuneloop-k8s
+  clusterName: SET-CLUSTER-NAME
   # A group is the autoscaler's only if its Auto Scaling group has every one
   # of these tags: EKS puts the first two on every managed group's, step 6 the
   # third on the sandbox group's alone.
   tags:
     - k8s.io/cluster-autoscaler/enabled
-    - k8s.io/cluster-autoscaler/tuneloop-k8s
+    - k8s.io/cluster-autoscaler/SET-CLUSTER-NAME
     - tuneloop.dev/autoscaled
 rbac:
   serviceAccount:

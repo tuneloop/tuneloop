@@ -21,23 +21,32 @@ to run them in this cluster instead, under gVisor, so that repositories,
 sessions and snapshots never leave the AWS account. With it, an organization
 can pick either.
 
-The values below are the second cluster's, `tuneloop-k8s` in account
-`762233744949`, `us-east-1`. For another installation, change them as you go:
-the cluster's name, the account, the region, and every name derived from them.
+Set these variables once per shell before running the commands below (pick
+names for your cluster, region, availability zones, and domain):
+
+```bash
+export CLUSTER=tuneloop-prod
+export AWS_ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+export AWS_REGION=us-east-1
+export AZ_A="${AWS_REGION}a"
+export AZ_B="${AWS_REGION}b"
+export DOMAIN=example.com               # serves gateway.$DOMAIN and control.$DOMAIN
+export BUCKET="${CLUSTER}-blobs-${AWS_ACCOUNT_ID}"
+```
 
 ## 0. Tools
 
-- `aws` (v2), signed in to the account. Here that is an SSO profile, and
-  every command below expects it in the environment:
+- `aws` (v2), signed in to your AWS account. If you use an SSO or named
+  profile, export it once so `aws`, `eksctl`, `kubectl`, and `helm` all pick it
+  up:
 
   ```bash
-  export AWS_PROFILE=AdministratorAccess-762233744949
-  aws sso login        # again whenever a command fails refreshing its SSO token
+  export AWS_PROFILE=<your-aws-profile>
+  aws sso login        # if using SSO; re-run whenever the token expires
   aws sts get-caller-identity
   ```
 
-  eksctl, kubectl and helm all read it from there. An expired SSO session
-  shows up in each as its own error, `InvalidGrantException` from eksctl.
+  An expired SSO session shows up in eksctl as `InvalidGrantException`.
 - `eksctl` new enough to know the cluster's Kubernetes version (0.232.0 for
   1.37), `kubectl` within one minor version of the cluster, and `helm`.
 
@@ -70,38 +79,41 @@ The bucket is private, and objects are encrypted with S3's own keys (both are
 S3's defaults for a new bucket).
 
 ```bash
-aws s3api create-bucket --bucket tuneloop-k8s-blobs-762233744949 --region us-east-1
+aws s3api create-bucket --bucket "$BUCKET" --region "$AWS_REGION"
 ```
 
-Outside `us-east-1`, add `--create-bucket-configuration LocationConstraint=<region>`.
+Outside `us-east-1`, add `--create-bucket-configuration LocationConstraint="$AWS_REGION"`.
 
 One policy, for every pod that touches it: read, write and list. A `HEAD`
 request is authorized by `s3:GetObject`. Nothing deletes.
 
 ```bash
-aws iam create-policy --policy-name tuneloop-k8s-blobs --policy-document '{
-  "Version": "2012-10-17",
-  "Statement": [{
-    "Effect": "Allow",
-    "Action": ["s3:GetObject", "s3:PutObject", "s3:ListBucket"],
-    "Resource": ["arn:aws:s3:::tuneloop-k8s-blobs-762233744949",
-                 "arn:aws:s3:::tuneloop-k8s-blobs-762233744949/*"]
+aws iam create-policy --policy-name "${CLUSTER}-blobs" --policy-document "{
+  \"Version\": \"2012-10-17\",
+  \"Statement\": [{
+    \"Effect\": \"Allow\",
+    \"Action\": [\"s3:GetObject\", \"s3:PutObject\", \"s3:ListBucket\"],
+    \"Resource\": [\"arn:aws:s3:::${BUCKET}\",
+                 \"arn:aws:s3:::${BUCKET}/*\"]
   }]
-}'
+}"
 ```
 
-Its ARN, `arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs`, is the one
+Its ARN, `arn:aws:iam::${AWS_ACCOUNT_ID}:policy/${CLUSTER}-blobs`, is the one
 `cluster.yaml` attaches to the pods' roles.
 
 ## 2. The cluster
 
-[`cluster.yaml`](cluster.yaml) is the whole cluster: its VPC, the control
-plane, the pods' IAM roles, the add-ons, and two node groups. Its comments say
-why each part is as it is.
+[`cluster.yaml`](cluster.yaml) is a template for the whole cluster: its VPC,
+the control plane, the pods' IAM roles, the add-ons, and two node groups. Its
+comments say why each part is as it is. Copy it (for example into your private
+deploy repository or a working copy) and replace every `SET-*` placeholder
+(`SET-CLUSTER-NAME`, `SET-AWS-REGION`, `SET-AZ-A`, `SET-AZ-B`,
+`SET-AWS-ACCOUNT-ID`), then run:
 
 ```bash
-eksctl create cluster -f deploy/aws/cluster.yaml --dry-run   # checks it, makes nothing
-caffeinate -i eksctl create cluster -f deploy/aws/cluster.yaml
+eksctl create cluster -f <your-cluster.yaml> --dry-run   # checks it, makes nothing
+caffeinate -i eksctl create cluster -f <your-cluster.yaml>
 ```
 
 It takes about 20 minutes, and it adds a context for the cluster to
@@ -113,8 +125,8 @@ is done. Then:
 
 ```bash
 kubectl get nodes -L tuneloop.io/pool     # two system nodes, one studies node
-eksctl get addons --cluster tuneloop-k8s --region us-east-1
-eksctl get iamserviceaccount --cluster tuneloop-k8s --region us-east-1
+eksctl get addons --cluster "$CLUSTER" --region "$AWS_REGION"
+eksctl get iamserviceaccount --cluster "$CLUSTER" --region "$AWS_REGION"
 ```
 
 The three `tuneloop` roles are listed with no ServiceAccount behind them yet:
@@ -124,7 +136,7 @@ the manifests make those in step 5.
   already has one needs role names of its own, or `create cluster` fails
   halfway, at the role that exists.
 - **A failed `create cluster`** leaves its CloudFormation stacks behind.
-  `eksctl delete cluster -f deploy/aws/cluster.yaml` removes what it made,
+  `eksctl delete cluster -f <your-cluster.yaml>` removes what it made,
   before trying again.
 
 ## 3. The load balancer controller and the default StorageClass
@@ -136,15 +148,15 @@ region and the VPC are given rather than looked up from the node's instance
 metadata, which a pod may not be able to reach.
 
 ```bash
-VPC=$(aws eks describe-cluster --name tuneloop-k8s --region us-east-1 \
+VPC=$(aws eks describe-cluster --name "$CLUSTER" --region "$AWS_REGION" \
         --query cluster.resourcesVpcConfig.vpcId --output text)
 helm repo add eks https://aws.github.io/eks-charts && helm repo update eks
 helm install aws-load-balancer-controller eks/aws-load-balancer-controller \
   -n kube-system \
-  --set clusterName=tuneloop-k8s \
+  --set clusterName="$CLUSTER" \
   --set serviceAccount.create=false \
   --set serviceAccount.name=aws-load-balancer-controller \
-  --set region=us-east-1 \
+  --set region="$AWS_REGION" \
   --set vpcId="$VPC"
 kubectl rollout status deployment/aws-load-balancer-controller -n kube-system
 ```
@@ -170,29 +182,26 @@ defaults leave which one a volume gets to Kubernetes:
 
 ## 4. The certificate and DNS
 
-The gateway and the control plane each get a hostname, served by one ALB
-with one certificate for both. Here they are `gateway-k8s.tuneloop.io` and
-`control-k8s.tuneloop.io`, and `tuneloop.io`'s DNS is at GoDaddy, so records
-are added there by hand. With the zone in Route 53, the same records go
-there.
+The gateway and the control plane each get a hostname (`gateway.${DOMAIN}` and
+`control.${DOMAIN}`), served by one ALB with one certificate for both:
 
 ```bash
-CERT=$(aws acm request-certificate --region us-east-1 \
-         --domain-name gateway-k8s.tuneloop.io \
-         --subject-alternative-names control-k8s.tuneloop.io \
+CERT=$(aws acm request-certificate --region "$AWS_REGION" \
+         --domain-name "gateway.${DOMAIN}" \
+         --subject-alternative-names "control.${DOMAIN}" \
          --validation-method DNS --query CertificateArn --output text)
 echo "$CERT"
-aws acm describe-certificate --region us-east-1 --certificate-arn "$CERT" \
+aws acm describe-certificate --region "$AWS_REGION" --certificate-arn "$CERT" \
   --query 'Certificate.DomainValidationOptions[].ResourceRecord' --output table
 ```
 
 `describe-certificate` can list the records empty for a few seconds after the
-request; run it again. Add each record as a CNAME at the DNS host. GoDaddy
-appends the zone itself, so enter the name without `.tuneloop.io` and the
-value without its trailing dot. Then:
+request; run it again. Add each record as a CNAME in your DNS provider (Route 53
+or an external registrar — note that many registrars append your zone
+automatically, so strip `.${DOMAIN}` from the record name if required). Then:
 
 ```bash
-aws acm wait certificate-validated --region us-east-1 --certificate-arn "$CERT"
+aws acm wait certificate-validated --region "$AWS_REGION" --certificate-arn "$CERT"
 ```
 
 It prints nothing when the certificate is issued: the silence is the
@@ -206,35 +215,41 @@ deployed the Ingresses.
 ## 5. The cluster's overlay, its secrets, and the first deploy
 
 The manifests in [`deploy/k8s`](../k8s) are a base that names no cluster.
-Each cluster is an overlay of them, `deploy/clusters/<name>`, with a
-`cluster.env` beside it, and `deploy/deploy.sh --cluster <name>` builds this
-commit's three images, renders the overlay with each pinned to the commit,
-and applies it part by part ([../k8s/README.md](../k8s/README.md)).
+Each cluster is an overlay of them with a `cluster.env` beside its
+`kustomization.yaml`. Keep your cluster overlays in a separate private deploy
+repository and pass `--overlay <dir>` (or place them under
+`deploy/clusters/<name>` and pass `--cluster <name>`): `deploy/deploy.sh`
+builds this commit's three images, renders the overlay with each pinned to the
+commit, and applies it part by part ([../k8s/README.md](../k8s/README.md)).
 
-**The overlay.** [`deploy/clusters/tuneloop-k8s`](../clusters/tuneloop-k8s)
-is this one's. Put the certificate's ARN from step 4 in place of both
-`SET-FROM-STEP-4`, check that it renders, and commit it, since `deploy.sh`
-deploys only a clean tree:
+**The overlay.** Copy [`deploy/clusters/example`](../clusters/example) to your
+overlay directory (for example `OVERLAY=../my-deploy-repo/clusters/$CLUSTER`),
+and replace every `SET-*` and `example.com` placeholder:
+
+- in `kustomization.yaml`: the images' registry, the two hosts, both
+  `SET-CERT-ARN` values (from step 4's `$CERT`), the control plane's origin and
+  public gateway URL, and the three role ARNs (`cluster.yaml`'s `roleName`s);
+- in `cluster.env`: `CLUSTER_NAME`, `REGION`, `REGISTRY`, and (optionally)
+  `DEFAULT_AWS_PROFILE`.
+
+`deploy.sh` refuses a render that still holds a `SET-…` or `example.com`.
+Check that your overlay renders cleanly (if your overlay lives in a separate
+repo, `deploy/deploy.sh --overlay "$OVERLAY" --dry-run` stages and renders it
+for you):
 
 ```bash
-kubectl kustomize deploy/clusters/tuneloop-k8s | grep -E 'host:|certificate-arn|role-arn'
-git commit -am "Give tuneloop-k8s its certificate"
+deploy/deploy.sh --overlay "$OVERLAY" --dry-run
+grep -E 'host:|certificate-arn|role-arn' "deploy/.render/${CLUSTER}/all.yaml"
 ```
 
-For another installation, copy the folder and change, in `kustomization.yaml`,
-the images' registry, the two hosts, the certificate, the control plane's
-origin and the three role ARNs (`cluster.yaml`'s `roleName`s); and in
-`cluster.env`, the cluster's name, region, registry and AWS profile.
-`deploy.sh` refuses a render that still holds a `SET-…` or `example.com`.
-
-**The secrets**, one Secret the pods read, in a file git ignores. The
-database password and the configuration key are made here and never
-printed:
+**The secrets**, one Secret the pods read, in a file git ignores (`secrets.yaml`
+beside `kustomization.yaml`). The database password and the configuration key
+are made here and never printed:
 
 ```bash
 umask 077
 PG=$(openssl rand -hex 24)
-cat > deploy/clusters/tuneloop-k8s/secrets.yaml <<SECRET
+cat > "${OVERLAY}/secrets.yaml" <<SECRET
 apiVersion: v1
 kind: Secret
 metadata:
@@ -245,7 +260,7 @@ stringData:
   DATABASE_URL: "postgres://router:${PG}@postgres:5432/router"
   POSTGRES_PASSWORD: "${PG}"
   TUNELOOP_CONFIG_KEY: "$(openssl rand -hex 32)"
-  BLOB_S3_BUCKET: "tuneloop-k8s-blobs-762233744949"
+  BLOB_S3_BUCKET: "${BUCKET}"
 SECRET
 unset PG
 ```
@@ -257,15 +272,15 @@ says more). `POSTGRES_PASSWORD` is read only when the database is first made:
 changing it later changes nothing in Postgres.
 
 **The first deploy.** `deploy.sh` runs the Rust tests, builds and pushes the
-three images (the ECR login and the `tuneloop` buildx builder are in
-[../README.md](../README.md)), then applies: the namespace, the secrets, the
-ServiceAccounts, Postgres (only when it doesn't exist yet), Redis, the
-gateway, the sessions worker, mining, the replay workers and the control
-plane, each waited for.
+three images (the ECR repositories, ECR login and the `tuneloop` buildx builder
+are in [../README.md](../README.md)), then applies: the namespace, the secrets,
+the ServiceAccounts, Postgres (only when it doesn't exist yet), Redis, the
+gateway, the sessions worker, mining, the replay workers and the control plane,
+each waited for.
 
 ```bash
-deploy/deploy.sh --cluster tuneloop-k8s --dry-run   # what it would do
-deploy/deploy.sh --cluster tuneloop-k8s
+deploy/deploy.sh --overlay "$OVERLAY" --dry-run   # what it would do
+deploy/deploy.sh --overlay "$OVERLAY"
 ```
 
 It finds the kubectl context by the cluster's API endpoint, whatever the
@@ -277,7 +292,7 @@ deploy images already in ECR, built from an earlier commit whose code is the
 same, with this commit's manifests; it skips the tests:
 
 ```bash
-deploy/deploy.sh --cluster tuneloop-k8s --images <commit>
+deploy/deploy.sh --overlay "$OVERLAY" --images <commit>
 ```
 
 **The hosts' records.** The Ingresses now have their ALB, one for both:
@@ -286,12 +301,13 @@ deploy/deploy.sh --cluster tuneloop-k8s --images <commit>
 kubectl get ingress -n tuneloop    # ADDRESS: k8s-tuneloop-….elb.amazonaws.com
 ```
 
-Add `gateway-k8s` and `control-k8s` as CNAMEs to that address at the DNS
-host. The ALB takes a few minutes to become active. Then:
+Add `gateway.${DOMAIN}` and `control.${DOMAIN}` as CNAMEs (or Route 53 Alias
+records) pointing to that address. The ALB takes a few minutes to become
+active. Then:
 
 ```bash
-curl -s https://gateway-k8s.tuneloop.io/healthz
-open https://control-k8s.tuneloop.io
+curl -s "https://gateway.${DOMAIN}/healthz"
+open "https://control.${DOMAIN}"
 ```
 
 `/healthz` answers with the gateway's counters, `traces_dropped` among them.
@@ -317,12 +333,12 @@ not strict: strict mode denies every pod in every namespace until a policy
 allows it, CoreDNS and the `tuneloop` pods (which have none) included.
 
 ```bash
-ROLE=$(aws eks describe-addon --cluster-name tuneloop-k8s --region us-east-1 \
+ROLE=$(aws eks describe-addon --cluster-name "$CLUSTER" --region "$AWS_REGION" \
          --addon-name vpc-cni --query addon.serviceAccountRoleArn --output text)
-aws eks update-addon --cluster-name tuneloop-k8s --region us-east-1 --addon-name vpc-cni \
+aws eks update-addon --cluster-name "$CLUSTER" --region "$AWS_REGION" --addon-name vpc-cni \
   --service-account-role-arn "$ROLE" --configuration-values '{"enableNetworkPolicy":"true"}'
 kubectl rollout status ds/aws-node -n kube-system
-aws eks wait addon-active --cluster-name tuneloop-k8s --region us-east-1 --addon-name vpc-cni
+aws eks wait addon-active --cluster-name "$CLUSTER" --region "$AWS_REGION" --addon-name vpc-cni
 kubectl get ds aws-node -n kube-system -o yaml | grep -- --enable-network-policy   # =true
 ```
 
@@ -349,20 +365,20 @@ base image push the same tag), and no lifecycle rule expires tagged images,
 since a task's snapshot is its benchmark.
 
 ```bash
-aws ecr create-repository --repository-name tuneloop-k8s-snapshots --region us-east-1
-aws iam create-policy --policy-name tuneloop-k8s-snapshots --policy-document '{
-  "Version": "2012-10-17",
-  "Statement": [
-    {"Effect": "Allow", "Action": "ecr:GetAuthorizationToken", "Resource": "*"},
-    {"Effect": "Allow",
-     "Action": ["ecr:BatchCheckLayerAvailability", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
-                "ecr:ListImages", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
-                "ecr:CompleteLayerUpload", "ecr:PutImage"],
-     "Resource": "arn:aws:ecr:us-east-1:762233744949:repository/tuneloop-k8s-snapshots"}
+aws ecr create-repository --repository-name "${CLUSTER}-snapshots" --region "$AWS_REGION"
+aws iam create-policy --policy-name "${CLUSTER}-snapshots" --policy-document "{
+  \"Version\": \"2012-10-17\",
+  \"Statement\": [
+    {\"Effect\": \"Allow\", \"Action\": \"ecr:GetAuthorizationToken\", \"Resource\": \"*\"},
+    {\"Effect\": \"Allow\",
+     \"Action\": [\"ecr:BatchCheckLayerAvailability\", \"ecr:BatchGetImage\", \"ecr:GetDownloadUrlForLayer\",
+                \"ecr:ListImages\", \"ecr:InitiateLayerUpload\", \"ecr:UploadLayerPart\",
+                \"ecr:CompleteLayerUpload\", \"ecr:PutImage\"],
+     \"Resource\": \"arn:aws:ecr:${AWS_REGION}:${AWS_ACCOUNT_ID}:repository/${CLUSTER}-snapshots\"}
   ]
-}'
-aws iam attach-role-policy --role-name tuneloop-k8s-mining \
-  --policy-arn arn:aws:iam::762233744949:policy/tuneloop-k8s-snapshots
+}"
+aws iam attach-role-policy --role-name "${CLUSTER}-mining" \
+  --policy-arn "arn:aws:iam::${AWS_ACCOUNT_ID}:policy/${CLUSTER}-snapshots"
 ```
 
 Our base image is public (`ghcr.io/tuneloop/sandbox`) and is copied into the
@@ -379,8 +395,11 @@ Keep the organizations' "Sandboxes at once" within that, or raise `maxSize`.
 A sandbox with no room waits 15 minutes, then is handed back to wait again
 ([../k8s/SANDBOXES.md](../k8s/SANDBOXES.md), "Where sandboxes run").
 
+Replace `SET-CLUSTER-NAME` and `SET-AWS-REGION` in a copy of
+[`sandboxes-nodegroup.yaml`](sandboxes-nodegroup.yaml), then run:
+
 ```bash
-caffeinate -i eksctl create nodegroup -f deploy/aws/sandboxes-nodegroup.yaml
+caffeinate -i eksctl create nodegroup -f <your-sandboxes-nodegroup.yaml>
 ```
 
 **The cluster autoscaler**, so the group has nodes only while sandboxes
@@ -398,18 +417,22 @@ alone: the others hold Postgres and mining's volume. Three parts:
 - the chart, at the cluster's minor version,
   [`autoscaler-values.yaml`](autoscaler-values.yaml).
 
+Replace `SET-CLUSTER-NAME` and `SET-AWS-REGION` in copies of
+[`autoscaler.yaml`](autoscaler.yaml) and
+[`autoscaler-values.yaml`](autoscaler-values.yaml), then run:
+
 ```bash
-eksctl create iamserviceaccount -f deploy/aws/autoscaler.yaml --approve
-ASG=$(aws eks describe-nodegroup --cluster-name tuneloop-k8s --region us-east-1 --nodegroup-name sandboxes \
+eksctl create iamserviceaccount -f <your-autoscaler.yaml> --approve
+ASG=$(aws eks describe-nodegroup --cluster-name "$CLUSTER" --region "$AWS_REGION" --nodegroup-name sandboxes \
         --query 'nodegroup.resources.autoScalingGroups[0].name' --output text)
 tag() { echo "ResourceId=$ASG,ResourceType=auto-scaling-group,Key=$1,Value=$2,PropagateAtLaunch=false"; }
-aws autoscaling create-or-update-tags --region us-east-1 --tags \
+aws autoscaling create-or-update-tags --region "$AWS_REGION" --tags \
   "$(tag tuneloop.dev/autoscaled true)" \
   "$(tag k8s.io/cluster-autoscaler/node-template/label/tuneloop.dev/sandboxes true)" \
   "$(tag k8s.io/cluster-autoscaler/node-template/taint/tuneloop.dev/sandboxes true:NoSchedule)"
 helm repo add autoscaler https://kubernetes.github.io/autoscaler && helm repo update autoscaler
 helm install cluster-autoscaler autoscaler/cluster-autoscaler --version 9.60.0 \
-  -n kube-system -f deploy/aws/autoscaler-values.yaml
+  -n kube-system -f <your-autoscaler-values.yaml>
 kubectl rollout status deployment/cluster-autoscaler -n kube-system
 kubectl logs -n kube-system deployment/cluster-autoscaler | grep 'Registering ASG'   # eks-sandboxes-…, and no other
 ```
@@ -425,8 +448,9 @@ a sandbox runs on: sandbox pods have no controller, and say
 `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` as well.
 
 **The cluster's overlay** takes the `sandboxes` component and names the
-repository, as [`deploy/clusters/tuneloop-k8s`](../clusters/tuneloop-k8s)
-does: under `resources`,
+repository (uncomment the optional block in
+[`deploy/clusters/example/kustomization.yaml`](../clusters/example/kustomization.yaml)):
+under `resources`,
 
 ```yaml
 components:
@@ -450,7 +474,7 @@ and under `patches`, one for mining and one like it for the replay workers
               - name: mining
                 env:
                   - name: SNAPSHOT_REGISTRY
-                    value: 762233744949.dkr.ecr.us-east-1.amazonaws.com/tuneloop-k8s-snapshots
+                    value: <AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/<CLUSTER>-snapshots
 ```
 
 The component's egress policy keeps sandboxes out of the VPC, the pods and
@@ -459,17 +483,17 @@ the services, by CIDR: check its values (in
 and patch them in the overlay where they differ.
 
 ```bash
-aws ec2 describe-vpcs --region us-east-1 --vpc-ids "$VPC" \
+aws ec2 describe-vpcs --region "$AWS_REGION" --vpc-ids "$VPC" \
   --query 'Vpcs[].CidrBlockAssociationSet[].CidrBlock'                      # 192.168.0.0/16
-aws eks describe-cluster --name tuneloop-k8s --region us-east-1 \
+aws eks describe-cluster --name "$CLUSTER" --region "$AWS_REGION" \
   --query cluster.kubernetesNetworkConfig.serviceIpv4Cidr                   # 10.100.0.0/16
 ```
 
-Commit it and deploy, as in step 5. The sandbox namespace, its policies and
-mining's RBAC there go in before mining and the replay workers roll.
+Deploy, as in step 5. The sandbox namespace, its policies and mining's RBAC
+there go in before mining and the replay workers roll.
 
 ```bash
-deploy/deploy.sh --cluster tuneloop-k8s
+deploy/deploy.sh --overlay "$OVERLAY"
 ```
 
 **A pod under gVisor**, to see the runtime work before a session does:

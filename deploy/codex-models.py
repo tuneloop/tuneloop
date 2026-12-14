@@ -17,7 +17,7 @@ advertises with `[1m]`, 200K otherwise.
 Usage:
     codex debug models --bundled > /tmp/codex-bundled.json
     TUNELOOP_API_KEY=... deploy/codex-models.py \\
-        --gateway https://gateway-int.tuneloop.io \\
+        --gateway https://gateway.example.com \\
         --bundled /tmp/codex-bundled.json > ~/.codex/tuneloop-models.json
 
 The key is read from the environment and sent only to the gateway.

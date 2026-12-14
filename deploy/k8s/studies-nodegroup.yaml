@@ -1,7 +1,7 @@
 # The nodes mining (mining.yaml) and the replay workers (replay.yaml) run on,
-# created once:
+# created once (replace SET-* placeholders before running):
 #
-#   AWS_PROFILE=AdministratorAccess-762233744949 \
+#   AWS_PROFILE=<profile> \
 #     eksctl create nodegroup -f deploy/k8s/studies-nodegroup.yaml
 #
 # Its taint keeps everything else off them, and both Deployments ask for
@@ -10,23 +10,23 @@
 # first evicted. Create it before deploying those two, or their pods stay
 # Pending.
 #
-# In us-east-1b only: mining's mirrors are an EBS volume there
-# (`mining-mirrors`), and an EBS volume attaches only in its own zone.
+# Pin to a single availability zone matching the mirrors EBS volume
+# (`mining-mirrors`), since an EBS volume attaches only in its own zone.
 #
 # One m6i.xlarge (4 vCPU, 16 GiB) holds both replay pods at `--parallel 8`
-# (measured 11-13: ~90m CPU and ~35Mi a study run, on ~360Mi a pod) and
+# (measured: ~90m CPU and ~35Mi a study run, on ~360Mi a pod) and
 # mining at `--parallel 8`. More nodes:
-# `eksctl scale nodegroup --cluster tuneloop-router --name studies --nodes 2`.
+# `eksctl scale nodegroup --cluster <cluster> --name studies --nodes 2`.
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:
-  name: tuneloop-router
-  region: us-east-1
+  name: SET-CLUSTER-NAME
+  region: SET-AWS-REGION
 managedNodeGroups:
   - name: studies
     instanceType: m6i.xlarge
     amiFamily: AmazonLinux2023
-    availabilityZones: ["us-east-1b"]
+    availabilityZones: ["SET-AZ"]
     desiredCapacity: 1
     minSize: 1
     maxSize: 2

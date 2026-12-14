@@ -48,7 +48,6 @@ spec:
                 secretKeyRef:
                   name: tuneloop-secrets
                   key: BLOB_S3_BUCKET
-                  optional: true
             - name: BLOB_S3_PREFIX
               value: blobs
           resources:

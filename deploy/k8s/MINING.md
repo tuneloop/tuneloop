@@ -111,9 +111,9 @@ The tab shows the result.
 ## 6. The studies node group
 
 Mining and the replay workers run on a tainted node group of their own,
-[`studies-nodegroup.yaml`](studies-nodegroup.yaml). It's in the mirrors
-volume's zone, us-east-1b. Create it before the first deploy that asks for
-it, or both Deployments' pods stay Pending:
+[`studies-nodegroup.yaml`](studies-nodegroup.yaml). Pin it to the same
+availability zone as the mirrors EBS volume. Create it before the first deploy
+that asks for it, or both Deployments' pods stay Pending:
 
 ```bash
 AWS_PROFILE=<profile> eksctl create nodegroup -f deploy/k8s/studies-nodegroup.yaml

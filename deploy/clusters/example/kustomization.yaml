@@ -1,0 +1,121 @@
+# Example cluster overlay of deploy/k8s (see deploy/aws/README.md).
+#
+# Copy this folder to your own cluster directory (in a private repo passed via
+# `deploy/deploy.sh --overlay <dir>`, or under `deploy/clusters/<name>/`),
+# replace every SET-* and example.com placeholder, and create secrets.yaml
+# beside it (from deploy/k8s/secrets.example.yaml).
+#
+# deploy.sh refuses a render that still contains any SET-* or example.com value.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../k8s
+# Optional: uncomment to run replay sandboxes inside this cluster under gVisor
+# (deploy/aws/README.md, step 6), and uncomment the SNAPSHOT_REGISTRY patches below.
+# components:
+#   - ../../k8s/sandboxes
+images:
+  # deploy.sh pins each image to the commit it deploys.
+  - name: tuneloop-router
+    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-router
+    newTag: latest
+  - name: tuneloop-mining
+    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-mining
+    newTag: latest
+  - name: tuneloop-control-plane
+    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-control-plane
+    newTag: latest
+patches:
+  # The ACM certificate from deploy/aws/README.md step 4, shared by both hosts on one ALB.
+  - target: {kind: Ingress, name: gateway}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: gateway.example.com
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: SET-CERT-ARN
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
+        value: tuneloop
+  - target: {kind: Ingress, name: control-plane}
+    patch: |
+      - op: replace
+        path: /spec/rules/0/host
+        value: control.example.com
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1certificate-arn
+        value: SET-CERT-ARN
+      - op: add
+        path: /metadata/annotations/alb.ingress.kubernetes.io~1group.name
+        value: tuneloop
+  - patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+      spec:
+        template:
+          spec:
+            containers:
+              - name: control-plane
+                env:
+                  - name: CONTROL_PLANE_ORIGIN
+                    value: https://control.example.com
+                  - name: PUBLIC_GATEWAY_URL
+                    value: https://gateway.example.com
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: gateway
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::SET-AWS-ACCOUNT-ID:role/SET-CLUSTER-NAME-gateway
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: mining
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::SET-AWS-ACCOUNT-ID:role/SET-CLUSTER-NAME-mining
+  - patch: |
+      apiVersion: v1
+      kind: ServiceAccount
+      metadata:
+        name: control-plane
+        namespace: tuneloop
+        annotations:
+          eks.amazonaws.com/role-arn: arn:aws:iam::SET-AWS-ACCOUNT-ID:role/SET-CLUSTER-NAME-control-plane
+  # Optional (with ../../k8s/sandboxes enabled above): snapshot repository for
+  # mining and replay workers.
+  # - patch: |
+  #     apiVersion: apps/v1
+  #     kind: Deployment
+  #     metadata:
+  #       name: mining
+  #       namespace: tuneloop
+  #     spec:
+  #       template:
+  #         spec:
+  #           containers:
+  #             - name: mining
+  #               env:
+  #                 - name: SNAPSHOT_REGISTRY
+  #                   value: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/SET-CLUSTER-NAME-snapshots
+  # - patch: |
+  #     apiVersion: apps/v1
+  #     kind: Deployment
+  #     metadata:
+  #       name: replay
+  #       namespace: tuneloop
+  #     spec:
+  #       template:
+  #         spec:
+  #           containers:
+  #             - name: replay
+  #               env:
+  #                 - name: SNAPSHOT_REGISTRY
+  #                   value: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/SET-CLUSTER-NAME-snapshots

@@ -1,10 +1,11 @@
-# The cluster, from nothing (deploy/aws/README.md, step 2):
+# Copy or edit this file, replacing every SET-* placeholder with your cluster
+# name, region, availability zones, and AWS account ID (deploy/aws/README.md,
+# step 2):
 #
-#   eksctl create cluster -f deploy/aws/cluster.yaml
+#   eksctl create cluster -f <your-cluster.yaml>
 #
-# For another installation, change the name, region, zones, the account in the
-# policy ARNs, and the role names (IAM role names are per account, so a second
-# cluster in one account needs its own).
+# IAM role names are per account, so a second cluster in one account needs its
+# own cluster name / role names.
 #
 # What it makes, through CloudFormation stacks named `eksctl-<cluster>-*`:
 #   - a VPC of its own, a public and a private subnet in each zone;
@@ -18,13 +19,13 @@
 apiVersion: eksctl.io/v1alpha5
 kind: ClusterConfig
 metadata:
-  name: tuneloop-k8s
-  region: us-east-1
+  name: SET-CLUSTER-NAME
+  region: SET-AWS-REGION
   version: "1.37"
 
 # Two zones, as EKS requires. The studies group is in one of them, the zone of
 # the mining service's EBS volume.
-availabilityZones: ["us-east-1a", "us-east-1b"]
+availabilityZones: ["SET-AZ-A", "SET-AZ-B"]
 
 vpc:
   cidr: 192.168.0.0/16
@@ -49,33 +50,33 @@ iam:
     - metadata:
         name: aws-load-balancer-controller
         namespace: kube-system
-      roleName: tuneloop-k8s-lb-controller
+      roleName: SET-CLUSTER-NAME-lb-controller
       wellKnownPolicies:
         awsLoadBalancerController: true
     # Roles only: the ServiceAccounts are the manifests' (deploy/k8s), and the
-    # cluster's overlay annotates each with its role (deploy/clusters/<name>).
+    # cluster's overlay annotates each with its role (deploy/clusters/example).
     # Each reads and writes the blob bucket (step 1's policy).
     - metadata:
         name: gateway
         namespace: tuneloop
-      roleName: tuneloop-k8s-gateway
+      roleName: SET-CLUSTER-NAME-gateway
       roleOnly: true
       attachPolicyARNs:
-        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+        - arn:aws:iam::SET-AWS-ACCOUNT-ID:policy/SET-CLUSTER-NAME-blobs
     - metadata:
         name: mining
         namespace: tuneloop
-      roleName: tuneloop-k8s-mining
+      roleName: SET-CLUSTER-NAME-mining
       roleOnly: true
       attachPolicyARNs:
-        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+        - arn:aws:iam::SET-AWS-ACCOUNT-ID:policy/SET-CLUSTER-NAME-blobs
     - metadata:
         name: control-plane
         namespace: tuneloop
-      roleName: tuneloop-k8s-control-plane
+      roleName: SET-CLUSTER-NAME-control-plane
       roleOnly: true
       attachPolicyARNs:
-        - arn:aws:iam::762233744949:policy/tuneloop-k8s-blobs
+        - arn:aws:iam::SET-AWS-ACCOUNT-ID:policy/SET-CLUSTER-NAME-blobs
 
 addons:
   - name: vpc-cni
@@ -104,7 +105,7 @@ managedNodeGroups:
   - name: studies
     instanceType: m6i.xlarge
     amiFamily: AmazonLinux2023
-    availabilityZones: ["us-east-1b"]
+    availabilityZones: ["SET-AZ-B"]
     desiredCapacity: 1
     minSize: 1
     maxSize: 2
