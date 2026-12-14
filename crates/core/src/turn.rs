@@ -1156,40 +1156,40 @@ fn read_responses<'a>(
 
 /// The title prompt as it arrives on the Responses wire.
 ///
-/// Every `input` item is checked rather than the trailing one, because the two
-/// harnesses lay the request out differently and a trailing-only test sees only
-/// one of them. Codex ends with the instruction; opencode puts it second and
-/// follows it with the conversation being named, so the last item there is the
-/// *content* and matching on it alone read the transcript as a developer ask.
+/// Two signals, because the two harnesses lay the request out differently:
+/// opencode opens its system/developer prompt with "You are a title generator"
+/// (`TITLE_GENERATOR_OPENING`) and follows its instruction item with the
+/// conversation being named; Codex sends no such prompt and puts its
+/// instruction in the trailing user message.
 ///
-/// Two signals, because neither covers both. opencode declares itself in the
-/// prompt — "You are a title generator" — which is unambiguous harness text and
-/// the same kind of marker `SECURITY_MONITOR_OPENING` relies on. Codex sends no
-/// such prompt, so its instruction is matched on the shape both harnesses share
-/// rather than on either exact string.
+/// Only the leading system/developer prompt and the current turn's trailing
+/// `user` items (after the last non-user item) are checked, so an earlier
+/// developer message that happened to ask "Generate a … title" cannot mark
+/// every later turn in the conversation as a title side call.
 fn responses_requests_a_title(value: &serde_json::Value) -> bool {
     static TITLE: OnceLock<Regex> = OnceLock::new();
     let title = TITLE.get_or_init(|| {
         Regex::new(r"(?i)^\W{0,2}Generate a [^\n]{0,60}title").expect("literal pattern")
     });
 
+    if responses_instructions(value)
+        .any(|text| text.trim_start().starts_with(TITLE_GENERATOR_OPENING))
+    {
+        return true;
+    }
+
     let Some(items) = value.get("input").and_then(|i| i.as_array()) else {
         return false;
     };
-    items.iter().any(|item| {
-        let prompt = matches!(
-            item.get("role").and_then(serde_json::Value::as_str),
-            Some("system" | "developer")
-        );
-        responses_item_text(item).iter().any(|text| {
-            let text = text.trim_start();
-            if prompt {
-                text.starts_with(TITLE_GENERATOR_OPENING)
-            } else {
-                title.is_match(text)
-            }
+    items
+        .iter()
+        .rev()
+        .take_while(|item| item.get("role").and_then(serde_json::Value::as_str) == Some("user"))
+        .any(|item| {
+            responses_item_text(item)
+                .iter()
+                .any(|text| title.is_match(text.trim_start()))
         })
-    })
 }
 
 /// How opencode opens the prompt of a title request.
@@ -1802,6 +1802,17 @@ mod tests {
             r#"{"input":[{"role":"user","content":"add a title column to the migration"}]}"#,
         );
         assert_eq!(got.turn, Turn::User);
+    }
+
+    #[test]
+    fn an_earlier_title_ask_in_history_does_not_mark_later_turns_as_title_calls() {
+        let later = responses(
+            r#"{"input":[
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Generate a short title for our README"}]},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tuneloop Router"}]},
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"Now implement the health check endpoint"}]}]}"#,
+        );
+        assert_eq!(later.turn, Turn::User);
     }
 
     #[test]
