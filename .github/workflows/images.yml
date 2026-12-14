@@ -6,23 +6,17 @@ name: Images
 # Rust build under emulation would take hours. A tag is never pushed twice, so
 # a run with nothing new to publish builds nothing.
 #
-#   router, control-plane, mining   docker-compose.yml's version: private
-#   sandbox                         DEFAULT_BASE_IMAGE: public
-#   harness                         harness_image.published(): public
+#   router, control-plane, mining   docker-compose.yml's version
+#   sandbox                         DEFAULT_BASE_IMAGE
+#   harness                         harness_image.published()
 #
-# A pull request runs the plan alone: its pins agree, and its sandbox number
-# is still its Dockerfile's. Pushes publish; `local-import-conform` is the
-# long-lived branch that compose lives on until it reaches main.
-#
-# Once per package, by an owner of the organization (Package settings):
-#   - a package this workflow creates starts private: make sandbox and harness
-#     public there;
-#   - sandbox was first pushed by hand, so this repository needs Write under
-#     "Manage Actions access" before it can push a new number.
+# A pull request runs the plan alone (validating that pins agree and that the
+# sandbox Dockerfile matches its tag); pushes to main publish to
+# ghcr.io/<repository-owner>/*.
 
 on:
   push:
-    branches: [main, local-import-conform]
+    branches: [main]
     paths:
       - docker-compose.yml
       - mining/src/tuneloop_mining/worker.py

@@ -19,6 +19,7 @@ known to mount there.
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 
 from .. import db as mining_db
@@ -64,8 +65,19 @@ def bundle() -> str:
 
 
 def published() -> str:
-    """The image CI publishes of this bundle, tagged by its digest."""
-    return f"{REPOSITORY}:{hashlib.sha256(bundle().encode()).hexdigest()[:12]}"
+    """The image CI publishes of this bundle, tagged by its digest.
+
+    Set `SANDBOX_HARNESS_IMAGE` to override: a bare repository (no tag or digest)
+    gets the bundle's digest tag appended; a full ref (`repo:tag` or `repo@digest`)
+    is used as given.
+    """
+    tag = hashlib.sha256(bundle().encode()).hexdigest()[:12]
+    override = os.environ.get("SANDBOX_HARNESS_IMAGE", "").strip()
+    if not override:
+        return f"{REPOSITORY}:{tag}"
+    if "@" in override or ":" in override.rsplit("/", 1)[-1]:
+        return override
+    return f"{override}:{tag}"
 
 
 def ensure(conn, provider: Provider, org_id: str) -> tuple[str, str | None]:

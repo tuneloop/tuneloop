@@ -39,8 +39,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "ghcr.io"
-OWNER = "tuneloop"
-SOURCE = "https://github.com/tuneloop/tuneloop-router"
+OWNER = os.environ.get("GITHUB_REPOSITORY_OWNER", "tuneloop").lower()
+_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", f"{OWNER}/tuneloop-router")
+_SERVER_URL = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+SOURCE = f"{_SERVER_URL}/{_REPOSITORY}"
 SANDBOX_DOCKERFILE = "mining/sandbox-image/Dockerfile"
 HARNESS_DOCKERFILE = "mining/src/tuneloop_mining/replay/harness.Dockerfile"
 ACCEPT = ", ".join(
@@ -61,7 +63,7 @@ def stack_version() -> str:
     """The one version docker-compose.yml's `x-images` names for the router, control plane and mining."""
     text = (ROOT / "docker-compose.yml").read_text()
     found = dict(
-        re.findall(rf"{REGISTRY}/{OWNER}/(router|control-plane|mining):\$\{{TUNELOOP_VERSION:-([^}}]+)\}}", text)
+        re.findall(rf"{REGISTRY}/[^/\s]+/(router|control-plane|mining):\$\{{TUNELOOP_VERSION:-([^}}]+)\}}", text)
     )
     if set(found) != {"router", "control-plane", "mining"}:
         raise Refused(f"docker-compose.yml names {sorted(found)} of router, control-plane and mining")
@@ -83,9 +85,10 @@ def sandbox_ref() -> str:
         raise Refused("DEFAULT_BASE_IMAGE not found in worker.py or sandbox.ts")
     if py[1] != ts[1]:
         raise Refused(f"the mining service starts sandboxes from {py[1]} and the control plane says {ts[1]}")
-    if not py[1].startswith(f"{REGISTRY}/{OWNER}/sandbox:"):
-        raise Refused(f"DEFAULT_BASE_IMAGE {py[1]} is not one of ours to publish")
-    return py[1]
+    match = re.fullmatch(rf"{re.escape(REGISTRY)}/[^/]+/sandbox:(.+)", py[1])
+    if not match:
+        raise Refused(f"DEFAULT_BASE_IMAGE {py[1]} is not a {REGISTRY}/<owner>/sandbox:<tag> reference")
+    return f"{REGISTRY}/{OWNER}/sandbox:{match[1]}"
 
 
 def instructions(path: str) -> str:
@@ -101,8 +104,9 @@ def harness() -> dict:
         "import json; from tuneloop_mining.replay import harness_image as h; "
         "print(json.dumps({'ref': h.published(), 'args': h.args(), 'bundle': h.bundle()}))"
     )
+    env = {**os.environ, "SANDBOX_HARNESS_IMAGE": f"{REGISTRY}/{OWNER}/harness"}
     got = subprocess.run(
-        ["uv", "run", "--frozen", "python", "-c", code], cwd=ROOT / "mining", capture_output=True, text=True
+        ["uv", "run", "--frozen", "python", "-c", code], cwd=ROOT / "mining", capture_output=True, text=True, env=env
     )
     if got.returncode:
         raise Refused(f"mining's Python would not say the harness image: {got.stderr.strip()[-500:]}")

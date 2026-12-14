@@ -37,12 +37,7 @@ a living doc: when a row is fixed, delete it in the same PR.
 None of these is a generalization, but each one leaks something of ours or
 stops a stranger at the first step.
 
-1. **The quick start pulls private images.** `docker-compose.yml` pulls
-   `ghcr.io/tuneloop/{router,control-plane,mining}`, and the README says to sign
-   in to ghcr first. A package's visibility is set apart from the repository's
-   *(inferred)*. Building from source (`docker-compose.build.yml`) needs no
-   registry.
-2. **References an outsider can't follow.**
+1. **References an outsider can't follow.**
    - About 280 Jira `AL-###` refs in non-test code (most in `mining/` and the
      studies code), and 220 in `docs/`.
    - PR numbers, which point nowhere if the public repository starts from fresh
@@ -121,9 +116,7 @@ stops a stranger at the first step.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| The image plan hard-codes the registry owner and source repo. A fork's Images workflow plans `ghcr.io/tuneloop/*`, and its push is denied *(inferred)*. | `scripts/images.py` `OWNER`, `SOURCE`; `.github/workflows/image.yml`, `images.yml` | env | blocks a fork publishing | `GITHUB_REPOSITORY_OWNER` |
-| Four places name our registry: compose's `x-images`, `DEFAULT_BASE_IMAGE` in mining and in the control plane, and the harness image's `REPOSITORY`. `SANDBOX_BASE_IMAGE` overrides the base, and nothing overrides the harness image. | `docker-compose.yml`; `mining/src/tuneloop_mining/worker.py`; `control-plane/packages/store/src/sandbox.ts`; `mining/src/tuneloop_mining/replay/harness_image.py` | env | quality; blocks a fork that changes harness pins on Kubernetes | One registry setting |
-| `images.yml` still publishes from a branch merged on 2026-11-20, and its comments carry one-off setup for the package owners. | `.github/workflows/images.yml` | env | cosmetic | Drop both |
+| Four places default to `ghcr.io/tuneloop/*`: compose's `x-images`, `DEFAULT_BASE_IMAGE` in mining and in the control plane, and the harness image's `REPOSITORY` (overridable via `SANDBOX_BASE_IMAGE` and `SANDBOX_HARNESS_IMAGE`). | `docker-compose.yml`; `mining/src/tuneloop_mining/worker.py`; `control-plane/packages/store/src/sandbox.ts`; `mining/src/tuneloop_mining/replay/harness_image.py` | env | cosmetic | One registry setting |
 
 ## Gateway: harnesses on the wire
 
