@@ -112,10 +112,7 @@ stops a stranger at the first step.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| The compose file suggests `http://host.docker.internal:<port>` for a custom provider, but no service sets `extra_hosts`. On Linux Docker Engine that name doesn't resolve *(inferred)*. | `docker-compose.yml` | env | quality | `extra_hosts: ["host.docker.internal:host-gateway"]` on gateway, mining and replay |
-| The memory and disk guidance is for macOS Docker Desktop only (`footprint`, `vm_stat`, `Docker.raw`). | `README.md` "Memory and disk" | env | quality | Linux equivalents (`docker stats`, `df /var/lib/docker`) |
 | Sizes and timings come from our machines: the first build's 14 minutes, the ~2 GB pull, the 1.2 GB stack, 2.5 GB and 5 GB per Rust sandbox. The Docker default of one sandbox at a time was set for an 8 GB Mac. | `README.md`; `docker-compose.yml`; `control-plane/packages/store/src/sandbox.ts` `DEFAULT_MAX_SANDBOXES` | data | tuning | Say where each was measured |
-| The Docker sandbox provider needs Docker 28 or later (image mounts) and the buildx CLI. Its one-save-at-a-time lock was tuned on Docker Desktop's containerd store. | `mining/src/tuneloop_mining/sandbox/docker.py` | env | quality | State the requirement in the README |
 
 ## Deploying (Kubernetes and AWS)
 

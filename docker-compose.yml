@@ -101,6 +101,8 @@ services:
     volumes:
       - blobs:/data/blobs
       - spool:/data/spool
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     ports:
       - "127.0.0.1:4318:4318"
     depends_on:
@@ -181,6 +183,8 @@ services:
       - blobs:/data/blobs
       - mirrors:/var/lib/mirrors
       - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       control-plane-migrate:
         condition: service_completed_successfully
@@ -206,6 +210,8 @@ services:
     volumes:
       - blobs:/data/blobs
       - /var/run/docker.sock:/var/run/docker.sock
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       control-plane-migrate:
         condition: service_completed_successfully
