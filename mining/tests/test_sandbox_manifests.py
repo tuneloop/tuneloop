@@ -64,7 +64,7 @@ def test_egress_pods_reach_the_internet_but_not_the_cluster(objects):
     blocks = [to["ipBlock"] for rule in spec["egress"] for to in rule.get("to", []) if "ipBlock" in to]
     assert blocks and all(b["cidr"] == "0.0.0.0/0" for b in blocks)
     for b in blocks:
-        assert {"169.254.169.254/32", "192.168.0.0/16"} <= set(b["except"])
+        assert {"169.254.169.254/32", "SET-VPC-CIDR", "SET-POD-CIDR", "SET-SERVICE-CIDR"} <= set(b["except"])
         assert len(b["except"]) >= 4  # metadata, VPC, pod and service CIDRs
     dns = [rule for rule in spec["egress"] if any(p.get("port") == 53 for p in rule.get("ports", []))]
     assert {p["protocol"] for rule in dns for p in rule["ports"]} == {"UDP", "TCP"}
