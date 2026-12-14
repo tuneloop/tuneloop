@@ -292,13 +292,23 @@ const SENSITIVE_HEADERS: &[&str] = &[
 const MAX_HEADER_VALUE: usize = 16 * 1024;
 
 pub fn is_sensitive_header(name: &str) -> bool {
+    is_sensitive_header_with(name, &[] as &[&str])
+}
+
+/// Whether `name` is a credential header — either on the fixed list or one of
+/// `extra_sensitive` (such as a configured provider's `auth_header`).
+pub fn is_sensitive_header_with<S: AsRef<str>>(name: &str, extra_sensitive: &[S]) -> bool {
     let lower = name.to_ascii_lowercase();
-    SENSITIVE_HEADERS.contains(&lower.as_str()) || lower.starts_with("x-amz-security-token")
+    SENSITIVE_HEADERS.contains(&lower.as_str())
+        || lower.starts_with("x-amz-security-token")
+        || extra_sensitive
+            .iter()
+            .any(|h| h.as_ref().eq_ignore_ascii_case(&lower))
 }
 
 /// Redact one header value for storage.
-fn redact_value(name: &str, value: &str) -> String {
-    if !is_sensitive_header(name) {
+fn redact_value<S: AsRef<str>>(name: &str, value: &str, extra_sensitive: &[S]) -> String {
+    if !is_sensitive_header_with(name, extra_sensitive) {
         return if value.len() > MAX_HEADER_VALUE {
             // On a character: a byte offset inside one would panic.
             let mut cut = MAX_HEADER_VALUE;
@@ -348,10 +358,21 @@ pub fn redact_headers<'a, I>(pairs: I) -> BTreeMap<String, String>
 where
     I: IntoIterator<Item = (&'a str, &'a str)>,
 {
+    redact_headers_with(pairs, &[] as &[&str])
+}
+
+/// Like [`redact_headers`], also redacting any header name in
+/// `extra_sensitive` (case-insensitively), such as configured providers'
+/// `auth_header` values.
+pub fn redact_headers_with<'a, I, S>(pairs: I, extra_sensitive: &[S]) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str)>,
+    S: AsRef<str>,
+{
     let mut out = BTreeMap::new();
     for (name, value) in pairs {
         let key = name.to_ascii_lowercase();
-        let redacted = redact_value(&key, value);
+        let redacted = redact_value(&key, value, extra_sensitive);
         // Repeated headers join, so nothing is silently dropped.
         out.entry(key)
             .and_modify(|existing: &mut String| {
@@ -1429,6 +1450,22 @@ mod tests {
     fn a_bare_credential_with_no_scheme_is_still_redacted() {
         let headers = redact_headers([("x-api-key", "sk-ant-api03-NOSPACESHERE")]);
         assert_eq!(headers["x-api-key"], "[redacted, 25 chars]");
+    }
+
+    #[test]
+    fn extra_sensitive_headers_are_redacted_case_insensitively() {
+        let extra = ["x-litellm-api-key", "Ocp-Apim-Subscription-Key"];
+        let headers = redact_headers_with(
+            [
+                ("X-LiteLLM-API-Key", "Bearer sk-litellm-secret"),
+                ("ocp-apim-subscription-key", "azure-sub-key-12345"),
+                ("x-request-id", "req-42"),
+            ],
+            &extra,
+        );
+        assert_eq!(headers["x-litellm-api-key"], "Bearer [redacted, 17 chars]");
+        assert_eq!(headers["ocp-apim-subscription-key"], "[redacted, 19 chars]");
+        assert_eq!(headers["x-request-id"], "req-42");
     }
 
     fn headers_of(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {

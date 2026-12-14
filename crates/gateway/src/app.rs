@@ -37,7 +37,7 @@ use crate::headers::{downstream_headers, upstream_headers, CredentialPlan};
 use crate::orgs::{OrgRuntime, Orgs, Routed};
 use tuneloop_core::catalog::ProviderType;
 use tuneloop_core::config::{Billing, Credential, Transport};
-use tuneloop_core::record::{plan_state, recovers_at_ms, redact_headers, PlanState};
+use tuneloop_core::record::{plan_state, recovers_at_ms, redact_headers_with, PlanState};
 use tuneloop_core::translate::{self, Encoder, Upstream};
 use tuneloop_core::{bedrock as bedrock_req, sigv4};
 
@@ -873,13 +873,14 @@ async fn gemini_count_tokens(
         ));
     }
 
-    let mut in_flight = InFlight::begin(
+    let mut in_flight = InFlight::begin_with_sensitive(
         &key.org_id,
         &key.key_id,
         &key.prefix,
         Method::POST.as_str(),
         uri.path(),
         &headers,
+        Arc::clone(key.org.registry.sensitive_headers()),
     );
     in_flight.wire = Wire::GeminiGenerateContent;
     in_flight.model_requested = Some(model.clone());
@@ -1135,13 +1136,14 @@ async fn count_tokens(
     //
     // Which is why this is not a parse the endpoint can skip its way around: it
     // needs no turn read, but it does need the pin.
-    let mut in_flight = InFlight::begin(
+    let mut in_flight = InFlight::begin_with_sensitive(
         &key.org_id,
         &key.key_id,
         &key.prefix,
         Method::POST.as_str(),
         uri.path(),
         &headers,
+        Arc::clone(key.org.registry.sensitive_headers()),
     );
     in_flight.wire = Wire::AnthropicMessages;
     in_flight.model_requested = Some(model.clone());
@@ -1330,6 +1332,7 @@ async fn bedrock_count_tokens(
                 body,
             } => {
                 if let Some(capture) = &state.capture {
+                    let response_headers = stored_headers(&headers, &in_flight.sensitive_headers);
                     capture.submit(Captured {
                         stream_failure_status: None,
                         in_flight,
@@ -1337,7 +1340,7 @@ async fn bedrock_count_tokens(
                         error_kind: Some("upstream_error".to_string()),
                         upstream_request_id: request_id(&headers),
                         response_body: body.clone(),
-                        response_headers: stored_headers(&headers),
+                        response_headers,
                         response_truncated: false,
                         ttft_ms: None,
                         duration_ms: timings.duration_ms(Instant::now()),
@@ -1378,6 +1381,8 @@ async fn bedrock_count_tokens(
                         "bedrock count_tokens returned no usable inputTokens"
                     );
                     if let Some(capture) = &state.capture {
+                        let response_headers =
+                            stored_headers(&headers, &in_flight.sensitive_headers);
                         capture.submit(Captured {
                             stream_failure_status: None,
                             in_flight,
@@ -1387,7 +1392,7 @@ async fn bedrock_count_tokens(
                             // The upstream's own bytes, which is what makes
                             // this diagnosable after the fact.
                             response_body: collected,
-                            response_headers: stored_headers(&headers),
+                            response_headers,
                             response_truncated: false,
                             ttft_ms: None,
                             duration_ms: timings.duration_ms(Instant::now()),
@@ -1410,6 +1415,7 @@ async fn bedrock_count_tokens(
                 let response_body = normalized.clone();
 
                 if let Some(capture) = &state.capture {
+                    let response_headers = stored_headers(&headers, &in_flight.sensitive_headers);
                     capture.submit(Captured {
                         stream_failure_status: None,
                         in_flight,
@@ -1417,7 +1423,7 @@ async fn bedrock_count_tokens(
                         error_kind: None,
                         upstream_request_id: request_id(&headers),
                         response_body,
-                        response_headers: stored_headers(&headers),
+                        response_headers,
                         response_truncated: false,
                         ttft_ms: None,
                         duration_ms: timings.duration_ms(Instant::now()),
@@ -1565,13 +1571,14 @@ async fn proxy(
     // makes it cost more.
     timings: Timings,
 ) -> Response {
-    let mut in_flight = InFlight::begin(
+    let mut in_flight = InFlight::begin_with_sensitive(
         &key.org_id,
         &key.key_id,
         &key.prefix,
         method.as_str(),
         uri.path(),
         &headers,
+        Arc::clone(key.org.registry.sensitive_headers()),
     );
     in_flight.wire = wire;
     // Snapshotted here, where the organization's configuration is in hand. The
@@ -2690,7 +2697,7 @@ fn note_plan(state: &AppState, in_flight: &InFlight, headers: &HeaderMap) {
     }
     let model = in_flight.gateway_model();
     let key = HealthKey::new(&in_flight.org_id, in_flight.health_scope(), &model);
-    match plan_state(&stored_headers(headers)) {
+    match plan_state(&stored_headers(headers, &[])) {
         PlanState::Past { until_ms } => {
             let now = now_ms();
             // A plan that did not say when gets the configured cooldown: the
@@ -3831,6 +3838,7 @@ async fn relay(
             headers,
             body,
         } => {
+            let response_headers = stored_headers(&headers, &in_flight.sensitive_headers);
             let captured = Captured {
                 stream_failure_status: None,
                 in_flight,
@@ -3838,7 +3846,7 @@ async fn relay(
                 error_kind: Some("upstream_error".to_string()),
                 upstream_request_id: request_id(&headers),
                 response_body: body.clone(),
-                response_headers: stored_headers(&headers),
+                response_headers,
                 response_truncated: false,
                 ttft_ms: None,
                 duration_ms: timings.duration_ms(Instant::now()),
@@ -3957,6 +3965,7 @@ async fn relay(
             // `fold_stream` is only set on a translated request, and one with no
             // encoder was refused just above, so the `Some` always matches.
             if let Some(encoder) = encoder.take_if(|_| in_flight.fold_stream) {
+                let response_headers = stored_headers(&headers, &in_flight.sensitive_headers);
                 let folded = crate::translate::TranslatedBody::new(
                     body,
                     encoder,
@@ -3969,7 +3978,7 @@ async fn relay(
                     in_flight,
                     status.as_u16(),
                     request_id(&headers),
-                    stored_headers(&headers),
+                    response_headers,
                     timings,
                 )
                 .into_message()
@@ -3995,6 +4004,7 @@ async fn relay(
             // translated streams may buffer partial events and capture must keep
             // only the provider's bytes, not our synthesized pings.
             let keepalive = in_flight.wire == Wire::AnthropicMessages && in_flight.stream;
+            let response_headers = stored_headers(&headers, &in_flight.sensitive_headers);
             let out = if let Some(encoder) = encoder {
                 // One format in, another out. The client cannot read what the
                 // provider sent.
@@ -4011,7 +4021,7 @@ async fn relay(
                     in_flight,
                     status.as_u16(),
                     request_id(&headers),
-                    stored_headers(&headers),
+                    response_headers,
                     timings,
                 ))
             } else if event_stream {
@@ -4022,7 +4032,7 @@ async fn relay(
                     in_flight,
                     status.as_u16(),
                     request_id(&headers),
-                    stored_headers(&headers),
+                    response_headers,
                     timings,
                 ))
             } else {
@@ -4035,7 +4045,7 @@ async fn relay(
                         in_flight,
                         status.as_u16(),
                         request_id(&headers),
-                        stored_headers(&headers),
+                        response_headers,
                         timings,
                     )),
                     None => axum::body::Body::new(body),
@@ -4071,11 +4081,15 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
 
 /// Response headers as we store them: everything the upstream sent, with any
 /// credential-shaped value reduced to its shape.
-fn stored_headers(headers: &HeaderMap) -> std::collections::BTreeMap<String, String> {
-    redact_headers(
+fn stored_headers(
+    headers: &HeaderMap,
+    extra_sensitive: &[String],
+) -> std::collections::BTreeMap<String, String> {
+    redact_headers_with(
         headers
             .iter()
             .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+        extra_sensitive,
     )
 }
 
@@ -11630,6 +11644,86 @@ providers:
         assert_eq!(seen[0].1["x-litellm-api-key"], "sk-gateway");
         assert!(seen[0].1.get("authorization").is_none());
         drop(seen);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_custom_providers_auth_header_is_redacted_in_captured_headers() {
+        use axum::routing::post;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let stub = Router::new().route(
+            "/gw/v1/responses",
+            post(|| async {
+                (
+                    [(
+                        http::header::HeaderName::from_static("x-litellm-api-key"),
+                        http::HeaderValue::from_static("upstream-echoed-secret"),
+                    )],
+                    axum::Json(serde_json::json!({
+                        "id": "resp_1", "object": "response", "status": "completed",
+                        "output": [], "usage": {"input_tokens": 1, "output_tokens": 1},
+                    })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+        let provider = LITELLM_PROVIDER.replace(
+            "    wires:",
+            "    auth_header: x-litellm-api-key\n    wires:",
+        );
+        let yaml = provider.replace("{url}", &format!("http://127.0.0.1:{port}/gw"));
+        let document = tuneloop_core::validate::parse_source(&yaml).expect("yaml");
+        let compiled = tuneloop_core::compile::compile(document).expect("compiles");
+        let config = tuneloop_core::config::Config::from_json(compiled.document).unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("sk-gateway".to_string()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build_with(crate::client::CustomReach::Any),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+
+        let body = serde_json::json!({"model": "litellm/opus", "input": "hi", "stream": false});
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("X-LiteLLM-API-Key", "sk-client-secret-value")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let _ = response.into_body().collect().await.unwrap();
+
+        let captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .expect("capture record")
+            .expect("channel open");
+        let req_val = &captured.in_flight.request_headers["x-litellm-api-key"];
+        assert!(
+            !req_val.contains("sk-client-secret-value") && req_val.contains("redacted"),
+            "request auth_header leaked: {req_val}"
+        );
+        let resp_val = &captured.response_headers["x-litellm-api-key"];
+        assert!(
+            !resp_val.contains("upstream-echoed-secret") && resp_val.contains("redacted"),
+            "response auth_header leaked: {resp_val}"
+        );
         server.abort();
     }
 
