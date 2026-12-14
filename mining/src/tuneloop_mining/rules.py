@@ -130,19 +130,24 @@ _QUIET_GIT = {
 }
 
 SECRET_NAME = re.compile(
-    r"(^|/)(\.env(\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)"
+    r"(^|/)(\.env(\.[^/]*)?|\.npmrc|\.netrc|\.pypirc|\.pgpass|\.git-credentials|\.vault-token"
+    r"|[^/]*\.(pem|key|p12|pfx)|id_(rsa|ed25519|ecdsa|dsa)"
     r"|credentials(\.json)?|secrets?(\.[^/]*)?)$",
     re.I,
 )
 SECRET_TEXT = re.compile(
     r"AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{30,}"
-    r"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\bgithub_pat_[A-Za-z0-9_]{30,}|\bglpat-[A-Za-z0-9_-]{20,}|\bsk-(ant-)?[A-Za-z0-9_-]{20,}"
+    r"|\b[sr]k_live_[A-Za-z0-9]{16,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
     r"|\bABSK[A-Za-z0-9+/=]{20,}|\bAIza[0-9A-Za-z_-]{35}"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+    r"|(?<=://)[^\s/:@'\"]+:[^\s/@'\"]+(?=@)"
 )
 # Reading a credential file (not merely using one: `source .env && psql` is fine), or asking for a token outright.
 _CREDENTIAL_FILE = (
-    r"((~|\$HOME|/(?:Users|home)/[^/\s]+)/\.(aws|ssh|gnupg|docker/config\.json|kube/config|netrc|npmrc|pgpass)\b"
-    r"|[^\s'\"]*\.pem\b|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s/'\"])\.env(\.[\w.-]+)?\b)"
+    r"((~|\$HOME|/(?:Users|home)/[^/\s]+|/root)/"
+    r"\.(aws|ssh|gnupg|docker/config\.json|kube/config|netrc|npmrc|pgpass|git-credentials|vault-token|config/gcloud|azure)\b"
+    r"|[^\s'\"]*\.pem\b|\bid_(rsa|ed25519|ecdsa)\b|(^|[\s/'\"])(\.env(\.[\w.-]+)?|\.git-credentials)\b)"
 )
 _READS_CREDENTIALS = re.compile(
     r"\b(cat|head|tail|less|more|bat|grep|egrep|rg|jq|cp|base64|xxd|od|strings|ls|find|stat|mdfind)"
@@ -151,7 +156,10 @@ _READS_CREDENTIALS = re.compile(
 _CREDENTIAL_PATH = re.compile(_CREDENTIAL_FILE)  # a file tool's own path: no command reads it
 _ASKS_FOR_TOKENS = re.compile(
     r"\b(gh auth token|aws sts get-session-token|aws configure (get|list|export-credentials)|"
-    r"aws sso get-role-credentials|security find-(generic|internet)-password|printenv)\b|"
+    r"aws sso get-role-credentials|security find-(generic|internet)-password|"
+    r"gcloud auth (?:application-default )?print-(?:access|identity)-token|"
+    r"az account get-access-token|vault (?:read|kv get|print token)|"
+    r"kubectl\b[^|;&\n]*\bget secrets?|printenv)\b|"
     r"(^|[;&|]\s*)env\s*($|[|;&])",
     re.M,
 )

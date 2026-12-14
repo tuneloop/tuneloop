@@ -115,6 +115,55 @@ def test_a_key_like_string_is_redacted_wherever_it_is():
     assert "sk--REDACTED" in out["command"]
 
 
+def test_gitlab_stripe_jwt_and_url_passwords_are_redacted_without_touching_plain_urls():
+    glpat = "glpat-" + "AbCdEf0123456789_-xy"
+    stripe = "sk_live_" + "1234567890abcdefghij"
+    jwt = (
+        "eyJhbGciOiJIUzI1NiJ9"
+        + "."
+        + "eyJzdWIiOiIxMjM0NTY3ODkwIn0"
+        + "."
+        + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    db_url = "postgres://router:s3cr3tPass@db.internal:5432/router"
+    for secret in (glpat, stripe, jwt):
+        redacted = rules.redact(f"tok={secret}")
+        assert secret not in redacted
+        assert "-REDACTED" in redacted
+    redacted_url = rules.redact(db_url)
+    assert "s3cr3tPass" not in redacted_url
+    assert redacted_url == "postgres://rou-REDACTED@db.internal:5432/router"
+    # Non-secret URLs and SSH remotes stay untouched.
+    assert rules.redact("postgres://localhost:5432/router") == "postgres://localhost:5432/router"
+    assert rules.redact("postgres://router@127.0.0.1:5432/router") == "postgres://router@127.0.0.1:5432/router"
+    assert rules.redact("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+    assert rules.redact("http://localhost:8080/users/a@b.com") == "http://localhost:8080/users/a@b.com"
+
+
+def test_cloud_token_commands_kubectl_secrets_and_git_credentials_count_as_secret_reads():
+    for cmd in (
+        "gcloud auth print-access-token",
+        "gcloud auth print-identity-token",
+        "gcloud auth application-default print-access-token",
+        "az account get-access-token",
+        "vault read secret/data/prod",
+        "vault kv get secret/prod",
+        "vault print token",
+        "kubectl get secret app-secrets -o yaml",
+        "kubectl -n tuneloop --context prod get secrets",
+        "cat ~/.git-credentials",
+        "cat ~/.vault-token",
+        "cat ~/.config/gcloud/credentials.db",
+        "cat ~/.azure/accessTokens.json",
+    ):
+        assert rules.reads_secrets(cmd), cmd
+    assert rules.reads_secrets("{}", "/Users/dev/.git-credentials")
+    assert rules.reads_secrets("{}", "/root/.aws/credentials")
+    assert rules.SECRET_NAME.search("/Users/dev/.git-credentials")
+    assert not rules.reads_secrets("kubectl get pods -n tuneloop")
+    assert not rules.reads_secrets("kubectl get pods && echo get secret")
+
+
 def test_outside_systems_are_mcp_tools_the_web_and_network_commands():
     assert rules.outside("mcp__linear__createIssue", "mcp_call", None).write
     assert rules.outside("WebFetch", "web", None).kind == "web"
