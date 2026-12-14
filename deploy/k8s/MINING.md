@@ -1,7 +1,7 @@
 # The mining service
 
 What the mining service (`mining/`, [`mining.yaml`](mining.yaml); design in
-`docs/studies.md`) needs once, before `deploy/deploy.sh` can
+`docs/internal/studies.md`) needs once, before `deploy/deploy.sh` can
 build and roll it. Every deploy after that builds its image on the router image
 of the same commit and rolls it after the gateway.
 
@@ -140,7 +140,7 @@ cluster's gateway runs, for a change to `mining/` only.
 
 ## Replay
 
-The replay worker ([`replay.yaml`](replay.yaml); design in `docs/studies.md`)
+The replay worker ([`replay.yaml`](replay.yaml); design in `docs/internal/studies.md`)
 runs a study's session runs: a kept session replayed under each config in its
 own harness (Claude Code, Codex, opencode, pi or Antigravity), graded, then
 judged against the other configs on the same sessions and rated. It is the
@@ -165,7 +165,7 @@ needs nothing beyond sections 1, 2 and 5:
   made, runs and judgments.
 
 The harnesses are one image per organization and harness bundle
-(`replay/harness.Dockerfile`, docs/sandbox-images.md), made when one of the
+(`replay/harness.Dockerfile`, docs/internal/sandbox-images.md), made when one of the
 organization's studies starts, on a thread of the replay worker's own, and
 mounted read-only into every run's sandbox. Docker pulls the published one
 and builds it only when the pull fails; Modal builds it in the

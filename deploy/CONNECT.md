@@ -423,7 +423,7 @@ carries it. A marked session is still routed, priced and counted on Usage.
 It's left out of analysis of developer work: the Sessions list hides it unless
 `?synthetic=1` is in its URL, a benchmark study never picks it, and PR and
 ticket links, cost per artifact, line attribution and metrics skip it
-([synthetic-traffic.md](../docs/synthetic-traffic.md)).
+([synthetic-traffic.md](../docs/internal/synthetic-traffic.md)).
 
 Send it on every request, as a static header:
 
@@ -596,7 +596,7 @@ Notes for OpenCode Go providers:
   your workspace's OpenCode Go page.
 - Models that stream reasoning as inline `<think>` tags rather than in a
   structured thinking field currently show their chain-of-thought as visible
-  text (see [docs/chat-completions-adapter.md](../docs/chat-completions-adapter.md) §4).
+  text (see [docs/internal/chat-completions-adapter.md](../docs/internal/chat-completions-adapter.md) §4).
 - **Usage limits are the subscription's, not per user.** The plan has 5-hour,
   weekly and monthly caps shared across everyone pointed at the same provider.
   Captures carry your key prefix, so consumption is still attributable per

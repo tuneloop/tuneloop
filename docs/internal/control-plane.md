@@ -155,7 +155,7 @@ org_routing_rules(id, org_id, tier_id, match_task_type[], match_harness_prompt[]
 system_routing_template(...)   -- same shape as org_routing/tiers/rules, one platform-managed copy
 ```
 
-> **Superseded for providers** by `docs/provider-types-and-catalog.md`. Migration
+> **Superseded for providers** by `docs/internal/provider-types-and-catalog.md`. Migration
 > `007_typed_providers.sql` replaced the provider columns with `provider_type` and `region`, reduced
 > `org_provider_models` to a catalog id and a position (capabilities are the catalog's, declared
 > once per model), and added `org_aliases`, `org_alias_options` and `org_alias_settings`. The two
@@ -811,8 +811,8 @@ with `--only gateway` / `--only control-plane`.
 > **Superseded for how a deploy is named.** Every deploy names its cluster:
 > `deploy/deploy.sh --cluster <name>`. `deploy/k8s` is the base, and each cluster is a kustomize
 > overlay in `deploy/clusters/<name>` holding its registry, hosts, certificates and IAM roles. What
-> runs and what a cluster must provide is [deploy/k8s/README.md](../deploy/k8s/README.md); setting
-> one up on AWS from nothing is [deploy/aws/README.md](../deploy/aws/README.md). The host and
+> runs and what a cluster must provide is [deploy/k8s/README.md](../../deploy/k8s/README.md); setting
+> one up on AWS from nothing is [deploy/aws/README.md](../../deploy/aws/README.md). The host and
 > certificate notes below are the first cluster's, `tuneloop-router`.
 
 - **A second image, not a second entrypoint.** The repository's pattern is one image with several

@@ -10,7 +10,7 @@ Two processes over one Postgres:
 | **control plane** | The web app. Organizations, people, providers, credentials, models, routing and gateway keys — all rows, so onboarding is a form rather than a redeploy. TypeScript. | `control-plane/` |
 | `router` | The CLI: read what was captured, migrate, publish a configuration from a file, mint keys, run the classifier. | `crates/cli/` |
 
-The gateway reads a **published snapshot** from Postgres and never a file; the control plane compiles one from its rows and asks the gateway to validate it before writing. `docs/control-plane.md` is the design and `deploy/README.md` is the cluster.
+The gateway reads a **published snapshot** from Postgres and never a file; the control plane compiles one from its rows and asks the gateway to validate it before writing. `docs/internal/control-plane.md` is the design and `deploy/README.md` is the cluster.
 
 ## Running the whole thing locally
 
@@ -207,8 +207,8 @@ form with nothing to read.
 | `CONTROL_PLANE_ORIGIN` | unset | The external origin, for invitation links and the CSRF check. Needed only behind a proxy that rewrites `Host` |
 | `PUBLIC_GATEWAY_URL` | unset | The gateway origin shown in setup snippets, when `TUNELOOP_GATEWAY_URL` is an in-cluster or container-network address |
 | `BLOB_S3_BUCKET` (and `BLOB_S3_PREFIX`) or `ROUTER_BLOB_DIR` | unset | The gateway's blob store, set as the gateway has it. Imported repos are written there and refused with a 503 without one; `router labels` reads it |
-| `ROUTER_BIN` | `router` | The binary the idle pass labels turns with ([docs/artifacts.md](docs/artifacts.md) §13). Without a working one, sessions get no labels and so no review links |
-| `SANDBOX_PROVIDERS` | unset | Sandboxes this deployment offers for task replay: a comma list of `kubernetes` and `docker`; anything else stops the server at boot. Modal is always offered, on an organization's own token ([docs/session-analytics.md](docs/session-analytics.md)) |
+| `ROUTER_BIN` | `router` | The binary the idle pass labels turns with ([docs/internal/artifacts.md](docs/internal/artifacts.md) §13). Without a working one, sessions get no labels and so no review links |
+| `SANDBOX_PROVIDERS` | unset | Sandboxes this deployment offers for task replay: a comma list of `kubernetes` and `docker`; anything else stops the server at boot. Modal is always offered, on an organization's own token ([docs/internal/session-analytics.md](docs/internal/session-analytics.md)) |
 | `SANDBOX_BASE_IMAGE` | ours | The public image sandboxes start from when an organization names none |
 | `LOG_LEVEL` | `info` | |
 

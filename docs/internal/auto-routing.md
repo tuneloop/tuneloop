@@ -308,7 +308,7 @@ makes (`config.rs:306-309`), and for the same reason: a config edit that
 repoints a provider takes effect, instead of leaving pins aimed at a model
 nobody serves.
 
-**An open recheck rides on the pin** (docs/classifier-not-enough-data.md §3):
+**An open recheck rides on the pin** (docs/internal/classifier-not-enough-data.md §3):
 the decision it belongs to (that request's capture id), how many re-runs have
 reported, and whether the last one resolved the turn. A pin carrying one is
 encoded v5; every other pin is still v4. Which continuation is due is counted
@@ -516,7 +516,7 @@ optimization if the measurement demands one, and not before.
 | `Harness`, `has_own_lineage()` | route by rules | no | own prefix — one rebuild buys every later call |
 | `Harness`, `!has_own_lineage()` | **inherit** | no | rides the developer's prefix |
 | `Subagent` | decide | **yes** | own lineage, own pin key — §9 |
-| `Continuation`, its turn's labels just resolved by a re-run | **decide** (arbitrated) | **yes** | the turn was short of data; docs/classifier-not-enough-data.md |
+| `Continuation`, its turn's labels just resolved by a re-run | **decide** (arbitrated) | **yes** | the turn was short of data; docs/internal/classifier-not-enough-data.md |
 | `Indeterminate` | inherit; `default_tier` if no pin | no | we could not tell; a switch is worse than a guess |
 
 **The one continuation that decides** (2026-11-02). A deciding turn whose

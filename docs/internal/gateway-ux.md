@@ -1,6 +1,6 @@
 # Gateway UX Overhaul
 
-Design and implementation summary for bringing the `/gateway` tab (`Gateway.tsx`, `PublishBar.tsx`, `Providers.tsx`, `CustomProvider.tsx`, `Routing.tsx`, `Versions.tsx`, `Keys.tsx`, `Usage.tsx`, `packages/config`, and `packages/store`) into visual, structural, and plain-language alignment with `Metrics` (`docs/metrics-ux.md`), `Artifacts` (`docs/artifacts-ux.md`), `Benchmarks` (`docs/benchmarks-ux.md`), and `Onboarding`.
+Design and implementation summary for bringing the `/gateway` tab (`Gateway.tsx`, `PublishBar.tsx`, `Providers.tsx`, `CustomProvider.tsx`, `Routing.tsx`, `Versions.tsx`, `Keys.tsx`, `Usage.tsx`, `packages/config`, and `packages/store`) into visual, structural, and plain-language alignment with `Metrics` (`docs/internal/metrics-ux.md`), `Artifacts` (`docs/internal/artifacts-ux.md`), `Benchmarks` (`docs/internal/benchmarks-ux.md`), and `Onboarding`.
 
 ---
 

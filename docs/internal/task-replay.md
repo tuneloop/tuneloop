@@ -835,7 +835,7 @@ queue fills (session-analytics open decision 7), so a cost can still come out
 low. Sandbox compute isn't counted, as in enterprise.
 
 **Replay traffic isn't a developer's sessions.** Every call a run makes
-also carries `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md,
+also carries `x-tuneloop-synthetic: replay` (docs/internal/synthetic-traffic.md,
 #115): the relay adds it to the candidate's and the environment agent's
 calls, and `llm.py` to the worker's own. Session picks read that mark, not
 the key: a study picks from `tr_mineable_sessions`, which leaves synthetic
@@ -1141,7 +1141,7 @@ One PR each:
      worktree's `.git` is a file), out of the graded diff. A file in a
      checkout the recordings show whole is written instead (AL-235), as is
      each instruction file Claude Code loaded at the session's start, its
-     user's CLAUDE.md and memory index (AL-269, docs/studies.md). Each
+     user's CLAUDE.md and memory index (AL-269, docs/internal/studies.md). Each
      stand-in is listed with the device, inode, size and date of the file
      made, and `hook.py` treats a path as one only while the file there still
      has them (AL-237): once the candidate moves it away and puts its own file

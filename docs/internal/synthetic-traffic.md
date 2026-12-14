@@ -33,7 +33,7 @@ What that cost, measured 2026-11-04 on prod (org `org_zt33fqtena0xdmde`):
   developer's own key (`dev-key`), as is that developer's real work.
 
 PR and ticket linkage, line attribution and cost per artifact
-(`docs/session-analytics.md`, E4 and E6) were going to meet the same problem
+(`docs/internal/session-analytics.md`, E4 and E6) were going to meet the same problem
 once built. A replay's spend charged to a PR is wrong in the same way.
 
 ## The decision

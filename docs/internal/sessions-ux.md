@@ -1,6 +1,6 @@
 # Sessions UX Overhaul
 
-Design and implementation summary for bringing the `/sessions` tab (`Sessions.tsx`, `sessions/drawer.ts`, `sessions/sessions.css`, `components/ImportSessions.tsx`, `lib/harnesses.ts`, `lib/session-format.ts`, `routes/sessions.ts`, `routes/ingest.ts`, `packages/store`, and `packages/import`) into visual, structural, and plain-language alignment with `Metrics` (`docs/metrics-ux.md`), `Artifacts` (`docs/artifacts-ux.md`), `Benchmarks` (`docs/benchmarks-ux.md`), `Gateway` (`docs/gateway-ux.md`), and `Onboarding`.
+Design and implementation summary for bringing the `/sessions` tab (`Sessions.tsx`, `sessions/drawer.ts`, `sessions/sessions.css`, `components/ImportSessions.tsx`, `lib/harnesses.ts`, `lib/session-format.ts`, `routes/sessions.ts`, `routes/ingest.ts`, `packages/store`, and `packages/import`) into visual, structural, and plain-language alignment with `Metrics` (`docs/internal/metrics-ux.md`), `Artifacts` (`docs/internal/artifacts-ux.md`), `Benchmarks` (`docs/internal/benchmarks-ux.md`), `Gateway` (`docs/internal/gateway-ux.md`), and `Onboarding`.
 
 ---
 

@@ -74,7 +74,7 @@ headers worth routing on.
 
 Every `llm` signal also answers `not-enough-data`: the ask points at something
 (a PR, a ticket, a file) whose contents decide the answer, and they are not in
-the conversation yet (docs/classifier-not-enough-data.md). It is the
+the conversation yet (docs/internal/classifier-not-enough-data.md). It is the
 platform's, not an organization's value:
 
 - it is appended to every `llm` signal's answers (`Signal::answers`), never
@@ -426,7 +426,7 @@ Two conditions, both checkable at publish:
 turn whose labels put `not-enough-data` on a signal some rule reads
 (`Routing::lacks_data`) takes the default tier as any unmatched label does,
 recorded as `not_enough_data` rather than `no_rule`, and is classified again
-on its continuations until that signal resolves (docs/classifier-not-enough-data.md). A signal no rule reads
+on its continuations until that signal resolves (docs/internal/classifier-not-enough-data.md). A signal no rule reads
 may stay `not-enough-data`: it decides nothing either way. A rule that *names*
 the value routes the turn meanwhile but does not settle it.
 
@@ -525,7 +525,7 @@ object and keeps `task_type` and `predicted_complexity` as top-level aliases,
 which is compatibility on the one surface that genuinely cannot be migrated
 atomically — not the reasoning that was just rejected for the row.
 
-**A turn short of data adds three things** (docs/classifier-not-enough-data.md):
+**A turn short of data adds three things** (docs/internal/classifier-not-enough-data.md):
 
 - On the row: `not-enough-data` is an ordinary value in `signals`. A
   continuation a re-run rode carries the re-run's labels and its classifier
