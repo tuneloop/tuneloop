@@ -144,3 +144,60 @@ def test_an_image_the_developer_sent_is_named_for_the_extraction_and_pointed_at_
         "AGENT: A typo.",
         "[turn 2] USER: [Image: not available]",
     ], "the grader's: the files it has, and one the replay never got"
+
+
+def test_secrets_in_the_conversation_are_redacted_before_clipping_and_extraction():
+    aws_key = "AKIAIOSFODNN7EXAMPLE"
+    ant_key = "sk-ant-api03-1234567890abcdefghij"
+    gh_tok = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+    slack_tok = "xoxb-1234567890-abcdefghij"
+    gcp_key = "AIzaSyD-1234567890abcdefghij1234567890a"
+    # Place ant_key across the clip boundary (100) and gcp_key across the 200-char target cap.
+    padded_reply = ("x" * 85) + " " + ant_key + " " + ("y" * 400)
+    padded_cmd = "echo " + ("z" * 180) + " " + gcp_key
+    session = {
+        "events": [
+            {"kind": "user", "requestId": "r1", "text": f"use key {aws_key}"},
+            {
+                "kind": "assistant",
+                "blocks": [
+                    {"type": "text", "text": padded_reply},
+                    {"type": "tool_use", "id": "q1", "name": "AskUserQuestion", "input": {"token": gh_tok}},
+                ],
+            },
+            {"kind": "user", "blocks": [{"type": "tool_result", "toolUseId": "q1", "content": f"use {slack_tok}"}]},
+            {
+                "kind": "assistant",
+                "blocks": [{"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": padded_cmd}}],
+            },
+            {
+                "kind": "user",
+                "blocks": [
+                    {
+                        "type": "tool_result",
+                        "toolUseId": "b1",
+                        "isError": True,
+                        "content": f"The user doesn't want to proceed: revoke {aws_key}",
+                    }
+                ],
+            },
+        ],
+        "toolCalls": [],
+    }
+    text = decisions.conversation(session, "r1", agent_clip=200)
+    for secret in (aws_key, ant_key, gh_tok, slack_tok, gcp_key):
+        assert secret not in text
+        assert secret[:12] not in text
+    assert "AKI-REDACTED" in text
+    assert "sk--REDACTED" in text
+    assert "ghp-REDACTED" in text
+    assert "xox-REDACTED" in text
+    assert "AIz-REDACTED" in text
+
+    model = Scripted({"decisions": []})
+    decisions.extract(model, session, "r1")
+    (asked,) = model.asked
+    sent = asked["context"][0]
+    for secret in (aws_key, ant_key, gh_tok, slack_tok, gcp_key):
+        assert secret not in sent
+    assert "AKI-REDACTED" in sent

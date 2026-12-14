@@ -149,21 +149,17 @@ stops a stranger at the first step.
 6. **The worker's home stands in for the developer's.** `outside.Files.scripts`
    expands `cd ~/x` with the worker's `HOME`. The two `home_of` functions
    (`start.py`, `replay/cell.py`) also disagree on `/root`.
-7. **The decision list isn't redacted.** `study/decisions.py` `extract` gets the
-   raw session document from `worker.py` and sends its conversation to the
-   mining model without `rules.redact`. Every other mining model call is
-   redacted.
-8. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
+7. **`PRICE_TABLE_VERSION` has never been bumped.** It is still `2026-08-05.1`
    though `crates/core/data/models.json` has changed 24 times since, so a stored
    cost can't say which rates priced it.
-9. **The defect code is inconsistent.**
+8. **The defect code is inconsistent.**
    - The sweep and the trace disagree on what a bug is: the sweep asks for
      `issuetype = Bug`, and the trace accepts `/bug|defect/i`.
    - Ticket keys match case-insensitively when looking for a fix
      (`defects.ts`), and case-sensitively when linking a PR (`ticket-keys.ts`).
-10. **The footer's "Control plane docs" link** (`/docs/control-plane.md`) gets
-    the app's own page, since the server serves no docs.
-11. **The deploy docs are wrong in three places.**
+9. **The footer's "Control plane docs" link** (`/docs/control-plane.md`) gets
+   the app's own page, since the server serves no docs.
+10. **The deploy docs are wrong in three places.**
     - `deploy/README.md` says `ANTHROPIC_API_KEY` in the Secret switches
       subscription fallback, but no manifest reads it.
     - `deploy/aws/README.md` says to replace `SET-FROM-STEP-4` in an overlay
@@ -339,7 +335,7 @@ per organization only through the programs classify-calls names.
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
 | The secret patterns are the internal codebase's list, unchanged. They miss `glpat-`, `sk_live_`, JWTs, passwords in URLs, gcloud, az and vault token commands, `kubectl get secret` and `.git-credentials`. | `rules.py` `SECRET_NAME`, `SECRET_TEXT`, `_CREDENTIAL_FILE`, `_ASKS_FOR_TOKENS` | data | quality (security) | A maintained secret-scanner rule set plus per-organization patterns |
-| Not redacted: the decision list (bug 7), and `router labels`' classifier calls, which see what live routing sees. | `study/decisions.py`; `crates/cli/src/labels.rs` | data | quality (security) | Redact before every model call |
+| Not redacted: `router labels`' classifier calls, which see what live routing sees. | `crates/cli/src/labels.rs` | data | quality (security) | Redact before every model call |
 | Every prompt and fixed message is English: grader, judge, simulated user and its nudge, environment agent, decision list, classify-calls, recipe agent, the `[Current time: …]` stamp. | `study/grade.py`; `study/judge.py`; `replay/simulator.py`; `replay/env_agent.py`; `study/decisions.py`; `outside.py`; `recipe_agent.py`; `replay/cell.py` `stamped` | data | quality | Prompts per language |
 
 ## Control plane
@@ -353,7 +349,7 @@ Paths are under `control-plane/`; `web/` is `apps/server/src/web/`.
 | Jira Cloud only: a `*.atlassian.net` site (a bare name becomes one), email and API token, REST v3. | `packages/store/src/jira.ts` `normalizeJiraSite`; `packages/store/src/jira-gateway.ts` | env | blocks Jira Data Center | A deployment type with PAT auth |
 | GitHub.com only. `GITHUB_WEB` and `GITHUB_API` are constants. Blame and merge commits come from GitHub GraphQL, and github.com is also written inline in defect URLs, PR parsing and the UI's links. | `packages/store/src/github.ts`; `apps/server/src/github-api.ts`; `apps/server/src/defect-blame.ts`; `apps/server/src/defect-trace.ts`; `packages/analysis/src/enterprise/processors/github-pr.ts`; `web/src/components/GithubPanel.tsx` | env | blocks GHES, GitLab, Bitbucket, Azure DevOps | A forge interface with per-host bases |
 | Any `PROJ-123` is taken for a Jira ticket. Linear, YouTrack and Shortcut keys get rows Jira answers 404 for, and the enrichment prompt says to attribute work to Jira tickets. | `packages/store/src/pull-requests.ts`; `packages/analysis/src/store.ts`; `enterprise/processors/enrich-session.ts` | data | quality | A tracker per organization |
-| Keys must be uppercase, so a lowercase branch (`al-123-fix`) links no ticket (bug 9). A hand-made list of key-shaped words is skipped (`SHA`, `UTF`, `CVE`, …), and `X86-64` still reads as a key *(inferred)*. | `packages/store/src/ticket-keys.ts` `ISSUE_KEY_SCAN`, `LOOKALIKE_PROJECTS` | data | quality | Case-insensitive, keeping only projects the site has |
+| Keys must be uppercase, so a lowercase branch (`al-123-fix`) links no ticket (bug 8). A hand-made list of key-shaped words is skipped (`SHA`, `UTF`, `CVE`, …), and `X86-64` still reads as a key *(inferred)*. | `packages/store/src/ticket-keys.ts` `ISSUE_KEY_SCAN`, `LOOKALIKE_PROJECTS` | data | quality | Case-insensitive, keeping only projects the site has |
 | "Won't do" is recognised by English resolution and status names only, so a localized cancelled ticket counts as shipped, and a cancelled bug as a defect. | `packages/store/src/jira-issue.ts` `NEGATIVE_OUTCOMES` | data | quality | The resolution's id, or a per-site list |
 | Story points come from `customfield_10016` or a field named like "Story Points". | `packages/store/src/jira-issue.ts` `STORY_POINTS_FIELD` | env | quality | Discover the field, or a setting |
 | The issue-type key keeps only `[a-z0-9]`, so non-ASCII type names collapse together. | `packages/store/src/artifacts.ts` `itypeKeySql`, `canonItype` | data | quality | Key on the type's id |

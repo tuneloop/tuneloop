@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 
+from .. import rules
 from ..messages import ModelError
 from ..replay import attachments as attachments_mod
 from ..replay.history import _clip, _content_text, is_real_user_event
@@ -85,8 +86,8 @@ def _target(inp) -> str:
     """What a refused call was about: its file, its command, or nothing."""
     if not isinstance(inp, dict):
         return ""
-    what = inp.get("file_path") or inp.get("command") or inp.get("path") or ""
-    return f" of {str(what)[:200]}" if what else ""
+    what = rules.redact(str(inp.get("file_path") or inp.get("command") or inp.get("path") or ""))
+    return f" of {what[:200]}" if what else ""
 
 
 def _said(e: dict, held: set[str] | None) -> str:
@@ -100,9 +101,9 @@ def _said(e: dict, held: set[str] | None) -> str:
 
 
 def lines(session: dict, first: str | None, agent_clip: int | None = None, held: set[str] | None = None) -> list[str]:
-    """The conversation's parts, from the user message of request `first` (the session's start when None). `held`:
-    the blobs of the developer's images and files that are files where the reader is, which their messages point
-    at."""
+    """The conversation's parts, from the user message of request `first` (the session's start when None), with
+    credentials redacted (`rules.redact`). `held`: the blobs of the developer's images and files that are files where
+    the reader is, which their messages point at."""
     events = _main(session)
     calls = {
         b.get("id"): b
@@ -115,13 +116,13 @@ def lines(session: dict, first: str | None, agent_clip: int | None = None, held:
         if e.get("kind") == "user":
             if is_real_user_event(e):
                 turn += 1
-                out.append(f"[turn {turn}] USER: {_said(e, held)}")
+                out.append(f"[turn {turn}] USER: {rules.redact(_said(e, held))}")
                 continue
             for b in e.get("blocks") or []:
                 if not isinstance(b, dict) or b.get("type") != "tool_result":
                     continue
                 call = calls.get(b.get("toolUseId")) or {}
-                got = _content_text(b.get("content")).strip()
+                got = rules.redact(_content_text(b.get("content")).strip())
                 if call.get("name") in ASKING:
                     out.append(f"USER ANSWERED: {got}")
                 elif got.startswith(REFUSED):
@@ -131,9 +132,9 @@ def lines(session: dict, first: str | None, agent_clip: int | None = None, held:
         elif e.get("kind") == "assistant":
             for b in e.get("blocks") or []:
                 if b.get("type") == "text" and (b.get("text") or "").strip():
-                    out.append(f"AGENT: {_clip(b['text'].strip(), agent_clip)}")
+                    out.append(f"AGENT: {_clip(rules.redact(b['text'].strip()), agent_clip)}")
                 elif b.get("type") == "tool_use" and b.get("name") in ASKING:
-                    asked = _clip(json.dumps(b.get("input"), ensure_ascii=False), agent_clip)
+                    asked = _clip(rules.redact(json.dumps(b.get("input"), ensure_ascii=False)), agent_clip)
                     out.append(f"AGENT ASKED ({b['name']}): {asked}")
     return out
 
