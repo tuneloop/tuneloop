@@ -33,7 +33,7 @@ use tuneloop_core::openai;
 use tuneloop_core::pin::PinTable;
 use tuneloop_core::pricing::{cost_of, Tokens};
 use tuneloop_core::record::{
-    anthropic_limits_from, harness_from_user_agent, new_id, recovers_at_ms, redact_headers,
+    anthropic_limits_from, harness_from_user_agent, new_id, recovers_at_ms, redact_headers_with,
     summarize_anthropic_sse, synthetic_reason, CaptureRecord, Shape, StreamSummary, Usage,
     UsageSource,
 };
@@ -255,6 +255,10 @@ pub struct InFlight {
     /// than only the fields we currently parse, because the point is to find
     /// out what a harness does that we did not think to look for.
     pub request_headers: std::collections::BTreeMap<String, String>,
+    /// Extra credential header names from the org's configured providers
+    /// (`auth_header`), kept here so response-header redaction uses the same
+    /// snapshot without looking up the org again.
+    pub sensitive_headers: Arc<[String]>,
 }
 
 /// A recheck on this lineage's pin, as one request leaves it.
@@ -384,6 +388,7 @@ impl InFlight {
         }
     }
 
+    #[cfg(test)]
     pub fn begin(
         org_id: &str,
         key_id: &str,
@@ -391,6 +396,26 @@ impl InFlight {
         method: &str,
         path: &str,
         headers: &http::HeaderMap,
+    ) -> Self {
+        Self::begin_with_sensitive(
+            org_id,
+            key_id,
+            key_prefix,
+            method,
+            path,
+            headers,
+            Arc::from([]),
+        )
+    }
+
+    pub fn begin_with_sensitive(
+        org_id: &str,
+        key_id: &str,
+        key_prefix: &str,
+        method: &str,
+        path: &str,
+        headers: &http::HeaderMap,
+        sensitive_headers: Arc<[String]>,
     ) -> Self {
         let (harness, harness_version) = headers
             .get(http::header::USER_AGENT)
@@ -470,11 +495,13 @@ impl InFlight {
                 .collect(),
             request_body: Bytes::new(),
             credential_mode: "provider",
-            request_headers: redact_headers(
+            request_headers: redact_headers_with(
                 headers
                     .iter()
                     .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+                &sensitive_headers,
             ),
+            sensitive_headers,
         }
     }
 }

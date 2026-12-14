@@ -20,6 +20,7 @@
 //! it until it republishes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use regex::Regex;
 
@@ -269,6 +270,9 @@ pub struct Registry {
     /// nothing, and `app::proxy` intercepts it before this type is asked. See
     /// [`Registry::advertising`].
     routed: Option<String>,
+    /// Extra credential header names configured across providers' `auth_header`
+    /// fields, lowercased and deduplicated, so capture redacts them too.
+    sensitive_headers: Arc<[String]>,
 }
 
 impl Registry {
@@ -395,12 +399,22 @@ impl Registry {
             }
         }
 
+        let mut sensitive_headers: Vec<String> = providers
+            .iter()
+            .filter_map(|p| p.auth_header.as_deref())
+            .map(|h| h.to_ascii_lowercase())
+            .collect();
+        sensitive_headers.sort();
+        sensitive_headers.dedup();
+        let sensitive_headers: Arc<[String]> = sensitive_headers.into();
+
         Ok(Self {
             providers,
             exact,
             patterns,
             aliases: alias_map,
             routed: None,
+            sensitive_headers,
         })
     }
 
@@ -427,6 +441,12 @@ impl Registry {
 
     pub fn providers(&self) -> &[ResolvedProvider] {
         &self.providers
+    }
+
+    /// Lowercased, deduplicated `auth_header` names configured on this
+    /// registry's providers, for header redaction during capture.
+    pub fn sensitive_headers(&self) -> &Arc<[String]> {
+        &self.sensitive_headers
     }
 
     /// Whether a provider names this model id exactly, or an alias does.
@@ -1805,5 +1825,40 @@ providers:
         assert!(r
             .resolve("claude-sonnet-5", Wire::AnthropicMessages)
             .is_ok());
+    }
+
+    #[test]
+    fn sensitive_headers_collects_and_deduplicates_provider_auth_headers() {
+        let r = registry(
+            r#"
+providers:
+  - id: gw1
+    wire: openai_responses
+    base_url: https://gw1.example
+    auth_header: X-LiteLLM-API-Key
+    models: [m1]
+  - id: gw2
+    wire: openai_responses
+    base_url: https://gw2.example
+    auth_header: Ocp-Apim-Subscription-Key
+    models: [m2]
+  - id: gw3
+    wire: openai_responses
+    base_url: https://gw3.example
+    auth_header: x-litellm-api-key
+    models: [m3]
+  - id: standard
+    wire: anthropic_messages
+    base_url: https://api.anthropic.com
+    models: [claude-opus-5]
+"#,
+        );
+        assert_eq!(
+            r.sensitive_headers().as_ref(),
+            &[
+                "ocp-apim-subscription-key".to_string(),
+                "x-litellm-api-key".to_string(),
+            ]
+        );
     }
 }
