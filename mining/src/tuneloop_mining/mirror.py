@@ -93,6 +93,9 @@ def repo_of_remote(remote: str | None) -> str | None:
     r = remote.strip()
     m = _URL_REMOTE.match(r) or (None if "://" in r else _SCP_REMOTE.match(r))
     if not m:
+        # Declared `x-tuneloop-repo` values arrive as bare `owner/name` (or `host/group/name`).
+        if "://" not in r and ":" not in r and not r.startswith("/") and valid_name(r):
+            return r
         return None
     path = re.sub(r"\.git$", "", m.group("path").strip("/")).strip("/")
     host = m.group("host").lower()

@@ -233,19 +233,14 @@ pub fn start_of(
         dirty_files: Vec::new(),
     };
 
-    if let Some(declared) = events
-        .iter()
-        .find(|e| e.source == GitSource::TuneloopHeader)
-    {
-        return Some(start(GitSource::TuneloopHeader, Some(declared)));
-    }
-    // Of the first header's checkouts, the one the working directory is in:
-    // the deepest, when one holds another (a worktree inside its repo).
+    // Compute the richest harness evidence first so a partial `x-tuneloop-*`
+    // declaration (such as `x-tuneloop-repo` alone) overlays it rather than
+    // dropping Claude Code's branch/commit/dirty files or Codex's workspace.
     let codex: Vec<&GitEvent> = events
         .iter()
         .filter(|e| e.source == GitSource::CodexHeader)
         .collect();
-    if let Some(first) = codex.first() {
+    let fallback = if let Some(first) = codex.first() {
         let home = codex
             .iter()
             .take_while(|e| e.request_id == first.request_id)
@@ -255,18 +250,45 @@ pub fn start_of(
             })
             .max_by_key(|e| e.path.as_ref().map_or(0, String::len))
             .unwrap_or(first);
-        return Some(start(GitSource::CodexHeader, Some(home)));
-    }
-    if let Some(block) = block {
-        return Some(GitStart {
+        Some(start(GitSource::CodexHeader, Some(home)))
+    } else if let Some(block) = block {
+        Some(GitStart {
             branch: block.branch.clone(),
             commit: block.commit.clone(),
             dirty: Some(!block.dirty_files.is_empty()),
             dirty_files: block.dirty_files.clone(),
             ..start(GitSource::ClaudeCodeGitStatus, None)
-        });
+        })
+    } else {
+        cwd.map(|_| start(GitSource::WorkingDirectory, None))
+    };
+
+    if let Some(declared) = events
+        .iter()
+        .find(|e| e.source == GitSource::TuneloopHeader)
+    {
+        let mut merged = start(GitSource::TuneloopHeader, Some(declared));
+        if let Some(base) = fallback {
+            if declared.path.is_none() && base.cwd.is_some() {
+                merged.cwd = base.cwd;
+            }
+            if merged.remote.is_none() {
+                merged.remote = base.remote;
+            }
+            if merged.branch.is_none() {
+                merged.branch = base.branch;
+            }
+            if merged.commit.is_none() {
+                merged.commit = base.commit;
+            }
+            if merged.dirty.is_none() {
+                merged.dirty = base.dirty;
+                merged.dirty_files = base.dirty_files;
+            }
+        }
+        return Some(merged);
     }
-    cwd.map(|_| start(GitSource::WorkingDirectory, None))
+    fallback
 }
 
 /// Whether `path` is `dir` or inside it.
@@ -554,6 +576,44 @@ mod tests {
                 commit: s("6c66040"),
                 dirty: Some(true),
                 dirty_files: vec![".env.local".into()],
+            }
+        );
+
+        // Declaring only `x-tuneloop-repo` adds the remote without dropping
+        // Claude Code's branch/commit/dirty files or Codex's workspace header.
+        let repo_only = GitEvent {
+            remote: s("tuneloop/router"),
+            ..at(GitSource::TuneloopHeader, None)
+        };
+        let merged_block = start_of(
+            std::slice::from_ref(&repo_only),
+            Some(&block),
+            Some("/Users/b/router"),
+        )
+        .unwrap();
+        assert_eq!(
+            merged_block,
+            GitStart {
+                source: GitSource::TuneloopHeader,
+                cwd: s("/Users/b/router"),
+                remote: s("tuneloop/router"),
+                branch: s("main"),
+                commit: s("6c66040"),
+                dirty: Some(true),
+                dirty_files: vec![".env.local".into()],
+            }
+        );
+        let merged_codex = start_of(&[codex.clone(), repo_only], Some(&block), None).unwrap();
+        assert_eq!(
+            merged_codex,
+            GitStart {
+                source: GitSource::TuneloopHeader,
+                cwd: s("/Users/b/router"),
+                remote: s("tuneloop/router"),
+                branch: None,
+                commit: s("6c660405a4abadca6c6f4a9f5a77c6bad620b8e0"),
+                dirty: Some(false),
+                dirty_files: Vec::new(),
             }
         );
     }
