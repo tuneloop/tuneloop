@@ -22,8 +22,8 @@ describe('the analysis model offered by default', () => {
   })
 
   it('deepseek-v4.1 is any of its variants; between providers, the first listed', () => {
-    expect(defaultAnalysisModel(['deepseek/deepseek-v4.1-flash-1017', 'fireworks/deepseek-v4.1-flash'])).toBe(
-      'deepseek/deepseek-v4.1-flash-1017',
+    expect(defaultAnalysisModel(['deepseek/deepseek-v4.1-flash-1214', 'fireworks/deepseek-v4.1-flash'])).toBe(
+      'deepseek/deepseek-v4.1-flash-1214',
     )
     expect(defaultAnalysisModel(['together/deepseek-v4-pro'])).toBeNull()
   })

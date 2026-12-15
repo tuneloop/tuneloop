@@ -1156,6 +1156,66 @@ mod tests {
         );
     }
 
+    /// DeepSeek V4.1 Flash 1214 is, in Fireworks' words, "an upgraded release
+    /// building on DeepSeek-V4.1-Flash and DeepSeek-V4.1-Flash-1017" (Hugging
+    /// Face `deepseek-ai/DeepSeek-V4.1-Flash-1214`, created on Fireworks
+    /// 2026-12-14, 1,048,576-token window). Fireworks still serves both older
+    /// checkpoints, so each keeps its own id.
+    ///
+    /// Nothing is declared from measurement. Measured on both of Fireworks'
+    /// wires on 2026-12-15, directly: every rung from `none` to `max` answers
+    /// 200; adaptive thinking, `output_config.effort` alone and with it, and
+    /// `thinking: disabled` are all taken; `text.format` and
+    /// `output_config.format` both come back schema-valid; a mid-conversation
+    /// `system` is read (prompt tokens add up: 354, 164, 486 or 490, and a
+    /// secret word comes back); a solid-colour image is named on both wires,
+    /// in a `tool_result` too; thinking blocks signed `""` and with junk are
+    /// read. Search is left as for every Fireworks model: Responses calls it
+    /// and the account is not enabled, and Messages answered 400 "not
+    /// supported on this endpoint" to Claude Code's own request, for the 1017
+    /// and GLM 5.3 just the same.
+    ///
+    /// Half the 1017's rate, as Fireworks lists it (supplied 2026-12-15). The
+    /// price is checked in the raw file, not through `price_for`: without its
+    /// own row the id prefix-matches `deepseek-v4.1-flash` and is priced at
+    /// twice its rate.
+    #[test]
+    fn fireworks_serves_deepseek_v4_1_flash_1214_under_its_own_id() {
+        let fireworks = ProviderType::Fireworks.spec();
+        let flash = fireworks.model("deepseek-v4.1-flash-1214").unwrap();
+        assert_eq!(
+            flash.upstream_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1214"
+        );
+        assert_eq!(flash.wire, None);
+        assert!(flash.context_1m);
+        assert_eq!(
+            flash.capabilities,
+            Capabilities {
+                verifies_thinking_signatures: Some(false),
+                ..Capabilities::default()
+            }
+        );
+        assert_eq!(
+            fireworks
+                .model("deepseek-v4.1-flash-1017")
+                .unwrap()
+                .upstream_id,
+            "accounts/fireworks/models/deepseek-v4p1-flash-1017"
+        );
+
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        let row = &prices["fireworks"][flash.price.unwrap().key.unwrap()];
+        assert_eq!(
+            (
+                row["input"].as_f64(),
+                row["cache_read"].as_f64(),
+                row["output"].as_f64()
+            ),
+            (Some(0.15), Some(0.003), Some(0.6))
+        );
+    }
+
     /// Moonshot serves Kimi K3 and K3.1 Pro over Responses and over Messages
     /// from one host and one key, but at two prefixes (probed 2026-10-26,
     /// unauthenticated: `/v1/responses` and `/anthropic/v1/messages` answer
@@ -1285,46 +1345,55 @@ mod tests {
         }
     }
 
-    /// DeepSeek's own platform serves `deepseek-flash`, which the user
-    /// identified (2026-10-27) as the checkpoint Fireworks serves as
-    /// `deepseek-v4.1-flash-1017`. So it is that id here with DeepSeek's name
-    /// upstream, and the compiler sees two hosts for one model. DeepSeek's
-    /// `/v1/models` calls it `DeepSeek-V4.1-Flash`, with a 1,048,576-token
-    /// window. `deepseek-flash` is DeepSeek's alias, so a new checkpoint
-    /// behind it would make this id wrong without any error.
+    /// DeepSeek's own platform serves `deepseek-flash`, an alias that DeepSeek
+    /// moves to each new checkpoint. Since 2026-12-14 it is
+    /// DeepSeek-V4.1-Flash-1214: the pricing page says "It is now served by
+    /// DeepSeek-V4.1-Flash-1214", and `/v1/models` badges it `1214` (read
+    /// 2026-12-15). DeepSeek names no pinned id for an older checkpoint. So the
+    /// entry carries the id of the checkpoint behind the alias, the one
+    /// Fireworks serves as `deepseek-v4.1-flash-1214`, and the compiler sees
+    /// two hosts for one model. Until 2026-12-14 this entry was
+    /// `deepseek-v4.1-flash-1017`, which the user identified on 2026-10-27. The
+    /// next move of the alias makes this id wrong without any error, as that
+    /// one did.
     ///
     /// The layout is Moonshot's: one host, one key, two prefixes. Measured
     /// 2026-10-27 with a key, since every path 401s without one, made-up paths
     /// included: `/v1/responses` and `/anthropic/v1/messages` answer, and
     /// `/v1/messages` is a 404. Messages takes `x-api-key` and a bearer alike.
     ///
-    /// Measured on both wires, 2026-10-27, directly:
+    /// Measured on both wires again for 1214, 2026-12-15, directly. Each
+    /// result matches the 1017's (2026-10-27) except where noted:
     ///
     /// - `reasoning_effort_levels`: `none`, `low`, `high` and `max`, the list
-    ///   the user supplied. `/v1/models` lists `low`, `high` and `max`. Every
-    ///   rung from `none` to `max` answers 200 on Responses, and `low` to `max`
-    ///   on Messages, so the list narrows what DeepSeek accepts and refuses
-    ///   nothing. `medium` rounds up to `high`.
+    ///   the user supplied for the 1017. `/v1/models` still lists `low`, `high`
+    ///   and `max`. Every rung from `none` to `max` answers 200 on both wires
+    ///   (the 1017 took only `low` to `max` on Messages), so the list narrows
+    ///   what DeepSeek accepts and refuses nothing. `medium` rounds up to
+    ///   `high`.
     /// - `supports_native_structured_output: false`. Messages answers 200 to
-    ///   `output_config.format` and drops it: "Name a fruit." came back as
-    ///   `Apple.` with 8 prompt tokens, schema or no schema. Responses follows
-    ///   `text.format` (schema-valid JSON, 99 prompt tokens against 41), but
-    ///   routing reads the flag only from `output_config`, so it costs
-    ///   Responses traffic nothing. The classifier does read it on Responses,
-    ///   so this model cannot classify.
+    ///   `output_config.format` and drops it: "Tell me about the capital of
+    ///   France." came back as prose with 38 prompt tokens, schema or no
+    ///   schema, with `effort` and without. Responses follows `text.format`
+    ///   (schema-valid JSON, 98 prompt tokens against 38), but routing reads
+    ///   the flag only from `output_config`, so it costs Responses traffic
+    ///   nothing. The classifier does read it on Responses, so this model
+    ///   cannot classify.
     /// - `verifies_thinking_signatures: false`. Thinking blocks signed with
     ///   `""` and with junk were both read, and the conversation went on.
     /// - Nothing to declare: `thinking: adaptive`, and `output_config.effort`
     ///   alone and with it; `thinking: disabled`; a mid-conversation `system`,
-    ///   read on both wires (the secret word came back, and Responses' prompt
-    ///   tokens add up: 45, 46, 59, 59); Anthropic's `web_search` with and
-    ///   without `max_uses`, run on Messages.
+    ///   read on both wires (the secret word came back, and prompt tokens add
+    ///   up: 354, 164, 486, 486); Anthropic's `web_search` with and without
+    ///   `max_uses`, run on Messages; a solid-colour image, named on both
+    ///   wires and inside a `tool_result` (`/v1/models` now lists `image`
+    ///   input).
     /// - Left undeclared: Responses accepts `web_search` and does not run it.
-    ///   Asked twice: once it answered from memory, once it said the tool was
-    ///   not available. The flag covers every wire, so `false` would also drop
-    ///   the search that works on Messages. Moonshot's Pro has the same trade.
+    ///   It answered from memory. The flag covers every wire, so `false` would
+    ///   also drop the search that works on Messages. Moonshot's Pro has the
+    ///   same trade.
     #[test]
-    fn deepseek_serves_flash_1017_over_responses_and_messages_at_two_addresses() {
+    fn deepseek_serves_flash_1214_over_responses_and_messages_at_two_addresses() {
         let deepseek = ProviderType::DeepSeek.spec();
         assert_eq!(deepseek.wire, Wire::OpenaiResponses);
         assert_eq!(
@@ -1339,9 +1408,9 @@ mod tests {
         assert_eq!(deepseek.billing, Billing::Metered);
         assert_eq!(
             deepseek.model_ids().collect::<Vec<_>>(),
-            ["deepseek-v4.1-flash-1017"]
+            ["deepseek-v4.1-flash-1214"]
         );
-        let flash = deepseek.model("deepseek-v4.1-flash-1017").unwrap();
+        let flash = deepseek.model("deepseek-v4.1-flash-1214").unwrap();
         assert_eq!(flash.upstream_id, "deepseek-flash");
         assert_eq!(flash.wire, None);
         assert_eq!(
@@ -1368,27 +1437,31 @@ mod tests {
         );
     }
 
-    /// The peak rate, supplied by the user on 2026-10-27. DeepSeek bills peak
-    /// and off-peak hours differently and the table has no time dimension, so
-    /// off-peak traffic is over-priced here and never under.
+    /// The peak rate, supplied by the user on 2026-10-27 for the 1017 and
+    /// unchanged for the 1214: DeepSeek's pricing page (read 2026-12-15) lists
+    /// `deepseek-flash` at $0.30 in, $0.006 cached, $1.20 out at peak, and half
+    /// that off-peak. The table has no time dimension, so off-peak traffic is
+    /// over-priced here and never under. Fireworks charges the off-peak rate
+    /// for the 1214 around the clock.
     ///
     /// No write rate: over a three-turn conversation shaped like Claude
     /// Code's, Messages reported `cache_creation_input_tokens: 0` on every
     /// turn. It read 6,144 and then 6,272 tokens from cache, and reported the
-    /// rest as `input_tokens`. So a miss is billed as input, and the zero
-    /// buckets fall back to input in `write_at`, as Fireworks' do.
+    /// rest as `input_tokens` (1017, 2026-10-27). The 1214 did the same, at
+    /// 13,312, 13,440 and 13,568 (2026-12-15). So a miss is billed as input,
+    /// and the zero buckets fall back to input in `write_at`, as Fireworks' do.
     #[test]
     fn deepseek_prices_flash_at_the_peak_rate() {
         let deepseek = ProviderType::DeepSeek.spec();
         assert_eq!(deepseek.price_list, "deepseek");
         let key = deepseek
-            .model("deepseek-v4.1-flash-1017")
+            .model("deepseek-v4.1-flash-1214")
             .unwrap()
             .price
             .and_then(|p| p.key);
         assert_eq!(
             key.as_deref(),
-            Some("deepseek-v4.1-flash-1017"),
+            Some("deepseek-v4.1-flash-1214"),
             "priced as the model it is, not under DeepSeek's alias"
         );
         let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
@@ -1400,7 +1473,7 @@ mod tests {
             "cache_write_1h",
         ]
         .iter()
-        .map(|field| prices["deepseek"]["deepseek-v4.1-flash-1017"][*field].as_f64())
+        .map(|field| prices["deepseek"]["deepseek-v4.1-flash-1214"][*field].as_f64())
         .collect();
         assert_eq!(
             row,
