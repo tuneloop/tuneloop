@@ -672,6 +672,15 @@
           "verifies_thinking_signatures": false
         },
         {
+          "id": "deepseek-v4.1-flash-1214",
+          "upstream_id": "accounts/fireworks/models/deepseek-v4p1-flash-1214",
+          "context_1m": true,
+          "price": {
+            "key": "deepseek-v4.1-flash-1214"
+          },
+          "verifies_thinking_signatures": false
+        },
+        {
           "id": "qwen3.8-max",
           "upstream_id": "accounts/fireworks/models/qwen3p8-max",
           "context_1m": true,
@@ -1272,11 +1281,11 @@
       "price_list": "deepseek",
       "models": [
         {
-          "id": "deepseek-v4.1-flash-1017",
+          "id": "deepseek-v4.1-flash-1214",
           "upstream_id": "deepseek-flash",
           "context_1m": true,
           "price": {
-            "key": "deepseek-v4.1-flash-1017"
+            "key": "deepseek-v4.1-flash-1214"
           },
           "reasoning_effort_levels": [
             "none",

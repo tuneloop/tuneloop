@@ -87,6 +87,7 @@ PROVIDERS = {
             "glm-5.3-flash",
             "deepseek-v4.1-flash",
             "deepseek-v4.1-flash-1017",
+            "deepseek-v4.1-flash-1214",
             "qwen3.8-max",
             "kimi-k3",
             "muse-spark-open",
@@ -105,7 +106,7 @@ PROVIDERS = {
     "deepseek": {
         "env": ["DEEPSEEK_API_KEY"],
         "yaml": lambda: "  - id: deepseek\n    type: deepseek\n    api_key_env: DEEPSEEK_API_KEY\n",
-        "models": ["deepseek-v4.1-flash-1017"],
+        "models": ["deepseek-v4.1-flash-1214"],
     },
     "zai": {
         "env": ["Z_AI_API_KEY"],
