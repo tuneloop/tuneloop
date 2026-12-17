@@ -7,7 +7,7 @@
 #   docker compose up -d
 #   open http://localhost:4400
 #
-# README.md ("With Docker Compose") is the walkthrough. The control plane is
+# docs/user/getting-started/docker.md is the walkthrough. The control plane is
 # on http://localhost:4400 and the gateway on http://localhost:4318. What is
 # kept between runs is in named volumes (postgres, blobs, spool, mirrors);
 # `docker compose down -v` drops them.
@@ -165,7 +165,8 @@ services:
   # Sessions snapshotted, tasks drafted and frozen, and a study's picking and
   # prep. Sandboxes are containers on this machine's daemon, through its socket.
   # Up to four claims at once; how many of them hold a sandbox is the
-  # organization's "Sandboxes at once" (README, "Memory and disk").
+  # organization's "Sandboxes at once" (docs/user/getting-started/docker.md,
+  # "Memory and Disk Sizing").
   mining:
     image: *mining-image
     command: ["snapshot", "--parallel", "4"]
@@ -195,8 +196,8 @@ services:
   # to this container, which sends them to the gateway. Up to four runs at
   # once; how many it takes is the organization's "Sandboxes at once" and the
   # study's "Parallel runs". On Docker, Sandboxes at once defaults to 1: two
-  # runs' builds at once swap an 8 GB machine (AL-292). See README, "Memory
-  # and disk".
+  # runs' builds at once swap an 8 GB machine (AL-292). See
+  # docs/user/getting-started/docker.md, "Memory and Disk Sizing".
   replay:
     image: *mining-image
     command: ["replay", "--parallel", "4"]
