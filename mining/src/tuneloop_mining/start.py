@@ -99,14 +99,30 @@ def resolve(doc: Document, mirrors: Mirrors, started: float) -> Checkout:
 def _repo_and_commit(start: dict, cwd: str, mirrors: Mirrors, started: float) -> tuple[Mirror, str, str, bool]:
     source, rev = start["source"], start.get("commit")
     mirror = mirrors.named(repo_of_remote(start.get("remote")))
+    if mirror is not None and rev and not mirror.full_sha(rev):
+        # A renamed repo whose old mirror stopped syncing while the developer's checkout kept the old remote URL.
+        if held := mirrors.holding(rev):
+            mirror = held[0]
     if mirror is None and rev:
         if held := mirrors.holding(rev):
             mirror = held[0]
     if mirror is None:
-        # The working directory's folders, deepest first, against the mirrors' names.
+        # The working directory's folders, deepest first, against the mirrors' names (and any recorded old names).
         names = [p for p in reversed(cwd.strip("/").split("/")) if p]
         held = mirrors.all()
-        mirror = next((m for name in names for m in held if _last(m.name) == name.lower()), None)
+        by_lower = {m.name.lower(): m for m in held}
+        aliased = [(old, by_lower[new.lower()]) for old, new in mirrors.aliases().items() if new.lower() in by_lower]
+        mirror = next(
+            (
+                m
+                for name in names
+                for m in [
+                    *(m for m in held if _last(m.name) == name.lower()),
+                    *(m for old, m in aliased if _last(old) == name.lower()),
+                ]
+            ),
+            None,
+        )
     if mirror is None:
         raise StartError(
             f"no mirrored repo holds {cwd}{f' at {rev}' if rev else ''}: "
@@ -340,7 +356,7 @@ def _worktrees(
         return not any(_under(h, d) or (_under(d, h) and not (inside_start and h == start.path)) for h in taken)
 
     roots = [p for p in _listed(doc, start) if free(p, inside_start=True) and first_use(p) is not None]
-    for d in sorted(_remoted(doc, start)):  # a folder before those below it
+    for d in sorted(_remoted(doc, start, mirrors)):  # a folder before those below it
         if (
             start.home
             and home_of(d) == start.home
@@ -391,7 +407,15 @@ def _listed(doc: Document, start: Checkout) -> list[str]:
     return list(dict.fromkeys(p for c in doc.calls for p in _listing(c, start) if p != start.path))
 
 
-def _remoted(doc: Document, start: Checkout) -> list[str]:
+def _canonical_repo(remote: str, mirrors: Mirrors) -> str | None:
+    name = repo_of_remote(remote)
+    if not name:
+        return None
+    m = mirrors.named(name)
+    return m.name if m and m.name else name
+
+
+def _remoted(doc: Document, start: Checkout, mirrors: Mirrors) -> list[str]:
     """The folders where a `git push`, `git fetch` or `git pull` printed the start repo's remote and no other, each
     from a call that ran them in that folder alone: a push with nothing to send prints no remote, so a line from a
     call that pushed from two folders, or from one it doesn't say (`git -C $w push`), could be either's."""
@@ -401,7 +425,7 @@ def _remoted(doc: Document, start: Checkout) -> list[str]:
         if (
             len(ran) == 1
             and None not in ran
-            and {repo_of_remote(r) for r in _REMOTE_LINE.findall(c.result or "")} == {start.repo}
+            and {_canonical_repo(r, mirrors) for r in _REMOTE_LINE.findall(c.result or "")} == {start.repo}
         ):
             out += ran
     return list(dict.fromkeys(out))
@@ -445,10 +469,15 @@ def _repo_folder(path: str, home: str | None, mirrors: Mirrors) -> tuple[str, li
     top = home_of(path)
     if not top or (home and top != home):
         return None
+    all_mirrors = mirrors.all()
+    by_lower = {m.name.lower(): m for m in all_mirrors}
+    aliased = [(old, by_lower[new.lower()]) for old, new in mirrors.aliases().items() if new.lower() in by_lower]
     parts = path[len(top) :].strip("/").split("/")
     for n in range(1, len(parts) + 1):
         name = parts[n - 1].lower()
-        if held := [m for m in mirrors.all() if _last(m.name) == name]:
+        direct = [m for m in all_mirrors if _last(m.name) == name]
+        via_alias = [m for old, m in aliased if _last(old) == name and m not in direct]
+        if held := [*direct, *via_alias]:
             return f"{top}/{'/'.join(parts[:n])}", held
     return None
 

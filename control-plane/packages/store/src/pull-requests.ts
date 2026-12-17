@@ -389,27 +389,482 @@ export interface PolledRepo {
   cursor: Date | null
 }
 
+/** A repo the installation reaches, as handed to `saveGithubRepos`. */
+export type PollableRepoInput = string | { id?: number | null; fullName: string }
+
 /**
- * Record the repos an installation reaches (`owner/name`, lowercased). When
+ * Rename or merge an organization's GitHub repository from `oldFull` to
+ * `newFull` (`owner/name`) across every PR, artifact, attribution, defect,
+ * session and sandbox-recipe table.
+ *
+ * Safe when rows already exist under `newFull` (for example, when a session
+ * touched `pr:<new>:N` before the poll noticed the rename, or when reconciling
+ * a rename after an initial poll already ran under the new name): overlapping
+ * rows merge onto `newFull` and remove the `oldFull` duplicate before remaining
+ * rows are updated in place.
+ */
+export async function renameGithubRepo(db: DB, orgId: string, oldFull: string, newFull: string): Promise<void> {
+  const [oldOwner, oldName] = oldFull.toLowerCase().split('/')
+  const [newOwner, newName] = newFull.toLowerCase().split('/')
+  if (!oldOwner || !oldName || !newOwner || !newName) return
+  const oldLower = `${oldOwner}/${oldName}`
+  const newLower = `${newOwner}/${newName}`
+  if (oldLower === newLower) return
+  const oldPrefix = `pr:${oldLower}:`
+  const newPrefix = `pr:${newLower}:`
+
+  await db.tx(async (tx) => {
+    // 1. github_repos: merge cursor/polled_at if the target row already exists, else rename in place.
+    const existingNew = await tx.get<{ repo_owner: string }>(
+      `SELECT repo_owner FROM github_repos WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3`,
+      [orgId, newOwner, newName],
+    )
+    if (existingNew) {
+      await tx.run(
+        `UPDATE github_repos dst
+            SET cursor = GREATEST(dst.cursor, src.cursor),
+                polled_at = GREATEST(dst.polled_at, src.polled_at),
+                github_id = COALESCE(dst.github_id, src.github_id)
+           FROM github_repos src
+          WHERE dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+            AND src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5`,
+        [orgId, newOwner, newName, oldOwner, oldName],
+      )
+      await tx.run(`DELETE FROM github_repos WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3`, [
+        orgId,
+        oldOwner,
+        oldName,
+      ])
+    } else {
+      await tx.run(
+        `UPDATE github_repos SET repo_owner = $2, repo_name = $3
+          WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
+        [orgId, newOwner, newName, oldOwner, oldName],
+      )
+    }
+
+    // 2. pull_requests: merge overlapping PR numbers onto newOwner/newName, delete old duplicates, then rename rest.
+    await tx.run(
+      `UPDATE pull_requests dst
+          SET state = CASE WHEN dst.merged_at IS NOT NULL OR src.merged_at IS NOT NULL THEN 'merged' ELSE dst.state END,
+              title = COALESCE(dst.title, src.title),
+              author_login = COALESCE(dst.author_login, src.author_login),
+              head_ref = COALESCE(dst.head_ref, src.head_ref),
+              base_ref = COALESCE(dst.base_ref, src.base_ref),
+              head_sha = COALESCE(dst.head_sha, src.head_sha),
+              base_sha = COALESCE(dst.base_sha, src.base_sha),
+              additions = COALESCE(dst.additions, src.additions),
+              deletions = COALESCE(dst.deletions, src.deletions),
+              changed_files = COALESCE(dst.changed_files, src.changed_files),
+              opened_at = COALESCE(dst.opened_at, src.opened_at),
+              merged_at = COALESCE(dst.merged_at, src.merged_at),
+              closed_at = COALESCE(dst.closed_at, src.closed_at),
+              updated_at = GREATEST(dst.updated_at, src.updated_at),
+              details_at = GREATEST(dst.details_at, src.details_at),
+              commits_read_at = GREATEST(dst.commits_read_at, src.commits_read_at)
+         FROM pull_requests src
+        WHERE dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+          AND src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.number = src.number`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `DELETE FROM pull_requests src
+        USING pull_requests dst
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+          AND src.number = dst.number`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE pull_requests
+          SET repo_owner = $2,
+              repo_name = $3,
+              artifact_id = $6 || number::text,
+              html_url = CASE
+                WHEN html_url IS NOT NULL AND starts_with(lower(html_url), 'https://github.com/' || $7 || '/pull/')
+                THEN 'https://github.com/' || $8 || '/pull/' || number::text
+                ELSE html_url
+              END
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName, newPrefix, oldLower, newLower],
+    )
+
+    // 3. pr_commits & github_missing_prs
+    await tx.run(
+      `DELETE FROM pr_commits src
+        USING pr_commits dst
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+          AND src.number = dst.number AND src.sha = dst.sha`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE pr_commits SET repo_owner = $2, repo_name = $3
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+
+    await tx.run(
+      `DELETE FROM github_missing_prs src
+        USING github_missing_prs dst
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+          AND src.number = dst.number`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE github_missing_prs SET repo_owner = $2, repo_name = $3
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+
+    // 4. artifacts (kind = 'pr')
+    await tx.run(
+      `UPDATE artifacts dst
+          SET title = COALESCE(dst.title, src.title),
+              owner = COALESCE(dst.owner, src.owner),
+              complexity = COALESCE(dst.complexity, src.complexity),
+              complexity_basis = COALESCE(dst.complexity_basis, src.complexity_basis),
+              status = CASE WHEN dst.status = 'merged' OR src.status = 'merged' THEN 'merged' ELSE COALESCE(dst.status, src.status) END,
+              created_at = COALESCE(dst.created_at, src.created_at),
+              completed_at = COALESCE(dst.completed_at, src.completed_at),
+              external_id = COALESCE(dst.external_id, src.external_id)
+         FROM artifacts src
+        WHERE dst.org_id = $1 AND dst.kind = 'pr'
+          AND src.org_id = $1 AND src.kind = 'pr' AND starts_with(src.id, $2)
+          AND dst.id = $3 || substring(src.id FROM length($2) + 1)`,
+      [orgId, oldPrefix, newPrefix],
+    )
+    await tx.run(
+      `DELETE FROM artifacts src
+        USING artifacts dst
+        WHERE src.org_id = $1 AND src.kind = 'pr' AND starts_with(src.id, $2)
+          AND dst.org_id = $1 AND dst.kind = 'pr'
+          AND dst.id = $3 || substring(src.id FROM length($2) + 1)`,
+      [orgId, oldPrefix, newPrefix],
+    )
+    await tx.run(
+      `UPDATE artifacts
+          SET id = $3 || substring(id FROM length($2) + 1),
+              repo = $5,
+              external_id = CASE
+                WHEN external_id IS NOT NULL AND starts_with(lower(external_id), 'https://github.com/' || $4 || '/pull/')
+                THEN 'https://github.com/' || $5 || '/pull/' || ident
+                ELSE external_id
+              END
+        WHERE org_id = $1 AND kind = 'pr' AND (starts_with(id, $2) OR lower(repo) = $4)`,
+      [orgId, oldPrefix, newPrefix, oldLower, newLower],
+    )
+
+    // 5. session_artifacts, block_artifacts, pr_ticket
+    await tx.run(
+      `DELETE FROM session_artifacts src
+        USING session_artifacts dst
+        WHERE src.org_id = $1 AND starts_with(src.artifact_id, $2)
+          AND dst.org_id = $1 AND dst.session_id = src.session_id
+          AND dst.artifact_id = $3 || substring(src.artifact_id FROM length($2) + 1)
+          AND dst.role = src.role AND dst.producer = src.producer`,
+      [orgId, oldPrefix, newPrefix],
+    )
+    await tx.run(
+      `UPDATE session_artifacts
+          SET artifact_id = $3 || substring(artifact_id FROM length($2) + 1)
+        WHERE org_id = $1 AND starts_with(artifact_id, $2)`,
+      [orgId, oldPrefix, newPrefix],
+    )
+
+    await tx.run(
+      `DELETE FROM block_artifacts src
+        USING block_artifacts dst
+        WHERE src.org_id = $1 AND starts_with(src.artifact_id, $2)
+          AND dst.org_id = $1 AND dst.session_id = src.session_id AND dst.block_idx = src.block_idx
+          AND dst.artifact_id = $3 || substring(src.artifact_id FROM length($2) + 1)
+          AND dst.role = src.role AND dst.producer = src.producer`,
+      [orgId, oldPrefix, newPrefix],
+    )
+    await tx.run(
+      `UPDATE block_artifacts
+          SET artifact_id = $3 || substring(artifact_id FROM length($2) + 1)
+        WHERE org_id = $1 AND starts_with(artifact_id, $2)`,
+      [orgId, oldPrefix, newPrefix],
+    )
+
+    await tx.run(
+      `DELETE FROM pr_ticket src
+        USING pr_ticket dst
+        WHERE src.org_id = $1 AND starts_with(src.pr_id, $2)
+          AND dst.org_id = $1 AND dst.pr_id = $3 || substring(src.pr_id FROM length($2) + 1)
+          AND dst.ticket_id = src.ticket_id`,
+      [orgId, oldPrefix, newPrefix],
+    )
+    await tx.run(
+      `UPDATE pr_ticket
+          SET pr_id = $3 || substring(pr_id FROM length($2) + 1)
+        WHERE org_id = $1 AND starts_with(pr_id, $2)`,
+      [orgId, oldPrefix, newPrefix],
+    )
+
+    // 6. session_reference_lines, pr_attribution_lines, pr_attributions
+    await tx.run(
+      `DELETE FROM session_reference_lines src
+        USING session_reference_lines dst
+        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
+          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+          AND dst.session_id = src.session_id AND dst.path = src.path
+          AND dst.side = src.side AND dst.line_hash = src.line_hash AND dst.nth = src.nth`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE session_reference_lines SET repo_owner = $2, repo_name = $3
+        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+
+    await tx.run(
+      `DELETE FROM pr_attribution_lines src
+        USING pr_attribution_lines dst
+        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
+          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+          AND dst.number = src.number AND dst.path = src.path
+          AND dst.line_hash = src.line_hash AND dst.side = src.side`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE pr_attribution_lines SET repo_owner = $2, repo_name = $3
+        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+
+    await tx.run(
+      `UPDATE pr_attributions dst
+          SET version = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.version ELSE dst.version END,
+              computed_at = COALESCE(dst.computed_at, src.computed_at),
+              added_total = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.added_total ELSE dst.added_total END,
+              added_ai = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.added_ai ELSE dst.added_ai END,
+              removed_total = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.removed_total ELSE dst.removed_total END,
+              removed_ai = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.removed_ai ELSE dst.removed_ai END,
+              degraded = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.degraded ELSE dst.degraded END
+         FROM pr_attributions src
+        WHERE dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+          AND src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
+          AND dst.number = src.number`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `DELETE FROM pr_attributions src
+        USING pr_attributions dst
+        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
+          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+          AND src.number = dst.number`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `UPDATE pr_attributions SET repo_owner = $2, repo_name = $3
+        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+
+    // 7. defects (control-plane ledger; guard in case gateway-only schema runs alone)
+    const hasDefects = await tx.get<{ ok: boolean }>(`SELECT to_regclass('defects') IS NOT NULL AS ok`)
+    if (hasDefects?.ok) {
+      await tx.run(
+        `UPDATE defects
+            SET fix_repo_owner = $2,
+                fix_repo_name = $3,
+                fix_url = CASE
+                  WHEN fix_url IS NOT NULL AND starts_with(lower(fix_url), 'https://github.com/' || $6 || '/pull/')
+                  THEN 'https://github.com/' || $7 || '/pull/' || fix_number::text
+                  ELSE fix_url
+                END
+          WHERE org_id = $1 AND lower(fix_repo_owner) = $4 AND lower(fix_repo_name) = $5`,
+        [orgId, newOwner, newName, oldOwner, oldName, oldLower, newLower],
+      )
+      await tx.run(
+        `UPDATE defects
+            SET origin_repo_owner = $2,
+                origin_repo_name = $3,
+                origin_url = CASE
+                  WHEN origin_url IS NOT NULL AND starts_with(lower(origin_url), 'https://github.com/' || $6 || '/pull/')
+                  THEN 'https://github.com/' || $7 || '/pull/' || origin_number::text
+                  ELSE origin_url
+                END
+          WHERE org_id = $1 AND lower(origin_repo_owner) = $4 AND lower(origin_repo_name) = $5`,
+        [orgId, newOwner, newName, oldOwner, oldName, oldLower, newLower],
+      )
+    }
+
+    // 8. sessions, study_sessions, repo_bundles
+    await tx.run(`UPDATE sessions SET repo = $3 WHERE org_id = $1 AND lower(repo) = $2`, [orgId, oldLower, newFull])
+    await tx.run(`UPDATE study_sessions SET repo = $3 WHERE org_id = $1 AND lower(repo) = $2`, [
+      orgId,
+      oldLower,
+      newFull,
+    ])
+    await tx.run(`UPDATE repo_bundles SET repo = $3 WHERE org_id = $1 AND lower(repo) = $2`, [orgId, oldLower, newFull])
+
+    // 9. sandbox_recipes & recipe_requests
+    const oldMax = await tx.get<{ m: number | null }>(
+      `SELECT max(version) AS m FROM sandbox_recipes WHERE org_id = $1 AND lower(repo) = $2`,
+      [orgId, oldLower],
+    )
+    if (oldMax?.m) {
+      const hasNew = await tx.get<{ m: number | null }>(
+        `SELECT max(version) AS m FROM sandbox_recipes WHERE org_id = $1 AND lower(repo) = $2`,
+        [orgId, newLower],
+      )
+      if (hasNew?.m) {
+        // Shift newer versions above old ones via negative numbers to avoid intra-statement PK collisions.
+        await tx.run(`UPDATE sandbox_recipes SET version = -version WHERE org_id = $1 AND lower(repo) = $2`, [
+          orgId,
+          newLower,
+        ])
+        await tx.run(`UPDATE sandbox_recipes SET version = -version + $3 WHERE org_id = $1 AND lower(repo) = $2`, [
+          orgId,
+          newLower,
+          oldMax.m,
+        ])
+      }
+      await tx.run(`UPDATE sandbox_recipes SET repo = $3 WHERE org_id = $1 AND lower(repo) = $2`, [
+        orgId,
+        oldLower,
+        newFull,
+      ])
+    }
+    await tx.run(
+      `UPDATE recipe_requests
+          SET repos = (
+            SELECT COALESCE(
+              jsonb_agg(CASE WHEN lower(elem) = $2 THEN to_jsonb($3::text) ELSE to_jsonb(elem) END),
+              '[]'::jsonb
+            )
+            FROM jsonb_array_elements_text(repos) AS elem
+          )
+        WHERE org_id = $1
+          AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(repos) AS elem WHERE lower(elem) = $2)`,
+      [orgId, oldLower, newFull],
+    )
+  })
+}
+
+/**
+ * Record the repos an installation reaches (`owner/name`, lowercased), keyed by
+ * GitHub's immutable numeric `github_id` when present so a renamed or
+ * transferred repository moves its existing rows and poll cursor with it. When
  * the listing is complete, rows for repos it no longer reaches are deleted; a
  * listing cut short deletes nothing, since a repo past the cut is still reached.
  */
-export async function saveGithubRepos(db: DB, orgId: string, fullNames: string[], complete: boolean): Promise<void> {
-  const owners: string[] = []
-  const names: string[] = []
-  for (const full of fullNames) {
-    const [owner, name] = full.toLowerCase().split('/')
-    if (!owner || !name) continue
-    owners.push(owner)
-    names.push(name)
+export async function saveGithubRepos(
+  db: DB,
+  orgId: string,
+  repos: PollableRepoInput[],
+  complete: boolean,
+): Promise<void> {
+  interface ParsedRepo {
+    owner: string
+    name: string
+    fullName: string
+    githubId: number | null
   }
+  const parsed: ParsedRepo[] = []
+  for (const item of repos) {
+    const fullName = typeof item === 'string' ? item : item.fullName
+    const githubId = typeof item === 'object' && typeof item.id === 'number' ? item.id : null
+    const [owner, name] = fullName.toLowerCase().split('/')
+    if (!owner || !name) continue
+    parsed.push({ owner, name, fullName, githubId })
+  }
+
   await db.tx(async (tx) => {
-    await tx.run(
-      `INSERT INTO github_repos (org_id, repo_owner, repo_name)
-       SELECT $1, o, n FROM unnest($2::text[], $3::text[]) AS t(o, n)
-       ON CONFLICT DO NOTHING`,
-      [orgId, owners, names],
+    const current = await tx.all<{ repo_owner: string; repo_name: string; github_id: number | null }>(
+      `SELECT repo_owner, repo_name, github_id FROM github_repos WHERE org_id = $1`,
+      [orgId],
     )
+    const byId = new Map<number, { owner: string; name: string }>()
+    const bySlug = new Map<string, number | null>()
+    for (const row of current) {
+      if (row.github_id !== null) byId.set(row.github_id, { owner: row.repo_owner, name: row.repo_name })
+      bySlug.set(`${row.repo_owner}/${row.repo_name}`, row.github_id)
+    }
+    const incomingIds = new Set<number>(parsed.flatMap((r) => (r.githubId !== null ? [r.githubId] : [])))
+
+    // Pending renames: existing github_id now arriving under a different owner/name.
+    const pending = parsed.filter((r) => {
+      if (r.githubId === null) return false
+      const prev = byId.get(r.githubId)
+      return prev !== undefined && (prev.owner !== r.owner || prev.name !== r.name)
+    })
+
+    // If a target slug is currently held by a *different* github_id that is no longer in the complete listing
+    // (for example, an old uninstalled repo whose name was reused), move its rows out of the slug and drop its
+    // github_repos entry so two distinct repositories' PR numbers never merge together.
+    if (complete) {
+      for (const r of pending) {
+        const slug = `${r.owner}/${r.name}`
+        const occupantId = bySlug.get(slug)
+        if (
+          occupantId !== undefined &&
+          occupantId !== null &&
+          occupantId !== r.githubId &&
+          !incomingIds.has(occupantId)
+        ) {
+          const archivedName = `${r.name}__uninstalled_${occupantId}`
+          await renameGithubRepo(tx, orgId, slug, `${r.owner}/${archivedName}`)
+          await tx.run(`DELETE FROM github_repos WHERE org_id = $1 AND repo_owner = $2 AND repo_name = $3`, [
+            orgId,
+            r.owner,
+            archivedName,
+          ])
+          bySlug.delete(slug)
+          byId.delete(occupantId)
+        }
+      }
+    }
+
+    // Order renames so vacated destinations run before repos moving into them (e.g. A->B, C->A); break cycles via a temp slug.
+    const remaining = new Map<number, ParsedRepo>(pending.map((r) => [r.githubId!, r]))
+    while (remaining.size > 0) {
+      let progressed = false
+      for (const [gid, r] of remaining) {
+        const targetSlug = `${r.owner}/${r.name}`
+        const occupantId = bySlug.get(targetSlug)
+        // Safe to move immediately if destination is unoccupied, or has null github_id (same repo's pre-poll link).
+        if (occupantId === undefined || occupantId === null || occupantId === gid) {
+          const prev = byId.get(gid)!
+          await renameGithubRepo(tx, orgId, `${prev.owner}/${prev.name}`, r.fullName)
+          bySlug.delete(`${prev.owner}/${prev.name}`)
+          bySlug.set(targetSlug, gid)
+          byId.set(gid, { owner: r.owner, name: r.name })
+          remaining.delete(gid)
+          progressed = true
+        }
+      }
+      if (!progressed) {
+        // Pure swap cycle (A->B, B->A): move one entry to a temporary slug to break the cycle.
+        const [gid, r] = remaining.entries().next().value as [number, ParsedRepo]
+        const prev = byId.get(gid)!
+        const tmpName = `__tuneloop_rename_${gid}`
+        await renameGithubRepo(tx, orgId, `${prev.owner}/${prev.name}`, `${prev.owner}/${tmpName}`)
+        bySlug.delete(`${prev.owner}/${prev.name}`)
+        bySlug.set(`${prev.owner}/${tmpName}`, gid)
+        byId.set(gid, { owner: prev.owner, name: tmpName })
+        void r
+      }
+    }
+
+    const owners = parsed.map((r) => r.owner)
+    const names = parsed.map((r) => r.name)
+    const ids = parsed.map((r) => r.githubId)
+
+    if (parsed.length > 0) {
+      await tx.run(
+        `INSERT INTO github_repos (org_id, repo_owner, repo_name, github_id)
+         SELECT $1, o, n, gid FROM unnest($2::text[], $3::text[], $4::bigint[]) AS t(o, n, gid)
+         ON CONFLICT (org_id, repo_owner, repo_name) DO UPDATE
+           SET github_id = COALESCE(EXCLUDED.github_id, github_repos.github_id)`,
+        [orgId, owners, names, ids],
+      )
+    }
     if (complete) {
       await tx.run(
         `DELETE FROM github_repos r

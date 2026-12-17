@@ -62,6 +62,8 @@ export interface Installation {
 
 /** A repo the App's installation reaches, as Settings lists it. */
 export interface GithubRepo {
+  /** GitHub's immutable numeric repository ID; unchanged across renames and transfers. */
+  id?: number
   fullName: string
   private: boolean
   archived: boolean
@@ -331,11 +333,18 @@ export function githubClient(api = GITHUB_API): GithubClient & GithubPulls {
         if (!res.ok) throw new Error(`GitHub refused to list the App's repos (${res.status})`)
         const body = (await res.json()) as {
           total_count: number
-          repositories: Array<{ full_name: string; private: boolean; archived: boolean; default_branch: string }>
+          repositories: Array<{
+            id?: number
+            full_name: string
+            private: boolean
+            archived: boolean
+            default_branch: string
+          }>
         }
         total = body.total_count
         for (const r of body.repositories) {
           repos.push({
+            ...(typeof r.id === 'number' ? { id: r.id } : {}),
             fullName: r.full_name,
             private: r.private,
             archived: r.archived,

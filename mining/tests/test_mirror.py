@@ -415,3 +415,57 @@ def test_the_repo_holding_a_commit_is_the_one_whose_history_has_it(tmp_path):
     mirror, sha = mirrors.holding(in_web[:8])
     assert (mirror.name, sha) == ("acme/web", in_web)
     assert mirrors.holding("f" * 40) is None
+
+
+def test_syncing_moves_a_renamed_repos_mirror_in_place_and_keeps_an_alias_for_its_old_name(tmp_path, up):
+    up.commit("src/a.rs", 1_790_000_000)
+    git(up.dir, "checkout", "-q", "-b", "gone")
+    gone_tip = up.commit("src/gone.rs", 1_790_001_000)
+    git(up.dir, "checkout", "-q", "main")
+
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    assert mirrors.sync([Repo("tuneloop/tuneloop-router", "main", up.url, id=77001)])[0][1] is None
+
+    # Delete `gone` upstream after one sync recorded it under SEEN, then rename the repo and push a new commit.
+    git(up.dir, "branch", "-D", "gone")
+    assert mirrors.sync([Repo("tuneloop/tuneloop-router", "main", up.url, id=77001)])[0][1] is None
+    post_rename = up.commit("src/after.rs", 1_790_002_000)
+
+    assert mirrors.sync([Repo("tuneloop/tuneloop", "main", up.url, id=77001)])[0][1] is None
+
+    assert [m.name for m in mirrors.all()] == ["tuneloop/tuneloop"]
+    live = mirrors.named("tuneloop/tuneloop")
+    assert live is not None
+    assert live.full_sha(post_rename[:8]) == post_rename
+    assert live.branches().get("gone") == "refs/tuneloop/seen/gone", "SEEN history carried over without re-cloning"
+    assert live.full_sha("refs/tuneloop/seen/gone") == gone_tip
+    aliased = mirrors.named("tuneloop/tuneloop-router")
+    assert aliased is not None and aliased.name == "tuneloop/tuneloop"
+
+
+def test_syncing_orders_a_double_rename_without_mixing_the_two_mirrors(tmp_path):
+    legacy_up, gateway_up = Upstream(tmp_path, "legacy"), Upstream(tmp_path, "gateway")
+    legacy_sha = legacy_up.commit("cli.py", 1_790_000_000)
+    gateway_sha = gateway_up.commit("src/main.rs", 1_790_001_000)
+
+    mirrors = Mirrors(tmp_path / "mirrors", "org_alpha")
+    mirrors.sync(
+        [
+            Repo("tuneloop/tuneloop", "main", legacy_up.url, id=111),
+            Repo("tuneloop/tuneloop-router", "main", gateway_up.url, id=222),
+        ]
+    )
+
+    # Rename 111 -> tuneloop-session-analyzer and 222 -> tuneloop in one sync pass.
+    results = mirrors.sync(
+        [
+            Repo("tuneloop/tuneloop-session-analyzer", "main", legacy_up.url, id=111),
+            Repo("tuneloop/tuneloop", "main", gateway_up.url, id=222),
+        ]
+    )
+    assert [err for _, err in results] == [None, None]
+    assert [m.name for m in mirrors.all()] == ["tuneloop/tuneloop", "tuneloop/tuneloop-session-analyzer"]
+    assert mirrors.named("tuneloop/tuneloop").full_sha(gateway_sha) == gateway_sha
+    assert mirrors.named("tuneloop/tuneloop").full_sha(legacy_sha) is None
+    assert mirrors.named("tuneloop/tuneloop-session-analyzer").full_sha(legacy_sha) == legacy_sha
+    assert mirrors.named("tuneloop/tuneloop-router").name == "tuneloop/tuneloop"
