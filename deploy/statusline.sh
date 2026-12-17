@@ -8,7 +8,7 @@
 # choice varies per turn, and the choice is the one thing the developer cannot
 # see. This reads it back from `GET /v1/route` on the gateway.
 #
-# Install: see deploy/CONNECT.md. No new environment variable — the credential
+# Install: see docs/user/integrations/claude-code.md. No new environment variable — the credential
 # already in `ANTHROPIC_CUSTOM_HEADERS` is replayed verbatim.
 #
 # ## Two rules this file is written around

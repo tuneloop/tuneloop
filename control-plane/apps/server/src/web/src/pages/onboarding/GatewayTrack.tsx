@@ -317,9 +317,16 @@ export function GatewayTrack({
           {snippet.footnote && <p className="text-[12.5px] text-muted-fg">{snippet.footnote}</p>}
 
           <p className="border-t border-border pt-3 text-[12px] text-muted-fg">
-            Full reference — including Claude Code statusline scripts, subagent routing, and full model catalog IDs — is
-            in <code className="font-mono text-fg">deploy/CONNECT.md</code> and{' '}
-            <code className="font-mono text-fg">docs/internal/clients.md</code> in this repository.
+            Full agent setup guides, terminal statusline scripts, and model catalog options are in the{' '}
+            <a
+              href="https://tuneloop.io/docs/integrations/overview"
+              target="_blank"
+              rel="noreferrer"
+              className="text-primary hover:underline"
+            >
+              Tuneloop integrations docs
+            </a>
+            .
           </p>
         </CardBody>
       </Card>

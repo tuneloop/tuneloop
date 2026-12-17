@@ -96,7 +96,7 @@ export function App() {
       <header className="border-b border-border bg-surface">
         <div className={cn(MEASURE, 'flex items-center gap-3 py-[19px]')}>
           <Logo />
-          <span className="font-heading text-[23px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
+          <span className="font-heading text-[23px] font-semibold tracking-[-0.01em]">tuneloop</span>
           <div className="ml-auto flex items-center gap-4">
             {showResumeSetup && (
               <Button
@@ -166,7 +166,7 @@ export function App() {
         )}
       </main>
       <footer className="mt-9 flex flex-wrap items-center justify-center gap-2.5 border-t border-border px-7 pb-9 pt-7 text-[13px] text-muted-fg">
-        <span>Tuneloop Router</span>
+        <span>Tuneloop</span>
       </footer>
     </div>
   )
