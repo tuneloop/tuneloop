@@ -606,62 +606,68 @@ export async function renameGithubRepo(db: DB, orgId: string, oldFull: string, n
     )
 
     // 6. session_reference_lines, pr_attribution_lines, pr_attributions
+    // (repo_owner and repo_name are stored lowercased; avoid `lower(...)` wrappers so
+    // Postgres uses primary-key / lookup indexes and hash joins on 100k+-row tables.)
     await tx.run(
       `DELETE FROM session_reference_lines src
         USING session_reference_lines dst
-        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
-          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
           AND dst.session_id = src.session_id AND dst.path = src.path
           AND dst.side = src.side AND dst.line_hash = src.line_hash AND dst.nth = src.nth`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
     await tx.run(
       `UPDATE session_reference_lines SET repo_owner = $2, repo_name = $3
-        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
 
     await tx.run(
+      `DELETE FROM pr_attribution_lines dst_line
+        USING pr_attributions dst, pr_attributions src
+        WHERE dst_line.org_id = $1 AND dst_line.repo_owner = $2 AND dst_line.repo_name = $3
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3 AND dst.number = dst_line.number
+          AND src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5 AND src.number = dst.number
+          AND src.computed_at IS NOT NULL
+          AND (dst.computed_at IS NULL OR COALESCE(dst.added_ai, 0) < COALESCE(src.added_ai, 0))`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
+      `DELETE FROM pr_attributions dst
+        USING pr_attributions src
+        WHERE dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
+          AND src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5 AND src.number = dst.number
+          AND src.computed_at IS NOT NULL
+          AND (dst.computed_at IS NULL OR COALESCE(dst.added_ai, 0) < COALESCE(src.added_ai, 0))`,
+      [orgId, newOwner, newName, oldOwner, oldName],
+    )
+    await tx.run(
       `DELETE FROM pr_attribution_lines src
         USING pr_attribution_lines dst
-        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
-          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
           AND dst.number = src.number AND dst.path = src.path
           AND dst.line_hash = src.line_hash AND dst.side = src.side`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
     await tx.run(
       `UPDATE pr_attribution_lines SET repo_owner = $2, repo_name = $3
-        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
 
     await tx.run(
-      `UPDATE pr_attributions dst
-          SET version = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.version ELSE dst.version END,
-              computed_at = COALESCE(dst.computed_at, src.computed_at),
-              added_total = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.added_total ELSE dst.added_total END,
-              added_ai = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.added_ai ELSE dst.added_ai END,
-              removed_total = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.removed_total ELSE dst.removed_total END,
-              removed_ai = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.removed_ai ELSE dst.removed_ai END,
-              degraded = CASE WHEN dst.computed_at IS NULL AND src.computed_at IS NOT NULL THEN src.degraded ELSE dst.degraded END
-         FROM pr_attributions src
-        WHERE dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
-          AND src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
-          AND dst.number = src.number`,
-      [orgId, newOwner, newName, oldOwner, oldName],
-    )
-    await tx.run(
       `DELETE FROM pr_attributions src
         USING pr_attributions dst
-        WHERE src.org_id = $1 AND lower(src.repo_owner) = $4 AND lower(src.repo_name) = $5
-          AND dst.org_id = $1 AND lower(dst.repo_owner) = $2 AND lower(dst.repo_name) = $3
+        WHERE src.org_id = $1 AND src.repo_owner = $4 AND src.repo_name = $5
+          AND dst.org_id = $1 AND dst.repo_owner = $2 AND dst.repo_name = $3
           AND src.number = dst.number`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
     await tx.run(
       `UPDATE pr_attributions SET repo_owner = $2, repo_name = $3
-        WHERE org_id = $1 AND lower(repo_owner) = $4 AND lower(repo_name) = $5`,
+        WHERE org_id = $1 AND repo_owner = $4 AND repo_name = $5`,
       [orgId, newOwner, newName, oldOwner, oldName],
     )
 
