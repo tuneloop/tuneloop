@@ -4,13 +4,13 @@ title: Providers & Configuration
 
 # Providers & Configuration
 
-Unlike file-driven proxies that require a container redeploy for every model change, Tuneloop stores providers, encrypted credentials, models, signals, routing rules, and keys in PostgreSQL. When you click **Publish** in the Control Plane, it validates the compiled snapshot against the gateway and rolls it out live within one 30-second reconcile cycle.
+Tuneloop stores providers, encrypted credentials, models, signals, routing rules, and keys in PostgreSQL so you can update models and routing without redeploying containers. When you click **Publish** in the Control Plane, it validates the compiled snapshot against the gateway and rolls it out within 30 seconds.
 
 ## 1. Connecting Model Providers
 
 Open **Gateway → Providers** in the Control Plane UI (`http://localhost:4400` locally) as an organization owner or admin:
 
-1. **Add a built-in provider:** Pick from 15 typed catalog providers — **Anthropic API**, **Claude Subscription**, **OpenAI API**, **ChatGPT Subscription**, **AWS Bedrock**, **Google Gemini**, **Azure AI Foundry**, **DeepSeek**, **Fireworks**, **Together**, **Moonshot**, **Z.ai**, **Meta**, **Typesafe**, or **OpenCode Go**.
+1. **Add a built-in provider:** Pick from 15 typed catalog providers: **Anthropic API**, **Claude Subscription**, **OpenAI API**, **ChatGPT Subscription**, **AWS Bedrock**, **Google Gemini**, **Azure AI Foundry**, **DeepSeek**, **Fireworks**, **Together**, **Moonshot**, **Z.ai**, **Meta**, **Typesafe**, or **OpenCode Go**.
 2. **Enter credentials & choose models:** Paste the API key (or AWS access key / Bedrock token + region) and toggle the catalog models you want to expose. Subscription providers forward each developer's own Claude or ChatGPT login credential rather than storing a shared API key.
 3. **Add custom endpoints (OpenRouter, LiteLLM, vLLM, internal proxies):** Use **Custom provider** to connect any Anthropic Messages, OpenAI Responses, or Chat Completions endpoint with custom base URLs, headers, and per-million-token pricing.
 4. **Click Publish** in the top bar whenever your draft differs from the active configuration.
@@ -18,15 +18,15 @@ Open **Gateway → Providers** in the Control Plane UI (`http://localhost:4400` 
 ### Model IDs & Unprefixed Fallbacks
 
 Every enabled model is addressable in two ways:
-- **Provider-prefixed (`<provider>/<model>`):** e.g., `bedrock/claude-opus-5-5` or `fireworks/deepseek-v4.1-flash`. Pins traffic strictly to that provider account without cross-provider failover.
-- **Unprefixed bare aliases (`<model>`):** e.g., `claude-opus-5-5`. Owned by the highest-priority provider in **Gateway → Providers** that enables that model. Under **Unprefixed model fallback**, you can choose whether bare names fail over on `429`/`503` across **Same billing type** (default — never spills a flat subscription onto metered API credit), **Any provider**, or **Off**.
+- **Provider-prefixed (`<provider>/<model>`):** e.g., `bedrock/claude-opus-5-5` or `fireworks/deepseek-v4.1-flash`. Pins traffic to that provider account without cross-provider failover.
+- **Unprefixed bare aliases (`<model>`):** e.g., `claude-opus-5-5`. Owned by the highest-priority provider in **Gateway → Providers** that enables that model. Under **Unprefixed model fallback**, you can choose whether bare names fail over on `429`/`503` across **Same billing type** (default, so a flat subscription never spills onto metered API credit), **Any provider**, or **Off**.
 
 ## 2. Creating Gateway Keys
 
 Open **Gateway → Keys** and click **Create key**:
 
 - Every gateway key (`tl_sk_…`) belongs to a specific user, attributing their live sessions, spend, PRs, and team metrics automatically.
-- Clients can send the key in `x-tuneloop-key` *(recommended — leaves `Authorization` free for pass-through Claude/ChatGPT subscriptions)*, `x-api-key`, or `Authorization: Bearer`.
+- Clients can send the key in `x-tuneloop-key` *(recommended, since it leaves `Authorization` free for pass-through Claude and ChatGPT subscriptions)*, `x-api-key`, or `Authorization: Bearer`.
 - Upon creating a key, the UI expands ready-to-copy setup snippets for Claude Code, Codex, OpenCode, and pi pre-filled with your gateway URL.
 - New keys, publishes, and revocations reach all gateway pods within **30 seconds**.
 
@@ -80,4 +80,4 @@ If you prefer managing gateway configuration as code without the web UI, you can
 router publish --org <org-id> --config path/to/config.yaml
 ```
 
-See [`crates/core/data/example-config.yaml`](https://github.com/tuneloop/tuneloop-router/blob/main/crates/core/data/example-config.yaml) for a documented reference template.
+See [`crates/core/data/example-config.yaml`](https://github.com/tuneloop/tuneloop/blob/main/crates/core/data/example-config.yaml) for a documented reference template.

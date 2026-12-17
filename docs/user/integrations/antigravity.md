@@ -4,7 +4,7 @@ title: Antigravity
 
 # Antigravity
 
-Google Antigravity (`agy` CLI and the Antigravity 2.0 IDE) speaks the Google GenAI (`v1beta`, `genai`) wire protocol. Tuneloop serves `/v1beta/models` natively — relaying Gemini models directly and translating cross-wire to Claude, OpenAI, AWS Bedrock, Azure AI Foundry, Fireworks, Together, and DeepSeek models.
+Google Antigravity (`agy` CLI and the Antigravity 2.0 IDE) speaks the Google GenAI (`v1beta`, `genai`) wire protocol. Tuneloop serves `/v1beta/models` natively, relaying Gemini models directly and translating cross-wire to Claude, OpenAI, AWS Bedrock, Azure AI Foundry, Fireworks, Together, and DeepSeek models.
 
 ## CLI Setup (`agy`)
 
@@ -37,7 +37,7 @@ If your organization enables more than 32 models and you need to select a specif
 export AGY_LLM_GATEWAY_MODELS="tuneloop-auto,anthropic/claude-sonnet-5,gemini/gemini-4-carbon"
 ```
 
-*(Note: when `AGY_LLM_GATEWAY_MODELS` is set explicitly, `agy` applies its own client-side output token defaults rather than reading the gateway's advertised limits — keep `AGY_LLM_GATEWAY_MODELS` unset when using `tuneloop-auto` unless needed.)*
+*(Note: when `AGY_LLM_GATEWAY_MODELS` is set explicitly, `agy` applies its own client-side output token defaults rather than reading the gateway's advertised limits. Keep `AGY_LLM_GATEWAY_MODELS` unset when using `tuneloop-auto` unless needed.)*
 
 ## Antigravity 2.0 Desktop IDE Setup
 

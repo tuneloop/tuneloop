@@ -24,10 +24,10 @@ All workloads deploy into the `tuneloop` namespace:
 
 Session replays execute untrusted agent commands with **no outbound network access** (model and recorded-environment calls tunnel back over the sandbox execution stream). On Kubernetes, you can run sandboxes in two ways:
 
-1. **Modal (fastest setup)** — Every organization connects its own [Modal](https://modal.com) token in the UI (**Benchmarks → Replay environment**). No special Kubernetes node runtime or snapshot registry is required in your cluster.
-2. **In-cluster Kubernetes sandboxes (data stays in your VPC)** — Add the `deploy/k8s/sandboxes` Kustomize component, a **gVisor (`runsc`)** RuntimeClass node pool, a CNI enforcing `NetworkPolicy`, and a private container registry for session snapshots. Repositories and session snapshots never leave your cloud account.
+1. **Modal (fastest setup):** Every organization connects its own [Modal](https://modal.com) token in the UI (**Benchmarks → Replay environment**). No special Kubernetes node runtime or snapshot registry is required in your cluster.
+2. **In-cluster Kubernetes sandboxes (data stays in your VPC):** Add the `deploy/k8s/sandboxes` Kustomize component, a **gVisor (`runsc`)** RuntimeClass node pool, a CNI enforcing `NetworkPolicy`, and a private container registry for session snapshots. Repositories and session snapshots never leave your cloud account.
 
-Organizations can even enable both and choose between Modal and Kubernetes in the Control Plane.
+Organizations can enable both and switch between Modal and Kubernetes in the Control Plane.
 
 ## Cluster Prerequisites
 
@@ -51,9 +51,9 @@ cp deploy/k8s/secrets.example.yaml deploy/clusters/prod/secrets.yaml
 
 Edit three files in your overlay:
 
-1. **`kustomization.yaml`** — Set your container registry, gateway and control-plane Ingress hostnames, TLS certificate annotations, `CONTROL_PLANE_ORIGIN`, `PUBLIC_GATEWAY_URL`, `BLOB_S3_BUCKET`, and IAM/IRSA ServiceAccount annotations. Uncomment the `../../k8s/sandboxes` component if running in-cluster gVisor sandboxes.
-2. **`cluster.env`** — Set `CLUSTER`, `AWS_REGION`, and `REGISTRY` for `deploy/deploy.sh`.
-3. **`secrets.yaml`** — Generate a 64-hex-character `TUNELOOP_CONFIG_KEY` (`openssl rand -hex 32`) and set `DATABASE_URL` (plus Postgres credentials if using the in-cluster `postgres` StatefulSet).
+1. **`kustomization.yaml`:** Set your container registry, gateway and control-plane Ingress hostnames, TLS certificate annotations, `CONTROL_PLANE_ORIGIN`, `PUBLIC_GATEWAY_URL`, `BLOB_S3_BUCKET`, and IAM/IRSA ServiceAccount annotations. Uncomment the `../../k8s/sandboxes` component if running in-cluster gVisor sandboxes.
+2. **`cluster.env`:** Set `CLUSTER`, `AWS_REGION`, and `REGISTRY` for `deploy/deploy.sh`.
+3. **`secrets.yaml`:** Generate a 64-hex-character `TUNELOOP_CONFIG_KEY` (`openssl rand -hex 32`) and set `DATABASE_URL` (plus Postgres credentials if using the in-cluster `postgres` StatefulSet).
 
 ::: danger Match `TUNELOOP_CONFIG_KEY` everywhere
 Both `gateway`, `control-plane`, `mining`, and `replay` read `TUNELOOP_CONFIG_KEY` from the same `tuneloop` Secret. Never rotate it without re-entering stored provider credentials, and never give the gateway and control plane different values (configuration edits will immediately return `503` naming the mismatch).
@@ -75,10 +75,10 @@ deploy/deploy.sh --overlay deploy/clusters/prod
 
 Key safety guarantees built into `deploy/deploy.sh`:
 - Refuses any rendered manifest that still contains an `example.com` or `SET-` placeholder.
-- Tags images strictly by git commit SHA (never a mutable `:latest` tag).
+- Tags images by git commit SHA (never a mutable `:latest` tag).
 - Never reapplies `postgres` once its StatefulSet exists, avoiding accidental database restarts.
 - Waits for active `mining` or `replay` claims to finish before rolling those workers.
 
 ## Full AWS EKS Walkthrough
 
-If you are standing up a fresh AWS EKS cluster from scratch — including the S3 blob bucket and IAM policies, `eksctl` cluster creation with the `studies` and optional gVisor `sandboxes` node groups, AWS Load Balancer Controller, ACM certificates, and Route 53 DNS — follow the step-by-step runbook in the repository at [`deploy/aws/README.md`](https://github.com/tuneloop/tuneloop-router/blob/main/deploy/aws/README.md), alongside the in-cluster sandbox guide at [`deploy/k8s/SANDBOXES.md`](https://github.com/tuneloop/tuneloop-router/blob/main/deploy/k8s/SANDBOXES.md).
+If you are standing up an AWS EKS cluster from scratch (including the S3 blob bucket and IAM policies, `eksctl` cluster creation with the `studies` and optional gVisor `sandboxes` node groups, AWS Load Balancer Controller, ACM certificates, and Route 53 DNS), follow the step-by-step runbook in [`deploy/aws/README.md`](https://github.com/tuneloop/tuneloop/blob/main/deploy/aws/README.md) and the in-cluster sandbox guide in [`deploy/k8s/SANDBOXES.md`](https://github.com/tuneloop/tuneloop/blob/main/deploy/k8s/SANDBOXES.md).

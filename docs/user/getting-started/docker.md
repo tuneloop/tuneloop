@@ -21,14 +21,14 @@ The `mining` and `replay` containers mount `/var/run/docker.sock` so they can la
 Clone the repository, generate an encryption key in `.env`, and start the stack:
 
 ```sh
-git clone https://github.com/tuneloop/tuneloop-router.git
-cd tuneloop-router
+git clone https://github.com/tuneloop/tuneloop.git
+cd tuneloop
 echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env
 docker compose up -d
 ```
 
 ::: warning Keep your `TUNELOOP_CONFIG_KEY`
-`TUNELOOP_CONFIG_KEY` encrypts every provider API key, GitHub App credential, and Jira token stored in Postgres. Generate it once and keep `.env` intact — changing it later makes previously saved credentials unreadable until re-entered.
+`TUNELOOP_CONFIG_KEY` encrypts every provider API key, GitHub App credential, and Jira token stored in Postgres. Generate it once and keep `.env` intact. Changing it later makes previously saved credentials unreadable until you re-enter them.
 :::
 
 `docker compose up -d` pulls the published multi-arch images (`linux/amd64` and `linux/arm64`) from GitHub Container Registry (~2 GB). The base sandbox image (~1.8 GB) and coding-agent harness image (~1.4 GB) are pulled automatically the first time you prepare and run a session replay study.
@@ -113,7 +113,7 @@ Plan for:
 - Temporary build artifacts inside running sandboxes (e.g., ~5 GB during a cold Rust workspace build)
 
 ::: tip Cleaning up Docker images safely
-`docker image prune` leaves Tuneloop's snapshot and harness images intact. `docker image prune -a` deletes them — studies referencing pruned snapshots cannot re-run until prepared again. If Docker's virtual disk fills completely, PostgreSQL will stop accepting writes until space is freed.
+`docker image prune` leaves Tuneloop's snapshot and harness images intact. `docker image prune -a` deletes them, so studies referencing pruned snapshots cannot re-run until prepared again. If Docker's virtual disk fills completely, PostgreSQL stops accepting writes until space is freed.
 :::
 
 Check disk usage on host and inside Docker:

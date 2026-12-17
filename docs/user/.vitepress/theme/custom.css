@@ -139,3 +139,11 @@
   color: var(--vp-c-text-2);
   margin: 0;
 }
+
+/* Crisp framing for product screenshots in docs */
+.vp-doc p > img {
+  border-radius: 0.5rem;
+  border: 1px solid var(--vp-c-divider);
+  box-shadow: 0 10px 30px -14px rgba(0, 0, 0, 0.14);
+  margin: 1.25rem 0;
+}

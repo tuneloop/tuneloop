@@ -8,7 +8,7 @@ Tuneloop connects to two parts of your engineering stack: **coding agents** on d
 
 ## Coding Agents
 
-Unlike hook-only analytics tools that upload transcripts after a session ends, Tuneloop sits directly on the wire as your **model gateway** — routing turns across providers, preserving subscriptions, and capturing full sessions automatically.
+Tuneloop sits on the wire as your **model gateway**, routing turns across providers, preserving subscriptions, and capturing full sessions as they run.
 
 All five supported coding agents work with live gateway session capture, turn-level `tuneloop-auto` routing, local transcript import (**Sessions → Import transcripts**), and [Session Replay](/features/session-replay).
 
@@ -21,7 +21,7 @@ All five supported coding agents work with live gateway session capture, turn-le
 | **Antigravity** | Google GenAI (`v1beta`) | — | Terminal statusline | [Antigravity →](/integrations/antigravity) |
 
 ::: info Inbound protocols
-The gateway natively serves **Anthropic Messages** (`/v1/messages`), **OpenAI Responses** (`/v1/responses`), and **Google GenAI** (`/v1beta/models`), translating onward to any configured upstream (including Chat Completions upstreams such as DeepSeek, GLM, Qwen, or OpenRouter). Clients that speak *only* legacy inbound Chat Completions should use an agent adapter speaking Messages or Responses.
+The gateway natively serves **Anthropic Messages** (`/v1/messages`), **OpenAI Responses** (`/v1/responses`), and **Google GenAI** (`/v1beta/models`), translating onward to any configured upstream (including Chat Completions upstreams such as DeepSeek, GLM, Qwen, or OpenRouter). Clients that only speak legacy inbound Chat Completions should use an agent adapter speaking Messages or Responses.
 :::
 
 ## Systems of Record

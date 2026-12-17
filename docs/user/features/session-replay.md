@@ -4,37 +4,39 @@ title: Session Replay
 
 # Session Replay
 
-Public coding benchmarks rarely tell you whether a newly released model — or a cheaper routing rule — will hold up on *your* repositories, conventions, and multi-turn workflows.
+Public coding benchmarks rarely tell you whether a newly released model or a cheaper routing rule will hold up on your repositories, conventions, and multi-turn workflows.
 
-**Session Replay** (under the **Benchmarks** tab) takes real sessions your team has already run — either captured through the gateway or imported from local transcripts — and replays them end to end across candidate models or routing configurations.
+**Session Replay** (under the **Benchmarks** tab) takes real sessions your team has already run, either captured through the gateway or imported from local transcripts, and replays them end to end across candidate models or routing configurations.
+
+![Tuneloop Session Replay: combined Elo ratings, rubric scores, session costs, and Pareto efficiency frontier](/images/session-replay.png)
 
 ## Two Kinds of Studies
 
 When you click **New study** on **Benchmarks** (or select sessions on **Sessions** and click **Try models or routing configs →**), you can run two types of experiments:
 
-1. **Compare Models (whole-session):** Pick 1 or more sessions, a baseline model (defaults to the original session's model), and the candidate models you want to evaluate. Requires zero routing or signal configuration — ideal right after importing local sessions or testing a new model release.
+1. **Compare Models (whole-session):** Pick 1 or more sessions, a baseline model (defaults to the original session's model), and the candidate models you want to evaluate. Requires no routing or signal configuration, which makes it useful right after importing local sessions or testing a new model release.
 2. **Compare Routing Configs:** Test signal-based routing rules across your sessions. For example, test a rule that sends `coding:explore` turns to either DeepSeek V4.1 Flash or Claude Haiku 4.5 while keeping all other turns on Claude Opus 5.5. Tuneloop expands your choices into candidate routing configs and benchmarks each combination against your baseline (either your current live routing or a single model).
 
-You can select specific sessions by hand, sample random sessions from a date range that your routing rule touches, or combine both — and add additional models or sessions to an existing study later.
+You can select specific sessions by hand, sample random sessions from a date range that your routing rule touches, or combine both. You can also add models or sessions to an existing study later.
 
 ## What Tuneloop Handles Automatically
 
-Replaying an interactive, multi-turn coding session accurately requires much more than re-sending a single prompt. For every session and candidate configuration, Tuneloop handles five things automatically:
+For every session and candidate configuration, Tuneloop handles five things automatically:
 
 ### 1. Repository & Worktree Reconstruction
 Prepares a snapshot containing the exact git commit(s), branches, uncommitted starting edits, and multi-worktree / multi-repository layout that existed when the original session began, paired with a cached per-repository dependency image.
 
 ### 2. Network-Isolated Sandboxes
-Executes the real coding agent harness inside a sandbox with **no external internet access** — running on **Local Docker**, **Modal**, or **Kubernetes with gVisor**. Model API calls and mocked tool requests tunnel strictly back to the replay worker over the container execution stream.
+Executes the real coding agent harness inside a sandbox with **no external internet access**, running on **Local Docker**, **Modal**, or **Kubernetes with gVisor**. Model API calls and mocked tool requests tunnel back to the replay worker over the container execution stream.
 
 ### 3. Simulated User
-Because candidate models take different paths, ask different clarifying questions, or finish sub-steps faster or slower than the original run, static message playback breaks quickly. Tuneloop runs a **simulated user** grounded in the original transcript's intent and decisions — sending follow-up asks when appropriate, answering clarifying questions and plan approvals consistently, and skipping prompts a candidate already addressed.
+Because candidate models take different paths, ask different clarifying questions, or finish sub-steps faster or slower than the original run, static message playback breaks quickly. Tuneloop runs a **simulated user** grounded in the original transcript's intent and decisions: sending follow-up asks when appropriate, answering clarifying questions and plan approvals consistently, and skipping prompts a candidate already addressed.
 
 ### 4. External Dependency Mocking
-Calls to outside CLIs, APIs, issue trackers, or services are answered from the original session's recording or safely refused. This accomplishes three things simultaneously:
-- **Keeps live systems safe** — replays never push branches, comment on real PRs, or mutate production services.
-- **Prevents temporal data leakage** — candidate models cannot read git commits, PR discussions, or external data created *after* the original session ran.
-- **Lets the agent complete its job** — recorded read responses are replayed faithfully so the agent isn't blocked on missing external context.
+Calls to outside CLIs, APIs, issue trackers, or services are answered from the original session's recording or refused:
+- **Keeps live systems safe:** Replays never push branches, comment on real PRs, or mutate production services.
+- **Prevents temporal data leakage:** Candidate models cannot read git commits, PR discussions, or external data created after the original session ran.
+- **Lets the agent complete its job:** Recorded read responses are replayed so the agent isn't blocked on missing external context.
 
 ### 5. Two-Stage Grading & Pairwise Judging
 Every completed run is scored against the original session's reference patches and extracted developer decisions using a **per-run rubric (`0–100 Avg score`)**, then compared head to head against sibling runs via a **pairwise judge** to produce a single Bradley–Terry **Elo Rating** (`1000` baseline) with 90% confidence intervals.
@@ -46,8 +48,8 @@ Configure where replays execute under **Benchmarks → Replay sandboxes** (or cl
 | Provider | Best For | Default Concurrency (`Sandboxes at once`) |
 |---|---|---|
 | **Local Docker** | Solo evaluation on a laptop via Docker Compose | `1` *(prevents RAM/swap contention on 8–16 GB laptops)* |
-| **Modal** | Fast, high-concurrency cloud replays from *any* deployment (including local Docker Compose) without managing cluster node pools | `4` *(configurable up to `100`)* |
-| **Kubernetes** | Keeping repositories and snapshots strictly inside your own cloud VPC using gVisor (`runsc`) pods | `4` *(configurable up to `100`)* |
+| **Modal** | Fast, high-concurrency cloud replays from any deployment (including local Docker Compose) without managing cluster node pools | `4` *(configurable up to `100`)* |
+| **Kubernetes** | Keeping repositories and snapshots inside your own cloud VPC using gVisor (`runsc`) pods | `4` *(configurable up to `100`)* |
 
 ### Setting Up Modal Sandboxes
 
@@ -65,14 +67,14 @@ Replaying and scoring sessions uses LLM calls behind the scenes. All evaluation 
 
 ### How Each Model Role Is Used
 
-- **Preparation & grading model** *(set org-wide under **Replay sandboxes**)* — Prepares repository snapshots and dependency recipes, extracts the developer's key decisions from the original session, and serves as the default model for the **Simulated user**, **Environment** mock agent, and **Grader**.
-- **Judge panel** *(set org-wide under **Replay sandboxes**)* — List of models used for Stage 2 head-to-head pairwise comparisons (Tuneloop draws one judge model per comparison). If left empty, the Preparation & grading model judges all pairs.
-- **Per-study overrides** *(under **New study → More options**)* — Override **Simulated user**, **Environment**, **Grader**, **Reasoning effort** (shared or split between baseline and candidates), and **Parallel runs** for an individual study.
+- **Preparation & grading model** *(set org-wide under **Replay sandboxes**)*: Prepares repository snapshots and dependency recipes, extracts the developer's key decisions from the original session, and serves as the default model for the **Simulated user**, **Environment** mock agent, and **Grader**.
+- **Judge panel** *(set org-wide under **Replay sandboxes**)*: List of models used for Stage 2 head-to-head pairwise comparisons (Tuneloop draws one judge model per comparison). If left empty, the Preparation & grading model judges all pairs.
+- **Per-study overrides** *(under **New study → More options**)*: Override **Simulated user**, **Environment**, **Grader**, **Reasoning effort** (shared or split between baseline and candidates), and **Parallel runs** for an individual study.
 
 ### Recommended Model Choices
 
 - **Preparation & Grading (`Grader`):** Use a frontier reasoning model such as **`claude-opus-5-5`** or **`gpt-6.2-sol` / `gpt-6.2-astra`**. Because the grader reads multi-worktree code diffs and verifies test/runtime behavior inside the sandbox, choosing a grader weaker than the candidate models being tested risks missing subtle defects.
-- **Judge Panel:** Configure **2 or more frontier models from different model families** — for example, **`anthropic/claude-opus-5-5` + `openai-api/gpt-6.2-sol`**. Drawing judges across model families reduces single-vendor self-preference bias when comparing Claude, OpenAI, Gemini, and open-weight candidates.
+- **Judge Panel:** Configure **2 or more frontier models from different model families** (for example, **`anthropic/claude-opus-5-5` + `openai-api/gpt-6.2-sol`**). Drawing judges across model families reduces single-vendor self-preference bias when comparing Claude, OpenAI, Gemini, and open-weight candidates.
 - **Simulated User & Environment:** Leaving these on your frontier preparation model maximizes multi-turn fidelity. On large studies where you want to lower evaluation cost, you can override **Environment** (and optionally **Simulated user**) under **More options** to a fast mid-tier model such as **`claude-sonnet-5-5`** while keeping **Grader** and **Judge panel** on frontier models.
 
 ## Grading & Judging Rubrics

@@ -4,10 +4,10 @@ title: Jira
 
 # Jira Integration
 
-Connect Jira Cloud (`*.atlassian.net`) to enrich ticket keys detected across your coding sessions and pull requests with titles, statuses, story points, assignees, and parent/epic hierarchies — powering **Cost per closed ticket**, **Time to ship**, and **Defect rate**.
+Connect Jira Cloud (`*.atlassian.net`) to enrich ticket keys detected across your coding sessions and pull requests with titles, statuses, story points, assignees, and parent/epic hierarchies. This powers **Cost per closed ticket**, **Time to ship**, and **Defect rate**.
 
-::: tip Read-only outbound polling — no bulk dump, no webhooks
-Tuneloop never bulk-imports your entire Jira workspace and never writes to Jira. It polls Jira Cloud over outbound HTTPS every 10 minutes strictly for ticket keys referenced by your sessions and PRs (plus closed Bug issues when GitHub is also connected for Defect Rate).
+::: tip Read-only outbound polling (no bulk dump, no webhooks)
+Tuneloop never bulk-imports your entire Jira workspace and never writes to Jira. It polls Jira Cloud over outbound HTTPS every 10 minutes only for ticket keys referenced by your sessions and PRs (plus closed Bug issues when GitHub is also connected for Defect Rate).
 :::
 
 ## Prerequisites
@@ -36,7 +36,7 @@ Tickets enter Tuneloop through your actual engineering work:
    - Ticket keys in pull request titles, branch names (e.g., `plat-142-fix-retry`), or PR commits
 2. **LLM session enrichment (optional, off by default):**
    - Enable **Session enrichment** under **Settings → Analysis** and pick a model.
-   - During idle passes, Tuneloop evaluates sessions against referenced PR/commit tickets, parent epics, and up to 10 active Jira tickets assigned to the session's owner (matched by sign-in email) while the session ran — catching exploratory or coding sessions where the developer never typed the ticket key into git.
+   - During idle passes, Tuneloop evaluates sessions against referenced PR/commit tickets, parent epics, and up to 10 active Jira tickets assigned to the session's owner (matched by sign-in email) while the session ran, catching exploratory or coding sessions where the developer never typed the ticket key into git.
 
 Parents and epics are fetched automatically so **Artifacts → Tickets** renders full epic → story → subtask cost trees.
 
@@ -46,6 +46,6 @@ When both **GitHub** and **Jira** are connected, Tuneloop also polls closed Jira
 
 ## Troubleshooting Sync Messages
 
-- **`Jira refused the email and API token (401)`** — Token expired/revoked, or the email does not match the token's Atlassian account.
-- **`The API token is missing a scope`** — Scoped tokens require **both** `read:jira-work` and `read:jira-user`.
-- **`Jira refused this account (403)`** — Grant the service account Browse Projects permission on the relevant Jira projects.
+- **`Jira refused the email and API token (401)`:** Token expired or revoked, or the email does not match the token's Atlassian account.
+- **`The API token is missing a scope`:** Scoped tokens require **both** `read:jira-work` and `read:jira-user`.
+- **`Jira refused this account (403)`:** Grant the service account Browse Projects permission on the relevant Jira projects.

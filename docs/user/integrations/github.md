@@ -6,7 +6,7 @@ title: GitHub
 
 Connecting GitHub unlocks pull request state tracking, **Cost per merged PR**, **Time to ship**, **Defect rate** (with Jira), and live repository mirroring for [Session Replay](/features/session-replay).
 
-::: tip Read-only outbound polling — no webhooks required
+::: tip Read-only outbound polling (no webhooks)
 Tuneloop connects via a private, read-only **GitHub App** created in your own GitHub organization and polls GitHub every 10 minutes over outbound HTTPS (`github.com` and `api.github.com`). No webhooks are configured, so you never need to open inbound firewall ports to your Tuneloop cluster.
 :::
 
@@ -50,5 +50,5 @@ Tuneloop matches PR authors to Tuneloop users via their commit email (defaulting
 
 ## Troubleshooting Sync Messages
 
-- **`GitHub refused to list the pull requests of <owner/repo> (403)`** — The App was uninstalled from that repository or its permissions were modified on GitHub. Check **Manage repositories**.
-- **`GitHub refused an installation token (401)`** — The GitHub App or installation was deleted on GitHub. Disconnect and reconnect in **Settings → Integrations**.
+- **`GitHub refused to list the pull requests of <owner/repo> (403)`:** The App was uninstalled from that repository or its permissions were modified on GitHub. Check **Manage repositories**.
+- **`GitHub refused an installation token (401)`:** The GitHub App or installation was deleted on GitHub. Disconnect and reconnect in **Settings → Integrations**.

@@ -52,7 +52,7 @@ codex -m openai-api/gpt-6.2-astra          # a specific named model
 codex exec resume --last "next prompt"     # continue a session headlessly
 ```
 
-Codex automatically includes repository path, commit SHA, dirty-tree status, session ID, and subagent thread metadata in `x-codex-turn-metadata`, so per-repository metrics and per-thread auto-routing pins work with zero extra headers.
+Codex automatically includes repository path, commit SHA, dirty-tree status, session ID, and subagent thread metadata in `x-codex-turn-metadata`, so per-repository metrics and per-thread auto-routing pins work without extra headers.
 
 ## Using a ChatGPT Subscription
 

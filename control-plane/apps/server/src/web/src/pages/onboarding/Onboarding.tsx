@@ -113,7 +113,7 @@ export function Onboarding({ onExit }: { onExit: (destination?: string) => void 
         <div className="mx-auto flex w-full max-w-[960px] flex-wrap items-center justify-between gap-4 px-7 py-4">
           <div className="flex items-center gap-2.5">
             <Logo />
-            <span className="font-heading text-[20px] font-semibold tracking-[-0.01em]">tuneloop-router</span>
+            <span className="font-heading text-[20px] font-semibold tracking-[-0.01em]">tuneloop</span>
           </div>
 
           {initialized && track !== 'welcome' && (

@@ -114,11 +114,11 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/tuneloop/tuneloop-router' },
+      { icon: 'github', link: 'https://github.com/tuneloop/tuneloop' },
     ],
 
     editLink: {
-      pattern: 'https://github.com/tuneloop/tuneloop-router/edit/main/docs/user/:path',
+      pattern: 'https://github.com/tuneloop/tuneloop/edit/main/docs/user/:path',
       text: 'Edit this page on GitHub',
     },
 

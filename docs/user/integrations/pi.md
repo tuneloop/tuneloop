@@ -54,7 +54,7 @@ pi -p "next prompt" -c   # continue the last session headlessly
 
 Both `compat` flags in `models.json` are essential:
 
-- **`"sendSessionAffinityHeaders": true`** — Instructs `pi` to send its session ID in `x-session-affinity`. Without this flag, `pi` requests arrive anonymously, so `tuneloop-auto` cannot classify turns or pin models across a session and routes every request to `default`.
-- **`"forceAdaptiveThinking": true`** — Makes `--thinking <level>` send adaptive thinking with `output_config.effort` (which the gateway translates automatically for models that expect a token budget or reasoning level). **Required for Claude 5+ models**, which reject legacy fixed thinking budgets with a `400`.
-- **`"input": ["text", "image"]`** — Required on vision-capable models so `pi` does not strip screenshots and image reads client-side before sending the request. Omit `"image"` only on text-only models (such as `glm-5.3`).
-- **`"api": "anthropic-messages"`** (or `"openai-responses"` with `baseUrl` ending in `/v1`) — Do not use `"openai-completions"`.
+- **`"sendSessionAffinityHeaders": true`:** Instructs `pi` to send its session ID in `x-session-affinity`. Without this flag, `pi` requests arrive anonymously, so `tuneloop-auto` cannot classify turns or pin models across a session and routes every request to `default`.
+- **`"forceAdaptiveThinking": true`:** Makes `--thinking <level>` send adaptive thinking with `output_config.effort` (which the gateway translates automatically for models that expect a token budget or reasoning level). **Required for Claude 5+ models**, which reject legacy fixed thinking budgets with a `400`.
+- **`"input": ["text", "image"]`:** Required on vision-capable models so `pi` does not strip screenshots and image reads client-side before sending the request. Omit `"image"` only on text-only models (such as `glm-5.3`).
+- **`"api": "anthropic-messages"`** (or `"openai-responses"` with `baseUrl` ending in `/v1`): Do not use `"openai-completions"`.

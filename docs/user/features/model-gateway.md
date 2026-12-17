@@ -4,19 +4,19 @@ title: Model Gateway
 
 # Model Gateway
 
-Tuneloop's data plane (`tuneloop-gateway`, written in Rust) gives your engineering team a single protocol-preserving endpoint connecting any supported coding agent to any model provider — with cross-wire translation, subscription pass-through, automatic fallbacks, and full session capture.
+Tuneloop's data plane (`tuneloop-gateway`, written in Rust) gives your engineering team a single protocol-preserving endpoint connecting any supported coding agent to any model provider, with cross-wire translation, subscription pass-through, automatic fallbacks, and full session capture.
 
 ## Cross-Protocol Wire Translation
 
 Different coding agents and model hosts speak incompatible API formats. Instead of forcing agents onto a lossy Chat Completions wrapper, Tuneloop serves native agent protocols inbound and translates across provider wires only when needed:
 
 - **Inbound endpoints:**
-  - Anthropic Messages (`/v1/messages`) — used by Claude Code, OpenCode, and pi
-  - OpenAI Responses (`/v1/responses`) — used by Codex, OpenCode, and pi
-  - Google GenAI (`/v1beta/models`) — used by Antigravity
+  - Anthropic Messages (`/v1/messages`), used by Claude Code, OpenCode, and pi
+  - OpenAI Responses (`/v1/responses`), used by Codex, OpenCode, and pi
+  - Google GenAI (`/v1beta/models`), used by Antigravity
 - **Outbound upstreams:** Anthropic Messages, AWS Bedrock Converse/Invoke, OpenAI Responses, Google Gemini, Azure AI Foundry, and Chat Completions upstreams (DeepSeek, Fireworks, Together, Moonshot, Z.ai, OpenRouter, LiteLLM, and custom endpoints).
 
-During translation, the gateway preserves tool schemas and tool calls, streaming deltas, reasoning effort levels / adaptive thinking budgets, structured output schemas, and prompt-cache breakpoints — and gracefully strips unsupported provider-specific fields (such as hosted web search when translating to a host without one) so turns succeed rather than failing with `400` errors.
+During translation, the gateway preserves tool schemas and tool calls, streaming deltas, reasoning effort levels and adaptive thinking budgets, structured output schemas, and prompt-cache breakpoints. It also strips unsupported provider-specific fields (such as hosted web search when translating to a host without one) so turns succeed instead of failing with `400` errors.
 
 ## 15+ Built-In Providers & Subscriptions
 

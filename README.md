@@ -1,8 +1,8 @@
 # Tuneloop
 
-Tuneloop is an open-source, self-hosted model gateway for coding agents that helps you run your software factory efficiently. Evaluate new models on your own workloads via session replay, deploy turn-level auto model routing tested on your data, and track engineering metrics like cost per shipped PR or ticket, time to ship, and defect rate.
+Tuneloop is an open-source, self-hosted model gateway for coding agents that helps you run your software factory efficiently. Evaluate new models on your own workloads via [session replay](#session-replay), deploy turn-level [auto model routing](#auto-model-routing) tested on your data, and track [engineering metrics](#engineering-metrics) like cost per shipped PR or ticket, time to ship, and defect rate.
 
-<!-- TODO: insert product screenshot -->
+![Tuneloop Session Replay: quality vs. cost efficiency frontier across candidate models](docs/user/public/images/session-replay.png)
 
 ## Quick Start
 
@@ -11,8 +11,8 @@ Tuneloop is an open-source, self-hosted model gateway for coding agents that hel
 Requires **Docker 28+** (with Compose and Buildx), **Node 22+** (to import local transcripts), and ~10 GB of free disk space.
 
 ```sh
-git clone https://github.com/tuneloop/tuneloop-router.git
-cd tuneloop-router
+git clone https://github.com/tuneloop/tuneloop.git
+cd tuneloop
 echo "TUNELOOP_CONFIG_KEY=$(openssl rand -hex 32)" > .env   # run once and keep it: encrypts your provider keys
 docker compose up -d
 ```
@@ -33,7 +33,7 @@ For a production deployment on Kubernetes (with S3 blob storage and Modal or in-
 
 ### Model Gateway
 
-* **Any agent, any model:** One endpoint connecting your coding harnesses to any provider — run DeepSeek or GPT-6.2 Astra inside Claude Code, or Claude via Bedrock inside Codex. Translates across Anthropic Messages, OpenAI Responses, Gemini, and Chat Completions upstreams while preserving tool calls, reasoning effort, and prompt caching.
+* **Any agent, any model:** One endpoint connects your coding harnesses to any provider, so you can run DeepSeek or GPT-6.2 Astra inside Claude Code, or Claude via Bedrock inside Codex. Translates across Anthropic Messages, OpenAI Responses, Gemini, and Chat Completions upstreams while preserving tool calls, reasoning effort, and prompt caching.
 * **15+ providers & subscriptions:** Works with Claude and ChatGPT subscriptions alongside API keys and cloud credits (Anthropic, OpenAI, AWS Bedrock, Google Gemini, Azure AI Foundry, DeepSeek, Fireworks, Together, Moonshot, Z.ai, OpenCode Go, and custom endpoints like OpenRouter or LiteLLM).
 * **Production ready:** Low-latency Rust data plane, automatic model fallbacks, and real-time spend and usage tracking by user, team, key, and repository.
 * **Open source & self-hosted:** Apache 2.0 licensed; your code, prompts, and session transcripts stay in your infrastructure.
@@ -46,7 +46,7 @@ Evaluate newly released models and routing rules on your actual codebase and wor
   * Reconstructing the exact repository, branch, and worktree state
   * Executing replays in network-isolated sandboxes (local Docker, Modal, or Kubernetes with gVisor)
   * Simulating follow-up user turns and decisions
-  * Mocking external dependencies — calls to outside tools and services are answered from the original session's recording or refused. This keeps real systems safe and ensures models don't have access to data newer than when the session ran, while still letting the model do its job.
+  * Mocking external dependencies: calls to outside tools and services are answered from the original session's recording or refused. This keeps real systems safe and ensures models don't have access to data newer than when the session ran, while still letting the model do its job.
   * Rubric-based grading and pairwise judging across candidate runs
 * **What you get:**
   * Models plotted on the **cost vs. Elo efficiency frontier** for your own tasks
@@ -64,10 +64,10 @@ rules:
     models: [fireworks/deepseek-v4.1-flash, anthropic/claude-haiku-4-5]
 ```
 
-* **Cut spend by 30–40% with turn-level routing:** Route lighter turns automatically — e.g., sending `coding:explore` turns to DeepSeek V4.1 Flash (with automatic fallback) while keeping architecture and planning on frontier models.
+* **Cut spend by 30–40% with turn-level routing:** Route lighter turns automatically, such as sending `coding:explore` turns to DeepSeek V4.1 Flash (with automatic fallback) while keeping architecture and planning on frontier models.
 * **Configurable signals & classifiers:** Route on custom signals derived from LLM classifiers or request headers. Define task types, complexity tiers, and classifier instructions tailored to your workflow.
 * **Cache-aware turn arbitration:** Routing happens on every turn. Escalations take effect immediately, while downgrades weigh token savings against warm prompt-cache reuse so switching models never costs more than staying put.
-* **Subscription-aware:** Keep using developer Claude and ChatGPT subscriptions as usual — `tuneloop-auto` prioritizes active subscriptions first to stretch usage limits, then falls back seamlessly to API/cloud billing when limits are hit. Optional terminal statuslines show which model served each turn in real time.
+* **Subscription-aware:** Keep using developer Claude and ChatGPT subscriptions as usual. `tuneloop-auto` prioritizes active subscriptions first to stretch usage limits, then falls back to API or cloud billing when limits are hit. Optional terminal statuslines show which model served each turn in real time.
 * Learn more: [Auto Model Routing docs](https://tuneloop.io/docs/features/auto-routing)
 
 ### Engineering Metrics
@@ -81,7 +81,7 @@ Connect GitHub and Jira to link coding sessions directly to shipped engineering 
 
 ## Your Data
 
-Tuneloop runs on your machine or in your cloud. It stores every request and response in full in your own database and blob storage, which is what makes sessions replayable. Session content goes only to the model providers you connect — and to Modal only if you choose it for sandboxes.
+Tuneloop runs on your machine or in your cloud. It stores every request and response in full in your own database and blob storage, which is what makes sessions replayable. Session content goes only to the model providers you connect, and to Modal only if you choose it for sandboxes.
 
 ## Architecture
 
@@ -92,6 +92,6 @@ Tuneloop runs on your machine or in your cloud. It stores every request and resp
 ## Links
 
 * [Documentation](https://tuneloop.io/docs/)
-* [Website — tuneloop.io](https://tuneloop.io)
+* [Website (tuneloop.io)](https://tuneloop.io)
 * [Contributing](CONTRIBUTING.md) · [License (Apache 2.0)](LICENSE)
 * Follow [@bharathbhat](https://x.com/bharathbhat) on X

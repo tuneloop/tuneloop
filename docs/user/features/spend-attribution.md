@@ -4,7 +4,7 @@ title: Spend Attribution
 
 # Spend Attribution
 
-Token graphs and per-key API bills measure *activity*, not *output*. Once [GitHub](/integrations/github) and [Jira](/integrations/jira) are connected, Tuneloop links coding sessions directly to the **pull requests**, **tickets**, and **epics** they produced — visible on both the **Artifacts** tab and **Metrics → Cost per shipped artifact**.
+Once [GitHub](/integrations/github) and [Jira](/integrations/jira) are connected, Tuneloop links coding sessions to the **pull requests**, **tickets**, and **epics** they produced. Attribution appears on both the **Artifacts** tab and **Metrics → Cost per shipped artifact**.
 
 ## How Sessions Link to Pull Requests
 
@@ -18,7 +18,7 @@ Tuneloop combines deterministic action detection with code-level diff matching s
 
 ## How Sessions Link to Tickets & Epics
 
-Tickets appear on **Artifacts → Tickets** strictly when referenced by your sessions or linked PRs (never via a noisy full-Jira import):
+Tickets appear on **Artifacts → Tickets** only when referenced by your sessions or linked PRs (never via a full-Jira import):
 
 - **Direct git & PR keys:** Jira issue keys found in commit messages (`PLAT-230: ...`), branch names (`plat-230-postgres-upgrade`), or linked PR titles and commits.
 - **Optional LLM session enrichment (`Settings → Analysis`):** Matches untagged sessions against tickets named in related commits/PRs and up to 10 active tickets assigned to the session owner while the session ran.
@@ -34,7 +34,7 @@ Tuneloop partitions each session into deterministic **work blocks** at natural b
 
 Teams are managed under **Settings → Teams** with **dated memberships** (moving a developer to a new team applies from that date forward without rewriting their previous team's historical spend or metrics).
 
-Tuneloop applies a single consistent attribution rule everywhere — **the spender rule**:
+Tuneloop applies a single attribution rule everywhere (**the spender rule**):
 - Spend always belongs to the team of the session that spent it.
 - If a developer on Team B reviews a PR opened by Team A, Team A's metrics reflect Team A's spend on that PR while Team B's review spend is accounted to Team B.
 - On the **Artifacts** tab, filtering by a team displays both each artifact's **whole cost** across the organization and that **team's share**, alongside a `{N} →` drill-in link that opens **Sessions** showing exact `$X.XX of $Y.YY` attributed vs. total session spend.
@@ -43,6 +43,8 @@ Tuneloop applies a single consistent attribution rule everywhere — **the spend
 
 Not every coding session results in a merged PR or closed ticket. On **Metrics → Cost per shipped artifact**, the **Session spend by outcome** chart accounts for 100% of non-synthetic developer session spend in the selected time window (reconciling directly with **Gateway → Usage**) across three plain-language bands:
 
-1. **Shipped** — Spend attributed to merged pull requests or closed/done tickets.
-2. **Open / unmerged** — Spend on currently open PRs/tickets, or closed-unmerged PRs and `Won't do` tickets.
-3. **Unlinked sessions** — Exploratory Q&A, research, prototypes, or debugging sessions not tied to a PR or ticket.
+1. **Shipped:** Spend attributed to merged pull requests or closed/done tickets.
+2. **Open / unmerged:** Spend on currently open PRs/tickets, or closed-unmerged PRs and `Won't do` tickets.
+3. **Unlinked sessions:** Exploratory Q&A, research, prototypes, or debugging sessions not tied to a PR or ticket.
+
+![Pull requests by spend and session spend by outcome](/images/spend-attribution.png)

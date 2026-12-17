@@ -4,7 +4,7 @@ title: Claude Code
 
 # Claude Code
 
-Point Claude Code at your Tuneloop gateway to access any enabled model (Claude, OpenAI, Gemini, DeepSeek, AWS Bedrock, Fireworks, and more), use `tuneloop-auto` turn-level routing, and keep using your personal or team Claude subscription seamlessly.
+Point Claude Code at your Tuneloop gateway to access any enabled model (Claude, OpenAI, Gemini, DeepSeek, AWS Bedrock, Fireworks, and more), use `tuneloop-auto` turn-level routing, and keep using your personal or team Claude subscription.
 
 ## Basic Setup
 
@@ -51,7 +51,7 @@ If your organization enables a **Claude Subscription** provider in **Gateway →
 
 ## AWS Bedrock Tier Aliases
 
-If your organization serves Claude models via AWS Bedrock, developers need **no local AWS credentials** — the gateway handles Bedrock signing and authentication. You can optionally map Claude Code's built-in tier aliases to your Bedrock provider prefix:
+If your organization serves Claude models via AWS Bedrock, developers do not need local AWS credentials; the gateway handles Bedrock signing and authentication. You can optionally map Claude Code's built-in tier aliases to your Bedrock provider prefix:
 
 ```bash
 export ANTHROPIC_DEFAULT_HAIKU_MODEL=bedrock/claude-haiku-4-5
@@ -61,7 +61,7 @@ export ANTHROPIC_DEFAULT_OPUS_MODEL=bedrock/claude-opus-5-5
 
 ## Live Terminal Statusline for `tuneloop-auto`
 
-When running on `tuneloop-auto`, Claude Code's default footer always displays `tuneloop-auto` rather than the model chosen for each turn. Tuneloop includes a zero-config statusline script that displays the active routed model, its relative price rank, and the classified task type:
+When running on `tuneloop-auto`, Claude Code's default footer always displays `tuneloop-auto` rather than the model chosen for each turn. Tuneloop includes a statusline script that displays the active routed model, its relative price rank, and the classified task type:
 
 ```text
 ◆ auto → bedrock/claude-opus-5-5 · 3/3 · coding:plan

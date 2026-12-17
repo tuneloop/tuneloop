@@ -40,7 +40,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 REGISTRY = "ghcr.io"
 OWNER = os.environ.get("GITHUB_REPOSITORY_OWNER", "tuneloop").lower()
-_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", f"{OWNER}/tuneloop-router")
+_REPOSITORY = os.environ.get("GITHUB_REPOSITORY", f"{OWNER}/tuneloop")
 _SERVER_URL = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
 SOURCE = f"{_SERVER_URL}/{_REPOSITORY}"
 SANDBOX_DOCKERFILE = "mining/sandbox-image/Dockerfile"

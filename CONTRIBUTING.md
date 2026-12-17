@@ -1,15 +1,15 @@
-# Contributing to Tuneloop Router
+# Contributing to Tuneloop
 
 Thank you for your interest in contributing!
 
 ## Repository Layout
 
-- `crates/` — Rust workspace (`tuneloop-core`, `tuneloop-gateway`, `tuneloop-cli`).
-- `control-plane/` — TypeScript/Node.js Fastify API, React web UI, and PostgreSQL store (`pnpm` workspace).
-- `mining/` — Python service for session prep, replay, grading, and sandbox execution (`uv` + `pytest`).
-- `deploy/` — Kubernetes (Kustomize) base manifests, example overlay, and AWS/client guides.
-- `docs/user/` — User-facing documentation site ([VitePress](https://vitepress.dev/), served at `https://tuneloop.io/docs/`).
-- `docs/internal/` — Internal engineering design and UX records.
+- `crates/`: Rust workspace (`tuneloop-core`, `tuneloop-gateway`, `tuneloop-cli`).
+- `control-plane/`: TypeScript/Node.js Fastify API, React web UI, and PostgreSQL store (`pnpm` workspace).
+- `mining/`: Python service for session prep, replay, grading, and sandbox execution (`uv` + `pytest`).
+- `deploy/`: Kubernetes (Kustomize) base manifests, example overlay, and AWS/client guides.
+- `docs/user/`: User-facing documentation site ([VitePress](https://vitepress.dev/), served at `https://tuneloop.io/docs/`).
+- `docs/internal/`: Internal engineering design and UX records.
 
 ## Running Services from Source (Without Docker)
 

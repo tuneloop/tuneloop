@@ -6,7 +6,7 @@ title: OpenCode
 
 Connect the [OpenCode](https://opencode.ai) coding agent to your Tuneloop gateway by adding a custom provider in `~/.config/opencode/opencode.jsonc`.
 
-*(Looking for **OpenCode Go** models instead of the OpenCode coding agent? Configure an `OpenCode Go` provider in **Gateway → Providers** — every connected agent can then use its models through the gateway.)*
+*(Looking for **OpenCode Go** models instead of the OpenCode coding agent? Configure an `OpenCode Go` provider in **Gateway → Providers** so any connected agent can use its models through the gateway.)*
 
 ## Setup
 
@@ -81,4 +81,4 @@ print(",\n".join(entry(m) for m in models))'
 ## Notes
 
 - **Session tracking:** OpenCode sends `x-session-id` on every request (and gives each `Task` subagent its own session ID), so `tuneloop-auto` maintains independent turn pins for the main session and each subagent automatically.
-- **Debugging config safely:** `opencode debug config` prints your resolved config with `{env:TUNELOOP_API_KEY}` expanded in plaintext — avoid pasting its raw output into public issues or logs.
+- **Debugging config safely:** `opencode debug config` prints your resolved config with `{env:TUNELOOP_API_KEY}` expanded in plaintext, so avoid pasting its raw output into public issues or logs.

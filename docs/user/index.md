@@ -45,5 +45,5 @@ A Tuneloop deployment runs three application components over PostgreSQL and blob
 
 ## Two Ways to Start
 
-1. **Import and replay existing local sessions** — Run `docker compose up -d`, open `http://localhost:4400`, and import transcripts already on your machine from Claude Code, Codex, OpenCode, pi, or Antigravity to benchmark new models side by side.
-2. **Route live coding-agent traffic** — Connect your model providers (including Claude and ChatGPT subscriptions, AWS Bedrock, Gemini, OpenAI, Anthropic, Fireworks, DeepSeek, or custom gateways), create a gateway key, and point your coding agents at Tuneloop.
+1. **Import and replay existing local sessions:** Run `docker compose up -d`, open `http://localhost:4400`, and import transcripts already on your machine from Claude Code, Codex, OpenCode, pi, or Antigravity to benchmark new models side by side.
+2. **Route live coding-agent traffic:** Connect your model providers (including Claude and ChatGPT subscriptions, AWS Bedrock, Gemini, OpenAI, Anthropic, Fireworks, DeepSeek, or custom gateways), create a gateway key, and point your coding agents at Tuneloop.

@@ -4,7 +4,9 @@ title: Sessions & Transcripts
 
 # Sessions & Transcripts
 
-The **Sessions** tab provides a fast, searchable browser across every coding-agent session — whether captured live through the [Model Gateway](/features/model-gateway) or uploaded via one-time local transcript import — across Claude Code, Codex, OpenCode, pi, and Antigravity.
+The **Sessions** tab lets you search and inspect every coding-agent session across Claude Code, Codex, OpenCode, pi, and Antigravity, whether captured live through the [Model Gateway](/features/model-gateway) or uploaded via local transcript import.
+
+![Tuneloop Sessions browser and turn-by-turn transcript inspection drawer](/images/sessions-drawer.png)
 
 ## Capturing vs. Importing Sessions
 
@@ -12,11 +14,11 @@ Sessions enter Tuneloop in two ways:
 
 1. **Live Gateway capture (`Source: Gateway`):** Built automatically by the `sessions` worker from raw request and response blobs captured on the wire. Includes exact provider pricing, per-turn routing decisions, subagent threads, and ongoing updates as sessions continue.
 2. **Local transcript import (`Source: Imported`):** Click **Import transcripts** on **Sessions** to generate a short-lived import token (`tl_imp_…`) and `npx` command. Running it on your workstation parses local transcripts (and bundles local git repo commits needed for replay) so you can inspect sessions and launch [Session Replay](/features/session-replay) studies immediately.
-   - Imported sessions carry an `Imported` badge and do not inflate live **Gateway → Usage** spend reports. If a live session later continues through the gateway, the gateway capture seamlessly supersedes the import.
+   - Imported sessions carry an `Imported` badge and do not inflate live **Gateway → Usage** spend reports. If a live session later continues through the gateway, the gateway capture supersedes the import.
 
 ## Filtering & Search
 
-Narrow thousands of sessions instantly with URL-synced controls:
+Filter sessions with URL-synced controls:
 - **Global scope:** Time window (`7d | 14d | 30d | 90d | All | Custom`), **Team**, and **Person**.
 - **Facets & search:** Filter by **Source** (`All | Gateway | Imported`), **Agent**, **Repository**, or full-text search across session titles, opening prompts, and repo names.
 - **Artifact drill-ins:** Clicking `{N} →` on any PR or ticket in **Artifacts** or **Metrics** opens **Sessions** filtered to that item, displaying `$X.XX of $Y.YY` (attributed spend on that artifact vs. whole-session spend).
@@ -44,4 +46,4 @@ Session transcripts frequently contain works-in-progress and local debugging con
 |---|---|
 | **Owner / Admin** | All sessions in the organization (and manages providers, routing, teams, and integrations). |
 | **Team Lead** | Their own sessions plus sessions belonging to members of the team they currently lead (along with their team's Artifacts and Metrics). |
-| **Member** | Strictly their own sessions (and their own activity on Artifacts, Metrics, and Benchmarks). |
+| **Member** | Only their own sessions (and their own activity on Artifacts, Metrics, and Benchmarks). |
