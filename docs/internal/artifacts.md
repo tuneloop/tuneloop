@@ -60,7 +60,7 @@ written:
 
 Paths below that start `packages/` or `apps/` are in
 `~/projects/tuneloop-enterprise`. How an organization connects GitHub and Jira
-is in [deploy/INTEGRATIONS.md](../../deploy/INTEGRATIONS.md).
+is in [github.md](../user/integrations/github.md) and [jira.md](../user/integrations/jira.md).
 
 ## 1. What this is
 

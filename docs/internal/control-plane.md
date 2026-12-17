@@ -833,7 +833,7 @@ with `--only gateway` / `--only control-plane`.
   first is a crashloop that resolves itself and says why. `deploy.sh` rolls the gateway first anyway,
   because a deploy that has to recover is a deploy somebody has to interpret.
 - **Two things in the manifest cannot be checked from this repository**, and both are in
-  `deploy/README.md`: the ACM certificate has to cover `control-int.tuneloop.io` (the ARN in the
+  `deploy/README.md`: the ACM certificate has to cover the control plane's hostname (the ARN in the
   Ingress is the gateway's, and a certificate that does not name this host presents as a browser
   warning rather than as a misconfiguration), and the Ingress creates its own ALB that needs a DNS
   record. Sharing the gateway's would mean adding `group.name` to *both* Ingresses, and adding that

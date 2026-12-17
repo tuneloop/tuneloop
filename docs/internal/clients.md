@@ -1,7 +1,7 @@
 # Clients
 
 Which coding agents the gateway serves, what each sends, and what the gateway
-does with it. Configuration is in [deploy/CONNECT.md](../../deploy/CONNECT.md).
+does with it. Configuration is in [docs/user/integrations/](../user/integrations/overview.md).
 
 Supported: Claude Code, Codex, opencode, pi, and Google Antigravity (`agy` CLI,
 Antigravity IDE, and Antigravity 2.0), on the Anthropic Messages, OpenAI
