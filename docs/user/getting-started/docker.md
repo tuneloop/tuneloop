@@ -58,6 +58,21 @@ You can also skip the wizard at any time to configure providers and keys under *
 | **Stop stack** | `docker compose down` |
 | **Reset all data** | `docker compose down -v` *(drops Postgres, captured blobs, and repo mirrors)* |
 
+### If a Port Is Already in Use
+
+If `docker compose up -d` fails with `port is already allocated` or `address already in use`, something else is using port `4400`, `4318`, or `5434`. Often it is another Tuneloop stack, whose containers restart whenever Docker does. `docker ps` lists the containers and their ports.
+
+Stop whatever holds the port, then remove the half-started containers before you try again:
+
+```sh
+docker compose down   # keeps your data
+docker compose up -d
+```
+
+Don't skip `docker compose down`. Docker can leave the container that failed without a network, and the next `up` reuses it. `migrate` then exits with `failed to lookup address information: Name or service not known`, even though the port is free.
+
+If only PostgreSQL's port clashes, you can move it instead: set `TUNELOOP_POSTGRES_PORT` in `.env` to a free port, then run the same two commands.
+
 ## Building from Source
 
 If you are developing on Tuneloop locally or testing an unpublished commit, build the images directly from your checkout (requires Compose 2.17+; first build takes ~10–15 minutes, mostly compiling the Rust workspace):
