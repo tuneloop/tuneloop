@@ -1,4 +1,4 @@
--- The idle pass (docs/artifacts.md §13): enterprise's LLM layers, run once a
+-- The idle pass (docs/internal/artifacts.md §13): enterprise's LLM layers, run once a
 -- session has been idle a while.
 --
 -- Settings → Analysis: an organization's sessions are enriched while it has a

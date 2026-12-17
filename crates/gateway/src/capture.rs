@@ -89,7 +89,7 @@ pub struct InFlight {
     /// every model against. `None` only on a request refused before dispatch,
     /// which reached no upstream and is not priced.
     pub price: Option<(String, String)>,
-    /// A custom provider's request (docs/custom-providers.md): priced at what
+    /// A custom provider's request (docs/internal/custom-providers.md): priced at what
     /// its gateway reports, and otherwise at `rates`.
     pub custom: bool,
     /// Rates the model carries itself, over the price table's. Only a custom
@@ -177,7 +177,7 @@ pub struct InFlight {
     /// honest counterfactual, exactly as it is for the pin.
     pub warmth_probe: Option<tuneloop_core::routing::Probe>,
     /// The routing draft that answered this request, by `routing_drafts.id`,
-    /// when one did (docs/draft-routing-configs.md). Not a column:
+    /// when one did (docs/internal/draft-routing-configs.md). Not a column:
     /// `model_requested` already holds the draft's served id. Carried because
     /// the three places that read and write the prefix table must agree on
     /// its partition ([`InFlight::partition`]), and one of them runs detached.
@@ -206,7 +206,7 @@ pub struct InFlight {
     /// on it -- the row is where that claim stays auditable.
     pub header_labels: tuneloop_core::signal::Labels,
     /// What this request leaves the writer to do to a recheck on its pin
-    /// (docs/classifier-not-enough-data.md §3). `None` on nearly every row.
+    /// (docs/internal/classifier-not-enough-data.md §3). `None` on nearly every row.
     pub recheck: Option<PinRecheck>,
     /// A re-run this continuation is due, found by the routing decision and
     /// started by `proxy`, which holds the organization it needs.
@@ -272,7 +272,7 @@ pub enum PinRecheck {
     /// it still holds the decision the re-run was for.
     Ran(crate::classifier::Rerun),
     /// This continuation decided again, on labels a re-run resolved
-    /// (docs/classifier-not-enough-data.md §4): the writer writes its
+    /// (docs/internal/classifier-not-enough-data.md §4): the writer writes its
     /// decision as a deciding turn's, and the row names the attempt.
     Redecided {
         attempt: u32,
@@ -940,7 +940,7 @@ fn cost_and_limits(
     (cost, anthropic_limits_from(response_headers))
 }
 
-/// What a custom provider's request cost (docs/custom-providers.md, "Cost"):
+/// What a custom provider's request cost (docs/internal/custom-providers.md, "Cost"):
 /// what its gateway reported in the response, then LiteLLM's cost header on a
 /// response that did not stream, then the model's own rates, and otherwise
 /// nothing -- never a price-table entry that happens to share its name.
@@ -2079,7 +2079,7 @@ mod tests {
         assert!(record.cost.usd.is_some(), "{:?}", record.cost);
     }
 
-    /// docs/custom-providers.md, "Cost": a custom provider's request is
+    /// docs/internal/custom-providers.md, "Cost": a custom provider's request is
     /// priced at what its gateway reported, then at the model's own rates.
     fn custom(stream: bool, response: &'static [u8]) -> Captured {
         let mut c = captured(stream, response);
@@ -2215,7 +2215,7 @@ mod tests {
     /// `x-tuneloop-synthetic` marks the record with its reason, whichever
     /// builder the response shape takes it through: trimmed and cut to 64
     /// characters, since it is only shown. A value that says nothing marks
-    /// nothing (docs/synthetic-traffic.md).
+    /// nothing (docs/internal/synthetic-traffic.md).
     #[test]
     fn the_synthetic_reason_reaches_the_record_trimmed_and_cut() {
         let long = "r".repeat(100);

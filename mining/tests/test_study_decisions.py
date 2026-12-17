@@ -1,4 +1,4 @@
-"""A session's decision list (docs/session-grading.md, "The decision list"): the developer's choices in the prod
+"""A session's decision list (docs/internal/session-grading.md, "The decision list"): the developer's choices in the prod
 session, extracted once at prep time by the mining model, from the session's conversation as the grader reads it."""
 
 import pytest

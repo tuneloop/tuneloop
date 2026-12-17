@@ -1,5 +1,5 @@
 /**
- * Teams (docs/metrics.md §2): an organization's teams, and the owners' and
+ * Teams (docs/internal/metrics.md §2): an organization's teams, and the owners' and
  * admins' controls over them. Who is on which is `/api/members/team`.
  *
  * Every role may list them, as every role may list the members: the team

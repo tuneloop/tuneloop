@@ -381,7 +381,7 @@ impl CacheScope {
 /// Whose entries in the prefix table a request reads and writes.
 ///
 /// The organization's, as [`CacheScope`] argues: its sessions share a cache.
-/// Routing-draft traffic is the exception (docs/draft-routing-configs.md). A
+/// Routing-draft traffic is the exception (docs/internal/draft-routing-configs.md). A
 /// study replays one session under several drafts, and every run shares an
 /// opening, so a run that warmed a model at organization scope would make a
 /// downgrade to it look cheaper in every later run. The study's result would
@@ -403,7 +403,7 @@ pub enum Partition<'a> {
 /// that means something different depending on which backend answered would
 /// make every measurement taken against one of them unusable against the other.
 ///
-/// **Why it has to move out of process at all.** docs/v0-plan.md reasoned that
+/// **Why it has to move out of process at all.** docs/internal/v0-plan.md reasoned that
 /// a session landing on a pod that did not serve its previous turn "reads cold:
 /// a systematic undercount, in the safe direction". That is true in shadow and
 /// false the moment routing is live, because *cold means switching is free* —
@@ -487,7 +487,7 @@ pub struct TableError(pub String);
 ///
 /// The last three are on `/v1/messages` — the *declared* wire — which is why
 /// keying this on [`Anchoring`] fixed only a quarter of the affected turns and
-/// broke the exact ones. See §4.9 of `docs/prefix-matching.md`.
+/// broke the exact ones. See §4.9 of `docs/internal/prefix-matching.md`.
 ///
 /// [`Usage::reports_cache_writes`]: crate::record::Usage::reports_cache_writes
 pub fn live_tokens(usage: &crate::record::Usage) -> u64 {

@@ -1,6 +1,6 @@
 /**
  * Enterprise's backlog pool (`packages/core/src/jira/backlog.ts`), ported whole
- * (docs/artifacts.md §13). The Jira client, the ancestor climb and `ticketId`
+ * (docs/internal/artifacts.md §13). The Jira client, the ancestor climb and `ticketId`
  * are the control plane's ports of enterprise's; `Logger` is the two levels this
  * file writes. Enterprise's comment, as it stands there:
  *

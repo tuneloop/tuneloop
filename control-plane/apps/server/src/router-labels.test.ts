@@ -1,4 +1,4 @@
-/** `router labels` as the idle pass runs it (docs/artifacts.md §13): its flags, and what it printed. */
+/** `router labels` as the idle pass runs it (docs/internal/artifacts.md §13): its flags, and what it printed. */
 import { describe, expect, it } from 'vitest'
 import { parseLabels, routerLabeller, type Ran } from './router-labels'
 

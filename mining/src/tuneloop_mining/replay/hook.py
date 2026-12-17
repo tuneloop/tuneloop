@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PreToolUse hook (Bash and Read), installed in the replay sandbox's Claude Code settings (docs/task-replay.md §5.2).
+PreToolUse hook (Bash and Read), installed in the replay sandbox's Claude Code settings (docs/internal/task-replay.md §5.2).
 Enterprise's `eval/taskreplay/replay/hook.py`, ported unchanged but for where the environment agent is
 (`TR_ENV_URL`: the relay server's environment port on loopback, `http://127.0.0.1:8080`, by default), which the
 worker answers from the cell's environment agent. It asks

@@ -1,5 +1,5 @@
 /**
- * The import client this deployment hands out (docs/local-session-import.md, piece 2): `packages/import-client`,
+ * The import client this deployment hands out (docs/internal/local-session-import.md, piece 2): `packages/import-client`,
  * bundled by the build into `dist/import-client/cli.js`, packed here as the npm tarball `npx` installs from a URL.
  *
  * **Its file name carries its content hash.** npx keeps what it installed from a URL under that URL, so a client

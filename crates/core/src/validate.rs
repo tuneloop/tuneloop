@@ -1,6 +1,6 @@
 //! Validating a candidate configuration, as a pure function of the document.
 //!
-//! This is the authority `docs/control-plane.md` calls for. The control plane
+//! This is the authority `docs/internal/control-plane.md` calls for. The control plane
 //! compiles normalized rows into a snapshot and asks *this* whether it is
 //! acceptable, rather than reimplementing the rules in TypeScript — because the
 //! rules are not small (a model may appear in at most one tier; overlapping
@@ -104,7 +104,7 @@ impl ValidationReport {
 /// binds to; the message is what a person reads.
 ///
 /// The variant names and fields track the Rust enums rather than the sketch in
-/// `docs/control-plane.md`, which wrote `tiers: ["t2","t3"]` where
+/// `docs/internal/control-plane.md`, which wrote `tiers: ["t2","t3"]` where
 /// [`RoutingError::ModelInTwoTiers`] carries `first` and `second`. Following
 /// the code is what keeps this endpoint from becoming a second vocabulary to
 /// maintain.
@@ -1769,7 +1769,7 @@ mod tests {
             refusals,
             "two cases claim the same refusal: {kinds:?}"
         );
-        // The ~15 `docs/control-plane.md` asks for, with room to have missed
+        // The ~15 `docs/internal/control-plane.md` asks for, with room to have missed
         // one rather than an exact count nobody can justify.
         assert!(refusals >= 15, "only {refusals} invariants are covered");
     }
@@ -1874,7 +1874,7 @@ mod tests {
         }
     }
 
-    // ---- typed providers (docs/provider-types-and-catalog.md) --------------
+    // ---- typed providers (docs/internal/provider-types-and-catalog.md) --------------
 
     fn typed() -> Value {
         json!({
@@ -2170,7 +2170,7 @@ mod tests {
         assert!(json["errors"][0]["message"].is_string());
     }
 
-    /// docs/custom-providers.md: a custom provider publishes, and its models
+    /// docs/internal/custom-providers.md: a custom provider publishes, and its models
     /// route once they carry rates, as a study's draft needs them to.
     #[test]
     fn a_custom_provider_publishes_and_its_priced_models_route() {

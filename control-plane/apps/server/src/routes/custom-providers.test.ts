@@ -1,5 +1,5 @@
 /**
- * Custom providers on the provider routes (docs/custom-providers.md): stored,
+ * Custom providers on the provider routes (docs/internal/custom-providers.md): stored,
  * compiled into the draft, restored on rollback, and their model lists read
  * through the gateway with the key the form typed or the one the provider
  * holds.

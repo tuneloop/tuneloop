@@ -1,5 +1,5 @@
 /**
- * Routing drafts (docs/draft-routing-configs.md): what a study runs sessions
+ * Routing drafts (docs/internal/draft-routing-configs.md): what a study runs sessions
  * under. Nothing in the UI calls these: a study, on the Benchmarks tab,
  * makes its own drafts as it is created.
  *

@@ -1,4 +1,4 @@
--- Task drafts (docs/session-analytics.md, E7): what a replay of a task needs
+-- Task drafts (docs/internal/session-analytics.md, E7): what a replay of a task needs
 -- beyond its snapshot, as versioned task specs, and the model calls that fill
 -- them in.
 --

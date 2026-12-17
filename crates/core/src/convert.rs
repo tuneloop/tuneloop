@@ -1,6 +1,6 @@
 //! Untyped providers -> typed ones, for the import tool.
 //!
-//! `docs/provider-types-and-catalog.md`, "Pasted YAML Without Types". A
+//! `docs/internal/provider-types-and-catalog.md`, "Pasted YAML Without Types". A
 //! configuration written before types existed spells every provider out by
 //! hand. This recognises which [`ProviderType`] each one is, keeps only what a
 //! typed provider is authored with, maps its model ids onto catalog ids, and

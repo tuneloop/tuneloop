@@ -1,5 +1,5 @@
 /**
- * A study's results as its page reads them (docs/session-grading.md, "Results"):
+ * A study's results as its page reads them (docs/internal/session-grading.md, "Results"):
  * unified result rows across baseline and candidates, quality-vs-cost view data,
  * and study-mode helpers (`isSignalStudy`).
  */

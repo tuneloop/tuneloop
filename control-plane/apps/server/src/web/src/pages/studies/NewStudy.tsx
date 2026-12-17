@@ -1,5 +1,5 @@
 /**
- * `+ New study` dialog (`docs/studies.md`, `docs/benchmarks-ux.md`):
+ * `+ New study` dialog (`docs/internal/studies.md`, `docs/internal/benchmarks-ux.md`):
  * - Right-sized `max-w-[680px]` modal (expanding to `860px` only while editing rubrics)
  * - `Compare: Models | Routing configs` top-level mode toggle
  * - `Sessions -> Baseline -> Models` flow, with inline session picker when starting

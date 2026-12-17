@@ -1,6 +1,6 @@
 """
 Task Replay — did the candidate touch the files the work actually required?
-Enterprise's `eval/taskreplay/files_check.py`, ported as it is (docs/task-replay.md §5.7).
+Enterprise's `eval/taskreplay/files_check.py`, ported as it is (docs/internal/task-replay.md §5.7).
 
 The cheapest useful signal on an implement task, and the only one that speaks to
 SCOPE. p2p and f2p answer "does it still work"; the judge answers "is it any good".

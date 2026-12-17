@@ -1,7 +1,7 @@
 """What a harness's run leaves behind when it is stopped at its time limit, on a real Docker daemon (`-m docker`):
 a harness whose shell tool starts each command in a session of its own (opencode's does) leaves them running past
 `timeout`, which signals only its own process group. Each adapter's command kills them too
-(docs/task-replay.md §5.2)."""
+(docs/internal/task-replay.md §5.2)."""
 
 import pytest
 

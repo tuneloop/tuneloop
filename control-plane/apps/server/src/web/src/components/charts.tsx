@@ -1,5 +1,5 @@
 /**
- * The Metrics tab's charts (docs/metrics-ux.md): hand-rolled responsive SVGs
+ * The Metrics tab's charts (docs/internal/metrics-ux.md): hand-rolled responsive SVGs
  * with interactive React hover popovers, column highlight bands, human-readable
  * calendar tick labels, and consistent number formatting.
  */

@@ -1,5 +1,5 @@
 /**
- * The idle pass's reads and writes (docs/artifacts.md §13), against the gateway
+ * The idle pass's reads and writes (docs/internal/artifacts.md §13), against the gateway
  * ledger's tables (migrations 071 and 074).
  *
  * **A session is due** once it has been idle `idleSeconds`, while its

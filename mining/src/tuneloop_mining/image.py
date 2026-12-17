@@ -1,6 +1,6 @@
 """A session's snapshot: its repo at the commit it started from, with the
 repo's history as it stood then and its dependencies installed. Every task of
-the session starts from it (docs/session-analytics.md, E5).
+the session starts from it (docs/internal/session-analytics.md, E5).
 
 The checkout is built here, from the organization's mirror, and goes into the
 sandbox as a tar, so no GitHub token ever enters a sandbox. Its history holds

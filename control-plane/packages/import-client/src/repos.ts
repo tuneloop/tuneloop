@@ -1,5 +1,5 @@
 /**
- * The repos an import's sessions ran in, sent beside them as git bundles (docs/local-session-import.md, piece 6), so
+ * The repos an import's sessions ran in, sent beside them as git bundles (docs/internal/local-session-import.md, piece 6), so
  * the server can start a study's sessions from the history they had, with no GitHub App.
  *
  * **Which repos.** Each session's working folder's repo, by its common git folder: a main checkout, a sibling

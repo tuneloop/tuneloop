@@ -1,5 +1,5 @@
 /**
- * A study's grading and judging (docs/studies.md, "Grading"): what its grader is told and asked, how a run's answer
+ * A study's grading and judging (docs/internal/studies.md, "Grading"): what its grader is told and asked, how a run's answer
  * is scored, and what its judge weighs. A study keeps a copy (`settings.rubrics`) of the mining service's defaults
  * (`mining_defaults`, written as its replay loop starts: `study/grade.py` and `study/judge.py` `defaults`), made
  * when the study is, with each rubric's criteria as the user edited them, and fixed from then on. The rules every

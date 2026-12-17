@@ -1,6 +1,6 @@
 /**
  * Settings → Jira: connecting an organization's Jira Cloud site with a service
- * account's email and API token (docs/artifacts.md §7).
+ * account's email and API token (docs/internal/artifacts.md §7).
  *
  * Jira is a fake behind `fetch`, answering `GET /rest/api/3/myself` for the
  * tokens it knows: one without scopes at the site, and ones with scopes through

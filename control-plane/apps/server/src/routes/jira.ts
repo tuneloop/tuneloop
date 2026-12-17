@@ -1,6 +1,6 @@
 /**
  * Settings → Jira: an organization's Jira Cloud site, reached with a service
- * account's email and API token (docs/artifacts.md §7). The Jira poll reads its
+ * account's email and API token (docs/internal/artifacts.md §7). The Jira poll reads its
  * tickets through it.
  *
  * The token is sealed under the organization's id with TUNELOOP_CONFIG_KEY, as

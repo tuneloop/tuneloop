@@ -1,4 +1,4 @@
--- What a running study run is doing, for its pages (docs/studies.md, "A
+-- What a running study run is doing, for its pages (docs/internal/studies.md, "A
 -- run's progress"; AL-268): its phase, its agent run and the session's user
 -- message it is on, the model calls relayed in it, and the environment's
 -- answers. The worker writes it as each phase starts and every 30 seconds

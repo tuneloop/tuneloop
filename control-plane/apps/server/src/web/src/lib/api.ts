@@ -69,7 +69,7 @@ export const api = {
   del: <T>(path: string) => request<T>('DELETE', path),
 }
 
-/** `team-lead`: a member who also sees their team's sessions and numbers (docs/metrics.md §2). */
+/** `team-lead`: a member who also sees their team's sessions and numbers (docs/internal/metrics.md §2). */
 export type OrgRole = 'owner' | 'admin' | 'team-lead' | 'member'
 
 /** A team, as a member's or the viewer's current one. */
@@ -156,7 +156,7 @@ export const members = {
     ),
   setRole: (userId: string, role: OrgRole) => api.post<{ ok: true }>('/api/members/role', { userId, role }),
   remove: (userId: string) => api.post<{ ok: true }>('/api/members/remove', { userId }),
-  /** Put them on a team, or none, from now (docs/metrics.md §2). */
+  /** Put them on a team, or none, from now (docs/internal/metrics.md §2). */
   setTeam: (userId: string, teamId: string | null) => api.post<{ ok: true }>('/api/members/team', { userId, teamId }),
 }
 
@@ -179,7 +179,7 @@ export const teams = {
 }
 
 /**
- * Whose numbers a page shows (docs/metrics.md §3): a team (an id or
+ * Whose numbers a page shows (docs/internal/metrics.md §3): a team (an id or
  * `NO_TEAM`), a person, or neither for the whole organization.
  */
 export interface MetricScope {
@@ -240,7 +240,7 @@ export interface UserImportStatusResponse {
   offersDocker: boolean
 }
 
-/** Importing a developer's local sessions (docs/local-session-import.md). */
+/** Importing a developer's local sessions (docs/internal/local-session-import.md). */
 export const imports = {
   /** The client this deployment serves, and the server it uploads to; a 503 when it was built without one. */
   client: () => api.get<{ client: string; server: string; version: string }>('/api/import/client'),
@@ -338,7 +338,7 @@ export interface ModelRow {
   /** This account's name for the model, where the type lets it name one. */
   upstreamId: string | null
   position: number
-  /** A custom provider's model only (docs/custom-providers.md). */
+  /** A custom provider's model only (docs/internal/custom-providers.md). */
   wires?: Wire[] | null
   context1m?: boolean
   body?: Record<string, unknown> | null
@@ -1140,7 +1140,7 @@ export const jira = {
 }
 
 // ---- Analysis ---------------------------------------------------------------
-// The server's `routes/analysis.ts`: Settings → Analysis (docs/artifacts.md §13, docs/metrics.md §6).
+// The server's `routes/analysis.ts`: Settings → Analysis (docs/internal/artifacts.md §13, docs/internal/metrics.md §6).
 
 /** The two switches: session enrichment, and defect origin tracking. */
 export type AnalysisUse = 'sessions' | 'defects'
@@ -1179,7 +1179,7 @@ export const analysis = {
 
 // ---- Sandboxes --------------------------------------------------------------
 
-/** Where an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"). */
+/** Where an organization's sandboxes run (docs/internal/session-analytics.md, E5 "Setup"). */
 export type SandboxProvider = 'kubernetes' | 'docker' | 'modal'
 
 /** The organization's sandbox setup, as the Benchmarks tab shows it. */
@@ -1242,7 +1242,7 @@ export const sandbox = {
 }
 
 // ---- Sandbox recipe ---------------------------------------------------------
-// The server's `packages/store/src/recipe.ts` (docs/sandbox-images.md, AL-289): a recipe per repo.
+// The server's `packages/store/src/recipe.ts` (docs/internal/sandbox-images.md, AL-289): a recipe per repo.
 
 export type RecipeStatus = 'queued' | 'running' | 'ready' | 'failed'
 
@@ -1294,7 +1294,7 @@ export const sandboxRecipe = {
 }
 
 // ---- Studies ----------------------------------------------------------------
-// The server's `packages/store/src/studies.ts` (docs/studies.md).
+// The server's `packages/store/src/studies.ts` (docs/internal/studies.md).
 
 export type StudyStatus = 'selecting' | 'running' | 'judging' | 'done' | 'failed' | 'cancelled'
 
@@ -1714,7 +1714,7 @@ export const studyRuns = {
 }
 
 // ---- Metrics ----------------------------------------------------------------
-// The server's routes/metrics.ts (docs/metrics.md §4, §5).
+// The server's routes/metrics.ts (docs/internal/metrics.md §4, §5).
 
 export type MetricWindow = '7' | '14' | '30' | '90' | 'all' | 'custom'
 export type PrSize = 'trivial' | 'small' | 'medium' | 'large' | 'xl'
@@ -1798,7 +1798,7 @@ export interface MetricQuery {
   by?: ShipGroupBy
 }
 
-/** Time to ship (docs/metrics.md §5): a median in hours, null with nothing shipped. */
+/** Time to ship (docs/internal/metrics.md §5): a median in hours, null with nothing shipped. */
 export interface ShipStat {
   hours: number | null
   count: number
@@ -1865,7 +1865,7 @@ function metricQuery(q: MetricQuery, extra: Record<string, string> = {}): string
   return params.toString()
 }
 
-/** Defect rate (docs/metrics.md §6): W, in days, or none. */
+/** Defect rate (docs/internal/metrics.md §6): W, in days, or none. */
 export type DefectLookback = '7' | '14' | '30' | '90' | 'none'
 /** What defect rate's breakdown splits by: the agent, the PR's size, its repository. */
 export type DefectGroupBy = 'harness' | 'complexity' | 'repo'

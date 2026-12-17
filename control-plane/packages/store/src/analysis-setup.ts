@@ -1,7 +1,7 @@
 /**
  * Settings → Analysis: two switches, each with its own model and key. Whether
- * the idle pass (docs/artifacts.md §13) enriches an organization's sessions
- * (`sessions`), and whether the defect sweep (docs/metrics.md §6) asks a model
+ * the idle pass (docs/internal/artifacts.md §13) enriches an organization's sessions
+ * (`sessions`), and whether the defect sweep (docs/internal/metrics.md §6) asks a model
  * where blame alone can't say which PR introduced a bug (`defects`). A row per
  * switch in the gateway's `org_analysis` (repo-root migrations/074, 075), there
  * while it is on: written here, read by the idle pass and the defect sweep.

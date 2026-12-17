@@ -107,7 +107,7 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
         // live: a pending member with no expiry here is one whose invitation
         // has run out and who needs a fresh one.
         inviteExpiresAt: expiryByUser.get(m.id) ?? null,
-        // The team they are on now (docs/metrics.md §2).
+        // The team they are on now (docs/internal/metrics.md §2).
         team: teams.get(m.id) ?? null,
       })),
     }
@@ -231,7 +231,7 @@ export function registerMemberRoutes(app: FastifyInstance, deps: MemberDeps): vo
   /**
    * Put someone on a team, or take them off theirs, from now: their first
    * team covers all their history, a later move only what follows
-   * (docs/metrics.md §2). Owners and admins only, and on anyone, themselves
+   * (docs/internal/metrics.md §2). Owners and admins only, and on anyone, themselves
    * and owners included: a team is not a permission, though it is what a team
    * lead sees through.
    */

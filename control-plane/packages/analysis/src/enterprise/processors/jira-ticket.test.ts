@@ -2,7 +2,7 @@
  * The `parseKeySightings` cases of enterprise's
  * `packages/core/src/processors/jira-ticket.test.ts`, for the two carriers
  * ported: commit messages and PR titles. Its branch cases wait with the branch
- * sighting (docs/artifacts.md §11); the two that mixed a branch in with a
+ * sighting (docs/internal/artifacts.md §11); the two that mixed a branch in with a
  * commit or a title are kept with the branch taken out. `ticketBoundaryKind`'s
  * cases are in `core/blocks.test.ts`, where enterprise has them.
  */

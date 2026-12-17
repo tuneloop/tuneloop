@@ -1,4 +1,4 @@
-//! The provider-type catalog: `docs/provider-types-and-catalog.md` §1.
+//! The provider-type catalog: `docs/internal/provider-types-and-catalog.md` §1.
 //!
 //! A provider used to be ten-odd fields spelled out by hand -- `wire`,
 //! `transport`, `base_url`, `billing`, `price_list`, and a model list with
@@ -65,7 +65,7 @@ pub enum ProviderType {
     Zai,
     /// A gateway of the customer's own -- a LiteLLM proxy, an OpenRouter
     /// account -- whose address, key and model names are all theirs
-    /// (docs/custom-providers.md).
+    /// (docs/internal/custom-providers.md).
     ///
     /// Not a catalog type: it has no entry in `providers.json`, is not in
     /// [`ProviderType::ALL`], and [`ProviderType::parse`] does not return it.

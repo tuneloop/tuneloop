@@ -1,6 +1,6 @@
 /**
  * Enterprise's `packages/core/src/processors/enrich-session.test.ts`, ported for
- * the layers kept (docs/artifacts.md §13). Its cases and assertions stand; what
+ * the layers kept (docs/internal/artifacts.md §13). Its cases and assertions stand; what
  * changed with the port:
  *
  * - Review blocks come from routing labels (`labels`), not the model's

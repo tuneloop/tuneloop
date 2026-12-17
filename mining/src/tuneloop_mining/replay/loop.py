@@ -1,4 +1,4 @@
-"""The replay worker: `python -m tuneloop_mining replay` (docs/studies.md).
+"""The replay worker: `python -m tuneloop_mining replay` (docs/internal/studies.md).
 
 A loop of its own, beside `snapshot`, with its own threads, so a run that
 holds a thread for hours never stalls a study's picking or prep. Each pass
@@ -77,7 +77,7 @@ def run(settings, blobs, key: ConfigKey | None, once: bool = False, parallel: in
         ctx = context(conn, settings, blobs, key)
         while True:
             line = None
-            # A study's session runs (docs/studies.md), once their session is prepped.
+            # A study's session runs (docs/internal/studies.md), once their session is prepped.
             claimed = study_db.claim_run(conn, study_prep.VERSION, study_grade.VERSION)
             if claimed is not None:
                 line = study_run.run_one(ctx, claimed)

@@ -1,5 +1,5 @@
 """What the readers get from a session built from its transcript, against the one the gateway built from its captured
-requests (docs/local-session-import.md, piece 5: the gate is a diff).
+requests (docs/internal/local-session-import.md, piece 5: the gate is a diff).
 
 `python -m tuneloop_mining.import_diff <captured.json> <openings.json> <imported.json> [--json]`
 
@@ -15,7 +15,7 @@ the developer wrote, in order; a subagent's run by its id; the start; attachment
 Some differences are the import's on purpose, where the gateway's reading follows the wire rather than the
 session: a turn's text leaves out the harness's own text sent with it, and a compaction's summary opens no turn.
 The first is compared away here (`_turn_key`); the second shows as a captured turn the import has not. Others show as
-they are (docs/local-session-import.md, Status): a system prompt the harness doesn't keep (OpenCode's `context` mark),
+they are (docs/internal/local-session-import.md, Status): a system prompt the harness doesn't keep (OpenCode's `context` mark),
 a tool's image result as the wire carried it rather than as the harness recorded it.
 """
 

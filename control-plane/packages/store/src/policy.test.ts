@@ -124,7 +124,7 @@ describe('an organization keeps an owner', () => {
   })
 })
 
-describe('team leads (docs/metrics.md §2)', () => {
+describe('team leads (docs/internal/metrics.md §2)', () => {
   const lead: Viewer = { userId: 'u_lead', orgId: 'org_1', role: 'team-lead', teamId: 'team_a' }
   const teamless: Viewer = { userId: 'u_lead2', orgId: 'org_1', role: 'team-lead', teamId: null }
 
@@ -157,7 +157,7 @@ describe('team leads (docs/metrics.md §2)', () => {
   })
 })
 
-describe('whose numbers (resolveMetricScope, docs/metrics.md §3)', () => {
+describe('whose numbers (resolveMetricScope, docs/internal/metrics.md §3)', () => {
   const lead: Viewer = { userId: 'u_lead', orgId: 'org_1', role: 'team-lead', teamId: 'team_a' }
 
   it('an owner or admin gets the organization, or the team or person asked for', () => {

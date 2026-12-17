@@ -1,5 +1,5 @@
 """What a task needs before its first cell, made once and kept for every cell
-of it (docs/task-replay.md §5, §9): its test commands and the test baseline at
+of it (docs/internal/task-replay.md §5, §9): its test commands and the test baseline at
 `start`.
 
 The test commands are the ones the mining verifier picked and ran, frozen into

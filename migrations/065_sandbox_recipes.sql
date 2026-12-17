@@ -1,4 +1,4 @@
--- An organization's sandbox recipe (docs/sandbox-images.md, AL-283): how its
+-- An organization's sandbox recipe (docs/internal/sandbox-images.md, AL-283): how its
 -- sandbox image is built (`dockerfile`, from the organization's base image as
 -- `BASE`) and how each of its repos installs its dependencies at a session's
 -- commit (`installs`, a script per repo, which a session snapshot runs in

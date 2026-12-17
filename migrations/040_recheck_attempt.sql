@@ -1,6 +1,6 @@
 -- Which re-run a mid-turn re-decision acted on.
 --
--- docs/classifier-not-enough-data.md §4. A turn whose rule-read signal came back
+-- docs/internal/classifier-not-enough-data.md §4. A turn whose rule-read signal came back
 -- `not-enough-data` is classified again on its continuations, and when a re-run
 -- resolves it, the next continuation decides again through the same
 -- arbitration as any decision. That continuation's row carries its route

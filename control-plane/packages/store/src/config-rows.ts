@@ -243,7 +243,7 @@ export interface ProviderInputRow {
   models: string[]
   /** Model id -> this account's name for it, where the type allows one. */
   upstreamIds: Record<string, string>
-  /** A custom provider's alone (docs/custom-providers.md). */
+  /** A custom provider's alone (docs/internal/custom-providers.md). */
   custom: CustomProviderInput | null
 }
 

@@ -1,6 +1,6 @@
 """classify-calls: which of a session's calls reached something the replay's
 sandbox will not have, where the rules (`rules.outside`, `reach.py`) can't
-tell (docs/session-analytics.md, E7). Enterprise's `mine/outside.py`, ported.
+tell (docs/internal/session-analytics.md, E7). Enterprise's `mine/outside.py`, ported.
 
 What the model looks at: shell calls the rules don't record that run code (an
 interpreter or a project runner: `python3 - <<PY`, `node -e`, `npx tsx

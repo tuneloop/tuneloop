@@ -1,6 +1,6 @@
 -- Where a session started, as the rebuild read it off the wire
 -- (crates/core/src/session/git.rs): the summary of the document's `git`
--- section, for the list to show and filter by. docs/session-analytics.md
+-- section, for the list to show and filter by. docs/internal/session-analytics.md
 -- deferred `repo`, `branch` and `cwd` "until there is a decision on how to
 -- fill them"; this is it.
 --

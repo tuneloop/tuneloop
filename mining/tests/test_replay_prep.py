@@ -1,4 +1,4 @@
-"""What a task needs before its first cell (docs/task-replay.md §5, §9): its
+"""What a task needs before its first cell (docs/internal/task-replay.md §5, §9): its
 test commands, as the verifier froze them into the task (read from its own
 checkout in the sandbox for a task frozen before), and the test baseline at
 `start`; and the verifier phase every cell ends on. The baseline's rule is

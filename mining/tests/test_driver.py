@@ -1545,7 +1545,7 @@ def test_each_step_logs_what_it_moved_in_git_beside_what_it_changed_and_how_long
     assert detached["refs_moved"] == {str(app): [f"HEAD main -> {three[:9]}"]}
 
 
-# --- each step's lines (docs/artifacts.md §5) ---------------------------------------------------
+# --- each step's lines (docs/internal/artifacts.md §5) ---------------------------------------------------
 
 
 def hashed(*added_or_removed):

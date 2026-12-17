@@ -79,18 +79,18 @@ const app = await buildApp({
   logLevel: config.logLevel,
 })
 
-// Uploaded sessions into documents (docs/local-session-import.md), beside the API.
+// Uploaded sessions into documents (docs/internal/local-session-import.md), beside the API.
 const imports = startImportLoop(db, app.log, { pricer: validator })
-// Each rebuilt session's usage rows, blocks and PR links (docs/artifacts.md §3). It prices an imported session's
+// Each rebuilt session's usage rows, blocks and PR links (docs/internal/artifacts.md §3). It prices an imported session's
 // replies as the import did, so it takes the same gateway.
 const analysis = startAnalysisLoop(db, app.log, { pricer: validator })
 
-// GitHub's PRs into the PR record (docs/artifacts.md §4). It mints tokens from
+// GitHub's PRs into the PR record (docs/internal/artifacts.md §4). It mints tokens from
 // each organization's sealed App key, so it needs the key to run at all.
 const githubPoll = configKey ? startGithubPoll(db, configKey, githubClient(), app.log) : null
 // Jira's tickets into their artifacts (§7), with each organization's sealed token.
 const jiraPoll = configKey ? startJiraPoll(db, configKey, app.log) : null
-// Closed Jira bugs, traced to the PRs whose lines their fixes removed (docs/metrics.md §6): Jira's token and a GitHub
+// Closed Jira bugs, traced to the PRs whose lines their fixes removed (docs/internal/metrics.md §6): Jira's token and a GitHub
 // App token, both sealed, and the Defect tracking key for organizations that turned on defect origin tracking.
 const defects = configKey
   ? startDefectLoop(db, configKey, app.log, {

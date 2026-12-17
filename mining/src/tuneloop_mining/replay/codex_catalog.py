@@ -1,4 +1,4 @@
-"""Codex's model catalog for a replay's candidate (docs/task-replay.md §5.2), written in the sandbox before each run:
+"""Codex's model catalog for a replay's candidate (docs/internal/task-replay.md §5.2), written in the sandbox before each run:
 
     python3 codex_catalog.py <candidate.json> <models.json>
 

@@ -279,7 +279,7 @@ pub struct Tokens {
 }
 
 /// Look up a price for a model named alone, with no provider: what a
-/// harness's transcript records (docs/local-session-import.md, piece 4).
+/// harness's transcript records (docs/internal/local-session-import.md, piece 4).
 ///
 /// A Bedrock id names its vendor, so it is priced as [`price_for`] prices it.
 /// Otherwise a leading `provider/` is dropped, and every list is searched by
@@ -368,7 +368,7 @@ pub fn cost_of(
 }
 
 /// `Cost::table_version` for a figure the upstream reported itself: a custom
-/// provider's gateway says what the request cost (docs/custom-providers.md),
+/// provider's gateway says what the request cost (docs/internal/custom-providers.md),
 /// and no table here can recompute it.
 pub const REPORTED: &str = "reported";
 
@@ -426,7 +426,7 @@ mod tests {
     use super::*;
 
     /// A transcript names its model alone, with no provider beside it
-    /// (docs/local-session-import.md, piece 4): priced where every list that
+    /// (docs/internal/local-session-import.md, piece 4): priced where every list that
     /// names it agrees on every rate, and not where two hosts differ.
     #[test]
     fn a_model_named_without_its_provider_is_priced_where_every_list_naming_it_agrees() {

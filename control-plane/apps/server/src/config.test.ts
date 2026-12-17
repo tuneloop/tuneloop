@@ -1,6 +1,6 @@
 /**
  * Boot configuration: the sandbox providers a deployment offers
- * (`SANDBOX_PROVIDERS`, docs/session-analytics.md, E5 "Setup").
+ * (`SANDBOX_PROVIDERS`, docs/internal/session-analytics.md, E5 "Setup").
  *
  * Modal is not the deployment's to offer: it needs only an organization's own
  * token, so it is offered everywhere, on top of whatever this lists.

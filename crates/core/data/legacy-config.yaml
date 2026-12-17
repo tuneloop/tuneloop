@@ -63,7 +63,7 @@ classifier:
 # names `tuneloop-auto` gets one chosen from the lists below: the narrowest
 # rule that matches the turn names an ordered list of models, `default` takes
 # everything no rule decides, and a move between models is an escalation or a
-# downgrade by their output prices (docs/tierless-routing.md).
+# downgrade by their output prices (docs/internal/tierless-routing.md).
 #
 # `tuneloop-auto` is not a provider model and must not become one. It is
 # intercepted before the registry is asked, and appears in `GET /v1/models`
@@ -237,7 +237,7 @@ providers:
         # everywhere for the reason the flags above are: absent is permissive,
         # so Sonnet, Opus and Fable stay silent and unbounded. A session past
         # this routed to t1 is a guaranteed upstream 400, and the router now
-        # escalates out of the tier instead -- see `docs/context-windows.md`.
+        # escalates out of the tier instead -- see `docs/internal/context-windows.md`.
         #
         # This number does a second job, and it is the reason not to write a
         # separate `context_1m: false` next to it. A window under 1M also means
@@ -542,7 +542,7 @@ providers:
         upstream_id: kimi-k2.6
       # MiMo -- streams chain-of-thought as inline <think> tags rather than
       # reasoning_content, so its reasoning shows up as visible text until the
-      # splitter in docs/chat-completions-adapter.md §4 exists.
+      # splitter in docs/internal/chat-completions-adapter.md §4 exists.
       - id: opencode-go-mimo-v2.5-pro
         upstream_id: mimo-v2.5-pro
       - id: opencode-go-mimo-v2.5

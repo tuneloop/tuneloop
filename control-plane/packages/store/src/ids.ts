@@ -37,12 +37,12 @@ export function newInviteId(): string {
   return `inv_${token32(16)}`
 }
 
-/** A team (docs/metrics.md §2). Never `none`, the team picker's No team. */
+/** A team (docs/internal/metrics.md §2). Never `none`, the team picker's No team. */
 export function newTeamId(): string {
   return `team_${token32(16)}`
 }
 
-/** A study (docs/studies.md). */
+/** A study (docs/internal/studies.md). */
 export function newStudyId(): string {
   return `std_${token32(16)}`
 }
@@ -53,7 +53,7 @@ export function newStudyConfigId(): string {
 }
 
 /**
- * A routing draft's id (docs/draft-routing-configs.md): 40 bits with no
+ * A routing draft's id (docs/internal/draft-routing-configs.md): 40 bits with no
  * prefix, since it is the tail of the model id the draft is served as,
  * `tuneloop-auto-x7k2m9qd`, and that is a name a person reads.
  */

@@ -1,7 +1,7 @@
 """The relay end to end on a real Docker daemon (`-m docker`): from a sandbox
 with no network at all, the harness's model call reaches a gateway only the
 worker can reach, and the hook's call reaches the cell's environment agent in
-the worker (docs/task-replay.md §5.1, §13)."""
+the worker (docs/internal/task-replay.md §5.1, §13)."""
 
 import json
 import os

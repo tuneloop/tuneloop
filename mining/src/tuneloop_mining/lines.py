@@ -1,4 +1,4 @@
-"""A changed line's identity, for content match (docs/artifacts.md §5–6).
+"""A changed line's identity, for content match (docs/internal/artifacts.md §5–6).
 
 Ported from enterprise's `packages/core/src/attribution/authored-lines.ts`:
 `normalizeLine`, `meaningful`, `lineHash` and `isGeneratedFile`. A session's

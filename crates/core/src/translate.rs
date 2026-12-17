@@ -2348,7 +2348,7 @@ impl ChatEncoder {
 ///   `reasoning` field is dropped on the way out. Anthropic therefore returns no
 ///   thinking blocks, and there is nothing to carry back. If that changes, the
 ///   blocks would need wrapping so Codex can replay them — see the notes on
-///   `encrypted_content` in `docs/litellm-notes.md`.
+///   `encrypted_content` in `docs/internal/litellm-notes.md`.
 ///
 /// And, as for [`ChatEncoder`], **an error inside the stream fails the
 /// response**: Anthropic's `error` event, or a chat `error` chunk or finish
@@ -7975,7 +7975,7 @@ pub fn anthropic_to_chat_completions(
                         },
                         // Carried, not dropped: a provider in thinking mode can
                         // refuse a turn whose history omits the reasoning it
-                        // produced. See docs/chat-completions-adapter.md.
+                        // produced. See docs/internal/chat-completions-adapter.md.
                         Some("thinking") => {
                             if let Some(signature) = block
                                 .get("signature")

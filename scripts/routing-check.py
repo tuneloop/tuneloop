@@ -42,7 +42,7 @@ that does."* Three models are reached here, by three different routes:
   harness thread   -> opus    no rule matches, and the default is the safe list
 
 Rank is each model's output price, which `router publish` writes into the
-snapshot (docs/tierless-routing.md): haiku, sonnet and opus in that order.
+snapshot (docs/internal/tierless-routing.md): haiku, sonnet and opus in that order.
 
 The arithmetic is checked on **one pair of asks that differ only in what the
 classifier called them**, which is what makes the EV branch observable rather

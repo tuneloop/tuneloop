@@ -1,4 +1,4 @@
-"""The simulated user (docs/task-replay.md §5.4): what the developer says next,
+"""The simulated user (docs/internal/task-replay.md §5.4): what the developer says next,
 from their own later messages, after each time the candidate stops. Enterprise's
 `simulator.py`, ported: the original session is rendered from our session
 document, cut by request id, and the re-run from the candidate's own session,

@@ -91,7 +91,7 @@ create index if not exists org_routing_rules_org on org_routing_rules (org_id, p
 -- edits one thing.
 --
 -- **One JSONB document rather than a mirror of the four tables above**, which
--- is where this departs from the sketch in `docs/control-plane.md`. The reason
+-- is where this departs from the sketch in `docs/internal/control-plane.md`. The reason
 -- is that the template is never edited through the UI and cannot be validated
 -- on its own -- it names models (`claude-haiku-4-5`) that only an
 -- organization's own providers can serve, so there is no document to check it

@@ -63,7 +63,7 @@ def test_a_prep_handed_back_to_wait_is_looked_at_again_after_a_pause(monkeypatch
 
 
 def test_a_merged_pr_is_attributed_beside_the_studies_claims_with_no_mining_model(monkeypatch):
-    """Content match (docs/artifacts.md §6) asks no model and starts no sandbox, so it runs with no gateway: each PR
+    """Content match (docs/internal/artifacts.md §6) asks no model and starts no sandbox, so it runs with no gateway: each PR
     claimed is attributed against its organization's mirrors, with the token git fetches with, and the loop pauses
     once there is none to claim."""
     jobs = iter([SimpleNamespace(org_id="o1"), None])

@@ -5,7 +5,7 @@
  * The shape is enterprise's cross-user-cost.test.ts (apps/server/src/routes):
  * X built PR #1 for $30 and Y reviewed it for $20. Enterprise shows every
  * viewer the combined $50. Here an owner or an admin does, and each member
- * their own sessions' share (docs/artifacts.md §2): X $30, Y $20. And nobody
+ * their own sessions' share (docs/internal/artifacts.md §2): X $30, Y $20. And nobody
  * in another organization sees any of it, though its rows use the same ids.
  *
  * The numbers themselves are pinned in the store's artifacts.test.ts; these
@@ -163,7 +163,7 @@ afterAll(async () => {
 })
 
 const costs = (rows: Row[]) => Object.fromEntries(rows.map((r) => [r.id, r.costUsd]))
-/** Under a scope: each row's whole cost and the scope's share of it (docs/metrics.md §3). */
+/** Under a scope: each row's whole cost and the scope's share of it (docs/internal/metrics.md §3). */
 const shares = (rows: Row[]) => Object.fromEntries(rows.map((r) => [r.id, [r.costUsd, r.shareUsd]]))
 
 describe('the PRs view', () => {

@@ -1,6 +1,6 @@
 /**
  * Benchmarks → Sandbox: how the organization's sandboxes run, for
- * replaying studied sessions (docs/session-analytics.md, E5 "Setup").
+ * replaying studied sessions (docs/internal/session-analytics.md, E5 "Setup").
  *
  * - `GET /api/sandbox`: what can be picked (the deployment's providers, then
  *   Modal, and the models mining may ask), the image sandboxes start from when
@@ -18,7 +18,7 @@
  *   the store). Every save clears the mining service's last check, so it
  *   checks again.
  * - `DELETE /api/sandbox`: forget it, and revoke its Mining key.
- * - `GET /api/sandbox/recipe`: the organization's sandbox recipe (docs/sandbox-images.md, AL-283): the version
+ * - `GET /api/sandbox/recipe`: the organization's sandbox recipe (docs/internal/sandbox-images.md, AL-283): the version
  *   sessions use, the latest, the history, and what the recipe agent is doing. `POST /api/sandbox/recipe`: save
  *   an edit of the Dockerfile and scripts, a new version queued to build. `POST /api/sandbox/recipe/again`: ask
  *   the agent to write it again (`recipe.ts` in the store).

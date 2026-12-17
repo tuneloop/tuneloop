@@ -1,5 +1,5 @@
 /**
- * Reading a Jira issue payload into a ticket's facts (docs/artifacts.md §7).
+ * Reading a Jira issue payload into a ticket's facts (docs/internal/artifacts.md §7).
  *
  * Ported from enterprise's `packages/core/src/processors/jira-ticket.ts`: the
  * part of it the REST client reads through. `parseJiraIssue` and everything it

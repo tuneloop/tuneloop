@@ -1,5 +1,5 @@
 -- Task mining's datasets and the candidate tasks they are mined from
--- (docs/session-analytics.md, E7).
+-- (docs/internal/session-analytics.md, E7).
 --
 -- Gateway ledger, as `sessions` is, because Rust writes them: `router mine`
 -- labels a dataset's sessions with the organization's own classifier and

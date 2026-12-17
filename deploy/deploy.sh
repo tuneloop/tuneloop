@@ -11,7 +11,7 @@
 #     tag, so a `docker push` retry ships stale code under that tag
 #   - a migration that does not run leaves the writer inserting against columns
 #     that do not exist, and every insert fails one at a time in a log nobody
-#     is reading (this is the 004 failure; see docs/v0-plan.md §1a)
+#     is reading (this is the 004 failure; see docs/internal/v0-plan.md §1a)
 #
 # Three images are built and rolled: the gateway (Rust), and the mining service
 # (Python) and the control plane (Node), each with the gateway image's `router`

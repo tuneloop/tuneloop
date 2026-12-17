@@ -1,4 +1,4 @@
--- Studies (docs/studies.md): a routing rule with candidate models, expanded
+-- Studies (docs/internal/studies.md): a routing rule with candidate models, expanded
 -- into routing drafts, run over whole sessions the rule touches.
 --
 -- Gateway ledger, as datasets and replay runs are: the control plane creates

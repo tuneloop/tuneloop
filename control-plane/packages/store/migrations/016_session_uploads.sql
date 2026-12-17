@@ -1,4 +1,4 @@
--- Transcripts uploaded from a developer's machine (docs/local-session-import.md, piece 4).
+-- Transcripts uploaded from a developer's machine (docs/internal/local-session-import.md, piece 4).
 --
 -- Each upload is one session's files as the client bundled them, kept as it
 -- arrived, so a change to the import can parse every upload again. The parse

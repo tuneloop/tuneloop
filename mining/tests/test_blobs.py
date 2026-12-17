@@ -30,7 +30,7 @@ def test_an_s3_key_has_the_gateways_prefix_and_fan_out():
 
 
 def test_a_blob_is_saved_to_a_file_as_a_stream(tmp_path):
-    """A repo's bundle can be bigger than a worker should hold at once (docs/local-session-import.md, piece 6)."""
+    """A repo's bundle can be bigger than a worker should hold at once (docs/internal/local-session-import.md, piece 6)."""
     blobs = LocalBlobs(tmp_path / "blobs")
     body = bytes(range(256)) * 40_000
     ref = blobs.put(body)

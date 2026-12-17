@@ -1,5 +1,5 @@
 /**
- * The defect trace (docs/metrics.md §6): one closed Jira Bug in, one
+ * The defect trace (docs/internal/metrics.md §6): one closed Jira Bug in, one
  * `defects` row out. Enterprise's apps/worker/src/defect-trace.ts, ported:
  *
  * 1. The ticket's facts, from Jira or else its artifact row. Not a bug, or
@@ -446,7 +446,7 @@ const FIX_AFTER_CLOSE_MS = 60 * 60 * 1000
 
 /**
  * The fix that closed the ticket: the strongest tier, then the last merge by
- * the close, else the first one just after it. The tiers are docs/metrics.md
+ * the close, else the first one just after it. The tiers are docs/internal/metrics.md
  * §6's: the key in a branch or title, a session that worked on both, a PR the
  * ticket's text names. Enterprise ranked a named PR with the key, so a later
  * mention beat the PR carrying the key; and it took the newest merge, so a

@@ -1,5 +1,5 @@
 /**
- * Routing drafts (docs/draft-routing-configs.md): a routing block served
+ * Routing drafts (docs/internal/draft-routing-configs.md): a routing block served
  * beside an organization's published configuration on its Mining key, for a
  * study to run sessions under. Rows live in the gateway's `routing_drafts`
  * (repo-root migrations/047_routing_drafts.sql). The gateway serves them, the

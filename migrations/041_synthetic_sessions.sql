@@ -1,6 +1,6 @@
 -- Sessions that aren't developer work.
 --
--- docs/synthetic-traffic.md. A client marks such traffic with
+-- docs/internal/synthetic-traffic.md. A client marks such traffic with
 -- `x-tuneloop-synthetic: <reason>` (a replay, an eval, the mining model's own
 -- calls), and the capture writer copies the reason onto the session the first
 -- time one of its requests carries it. A later request without the header

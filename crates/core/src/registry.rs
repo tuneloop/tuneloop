@@ -11,7 +11,7 @@
 //!
 //! ## Two shapes of snapshot
 //!
-//! A snapshot compiled from typed providers (`docs/provider-types-and-catalog.md`)
+//! A snapshot compiled from typed providers (`docs/internal/provider-types-and-catalog.md`)
 //! carries an `aliases:` section, and that is what selects the **namespaced**
 //! registry: every model is `<provider>/<model>`, a bare name reaches one only
 //! through an alias, and there are no globs. A snapshot without one was written
@@ -81,7 +81,7 @@ pub enum ResolveError {
     UnknownAliasOption { alias: String, option: String },
 }
 
-/// What a custom provider adds to a request (docs/custom-providers.md).
+/// What a custom provider adds to a request (docs/internal/custom-providers.md).
 /// Empty on every catalog type.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CustomTraits {
@@ -1359,7 +1359,7 @@ providers:
         assert!(matches!(via_bedrock.credential, Credential::Aws { .. }));
     }
 
-    /// §2 of `docs/provider-types-and-catalog.md`: one host, several wires.
+    /// §2 of `docs/internal/provider-types-and-catalog.md`: one host, several wires.
     /// OpenCode Go serves GLM over chat completions and DeepSeek over Messages
     /// from one base URL and one key, so the wire is the model's and the
     /// provider's is only the default for models that name none.

@@ -1,4 +1,4 @@
-//! Where a custom provider's gateway may be (docs/custom-providers.md,
+//! Where a custom provider's gateway may be (docs/internal/custom-providers.md,
 //! "Network reach"): the one rule, for every client that sends to one.
 //!
 //! The gateway's request path and its classifier, and the CLI's offline
@@ -9,7 +9,7 @@
 
 use std::net::{IpAddr, Ipv4Addr};
 
-/// Where a custom provider's gateway may be (docs/custom-providers.md,
+/// Where a custom provider's gateway may be (docs/internal/custom-providers.md,
 /// "Network reach").
 ///
 /// A custom `base_url` is any address its author wrote, so on a hosted

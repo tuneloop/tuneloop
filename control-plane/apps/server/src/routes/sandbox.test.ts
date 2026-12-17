@@ -1,5 +1,5 @@
 /**
- * How an organization's sandboxes run (docs/session-analytics.md, E5 "Setup"):
+ * How an organization's sandboxes run (docs/internal/session-analytics.md, E5 "Setup"):
  * picked on the Benchmarks tab, kept in the gateway's `org_sandbox`.
  *
  * Two deployments: one offering Kubernetes and Docker, and a bare one offering

@@ -1,5 +1,5 @@
 /**
- * The GitHub poll (docs/artifacts.md §4), against a fake GitHub: what it reads,
+ * The GitHub poll (docs/internal/artifacts.md §4), against a fake GitHub: what it reads,
  * how far back, what it writes, and what it leaves alone. The monotone upsert
  * and the ticket choice have their own tests (`pull-requests.test.ts`); what is
  * checked here is the poll's own paging, claiming, details and errors.

@@ -1,4 +1,4 @@
--- A sandbox image per repo (docs/sandbox-images.md, AL-289), in place of 065's
+-- A sandbox image per repo (docs/internal/sandbox-images.md, AL-289), in place of 065's
 -- one image per organization. A study's first step: once its sessions are
 -- picked, the recipe agent writes for each of their repos that has no recipe
 -- yet, each version is built, and the sessions' preps wait for it. A repo's

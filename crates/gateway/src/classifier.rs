@@ -54,7 +54,7 @@ use futures_util::future::{BoxFuture, FutureExt, Shared};
 use std::sync::Arc;
 use tuneloop_core::recheck::Recheck;
 
-/// How long a re-run may take (docs/classifier-not-enough-data.md §3).
+/// How long a re-run may take (docs/internal/classifier-not-enough-data.md §3).
 ///
 /// Not the request path's `timeout_ms`, which is a promise to a developer
 /// waiting for a first token. A re-run waits on nobody: the continuation it

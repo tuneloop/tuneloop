@@ -1,4 +1,4 @@
-# The mining service (`mining/`, docs/studies.md): each study's sessions
+# The mining service (`mining/`, docs/internal/studies.md): each study's sessions
 # labelled with the organization's own classifier (`router labels`, which
 # reads request bodies from the blob store and asks the classifier on its
 # sealed credential) and routed by its drafts; then each kept session

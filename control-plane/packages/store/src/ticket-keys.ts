@@ -1,6 +1,6 @@
 /**
  * Jira issue keys in free text: a PR's title, branch or commit messages, and a
- * session's own commit messages (docs/artifacts.md §3, §7).
+ * session's own commit messages (docs/internal/artifacts.md §3, §7).
  *
  * Ported from enterprise's `packages/core/src/processors/jira-ticket.ts`
  * (`ISSUE_KEY`, `ISSUE_KEY_SCAN`, `LOOKALIKE_PROJECTS`, `ticketId`,

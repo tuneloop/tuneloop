@@ -1,5 +1,5 @@
 /**
- * The gateway's blob store, read by digest (docs/studies.md): a session
+ * The gateway's blob store, read by digest (docs/internal/studies.md): a session
  * reference's patches and a study run's outputs, which mining stores there
  * and the Benchmarks pages show.
  *

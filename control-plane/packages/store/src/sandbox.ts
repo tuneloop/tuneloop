@@ -1,6 +1,6 @@
 /**
  * How an organization's sandboxes run, for replaying studied sessions
- * (docs/session-analytics.md, E5 "Setup"). One row per organization in the
+ * (docs/internal/session-analytics.md, E5 "Setup"). One row per organization in the
  * gateway's `org_sandbox` (repo-root migrations/033_snapshots.sql): written
  * here from the Benchmarks tab, read by the mining service (`mining/`), which
  * also records whether the provider answered (`checked_at`, `check_error`).

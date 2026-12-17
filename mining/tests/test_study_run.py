@@ -1,4 +1,4 @@
-"""A study's session run (docs/studies.md, "From a kept session to its
+"""A study's session run (docs/internal/studies.md, "From a kept session to its
 runs"): the cell, run on a session's prep instead of a frozen task. Harness
 layer on the session snapshot, the whole session driven by the simulated user,
 the verifier phase, and no task grader. Real Postgres; a scripted sandbox,

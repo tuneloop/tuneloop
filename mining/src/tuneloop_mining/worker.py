@@ -1,5 +1,5 @@
 """The mining worker: `python -m tuneloop_mining snapshot`. Its claims are
-the studies' (docs/studies.md), each pass in turn:
+the studies' (docs/internal/studies.md), each pass in turn:
 
   setups    each sandbox setup saved since it last looked: does the provider
             answer, and does the mining model answer on its key
@@ -10,17 +10,17 @@ the studies' (docs/studies.md), each pass in turn:
             snapshot, made once against the organization's mirrors, kept from
             its GitHub App (`GitHub`), whose installation token git carries for
             the contents it fetches, and from the repos its developers
-            imported (docs/local-session-import.md, piece 6); what its calls
+            imported (docs/internal/local-session-import.md, piece 6); what its calls
             reached outside (`outside.py`); `draft.draft` over its whole main
             thread; its
             reference, replayed from the snapshot; and its decision list
   title     a kept session titled (`title_one`), for every page that shows it
   reference any recent session's reference (`reference_one`, `references.py`): its
             session snapshot and its replay alone, on sandbox capacity no
-            study waits for, which content match reads (docs/artifacts.md §5)
+            study waits for, which content match reads (docs/internal/artifacts.md §5)
 
 Beside them, and needing neither a sandbox nor the mining model, a merged PR's attribution
-(`pr_attribution.attribute_one`, docs/artifacts.md §6): its lines, read from the organization's mirror, matched to
+(`pr_attribution.attribute_one`, docs/internal/artifacts.md §6): its lines, read from the organization's mirror, matched to
 the references of its committers' sessions.
 
 A prep waiting on another worker's session snapshot is handed back without
@@ -400,7 +400,7 @@ def reference_one(
     key: ConfigKey | None,
     provider_of=provider_for_setup,
 ) -> str:
-    """A session's reference for content match (docs/artifacts.md §5): its session snapshot, made or shared as a
+    """A session's reference for content match (docs/internal/artifacts.md §5): its session snapshot, made or shared as a
     study's prep makes it, then the replay of its whole main thread (`make_reference`), and nothing else of a prep,
     so no mining model is asked. A session that can't have one is skipped, saying why: its organization has no
     sandbox setup, none of its calls can change a file, it has no turns, or no mirrored repo holds its start. A
@@ -615,7 +615,7 @@ def _prep(conn, job, settings, github, blobs, key, provider_of, model_of, steps:
         study_prep.attachments(doc, sandbox, host, body_of, blobs)
         study_prep.instructions(sandbox, host, body_of, blobs)
         steps.step("reference")
-        # The session's own reference when one is current (docs/artifacts.md §5); else made here, and kept as the
+        # The session's own reference when one is current (docs/internal/artifacts.md §5); else made here, and kept as the
         # session's, so it isn't replayed again for content match.
         reference = references.current(conn, job.org_id, job.session_id)
         if reference is None:
@@ -745,7 +745,7 @@ def run(
         conn = db.connect(settings.database_url)
         while True:
             check_setups(conn, key, settings)
-            # Studies (docs/studies.md): sessions picked, then each kept one prepped for its runs and titled.
+            # Studies (docs/internal/studies.md): sessions picked, then each kept one prepped for its runs and titled.
             st = study_db.claim_study(conn)
             if st is not None:
                 resolve, count = start_resolver(conn, github, settings), turn_counter(conn)
@@ -760,7 +760,7 @@ def run(
             titling = study_db.claim_title(conn) if settings.gateway_url else None
             if titling is not None:
                 print(title_one(conn, titling, settings, key), flush=True)
-            # Content match and references (docs/artifacts.md §5–6) are beside a study's work, never in its way:
+            # Content match and references (docs/internal/artifacts.md §5–6) are beside a study's work, never in its way:
             # one that fails (a column the control plane's migrations haven't added yet, as when mining rolls
             # before them) is said and the loop goes on, where it would end the thread and, with every thread,
             # the service.

@@ -1,5 +1,5 @@
 /**
- * Secondary onboarding branch: Point coding agents at the Gateway (`docs/onboarding.md` §3.7).
+ * Secondary onboarding branch: Point coding agents at the Gateway (`docs/internal/onboarding.md` §3.7).
  *
  * Step B1 (`step === 1`): Connect providers (including pass-through subscriptions
  * like Claude Pro/Max and ChatGPT Plus) and auto-publish the gateway config.

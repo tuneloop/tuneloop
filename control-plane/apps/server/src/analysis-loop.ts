@@ -1,5 +1,5 @@
 /**
- * The analysis loop (docs/artifacts.md §3): each rebuilt session's usage rows,
+ * The analysis loop (docs/internal/artifacts.md §3): each rebuilt session's usage rows,
  * blocks and links from tool calls, written to the gateway ledger's tables
  * (migration 071) for the Artifacts tab's cost queries.
  *

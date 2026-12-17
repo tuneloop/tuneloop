@@ -1,5 +1,5 @@
 /**
- * The idle pass (docs/artifacts.md §13): enterprise's LLM layers, run on each
+ * The idle pass (docs/internal/artifacts.md §13): enterprise's LLM layers, run on each
  * session once it has been idle 30 minutes, beside the analysis loop, for the
  * organizations that turned enrichment on (Settings → Analysis).
  *

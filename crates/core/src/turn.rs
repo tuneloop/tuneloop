@@ -109,7 +109,7 @@ impl Turn {
     /// routing decision, apply it to this one API call, then discard it*, so
     /// every continuation of that subagent found no pin and fell back to the
     /// default tier. Coherent for a harness prompt, which genuinely is one
-    /// call. Not coherent for a lineage several calls long, and docs/v0-plan.md
+    /// call. Not coherent for a lineage several calls long, and docs/internal/v0-plan.md
     /// puts subagents at 47% of captured bytes.
     pub fn pins(self) -> bool {
         matches!(self, Turn::User | Turn::Subagent)

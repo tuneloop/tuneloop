@@ -1,5 +1,5 @@
 -- A study's configs stand alone, its entries plus Everything else, so the base
--- routing is only ever what a current-routing baseline runs (docs/studies.md,
+-- routing is only ever what a current-routing baseline runs (docs/internal/studies.md,
 -- "Drafts"). A study with a one-model baseline has none, and writes no draft
 -- for it: picking compares its candidates with the one model.
 alter table studies alter column base_draft_id drop not null;

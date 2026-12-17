@@ -1,4 +1,4 @@
-"""What the pipeline asks of a sandbox provider (docs/session-analytics.md, E5).
+"""What the pipeline asks of a sandbox provider (docs/internal/session-analytics.md, E5).
 
 A provider starts sandboxes from an image reference and snapshots one into a
 new reference. References are the provider's own and opaque to everyone else:
@@ -20,7 +20,7 @@ true makes a session's snapshot as a build rather than in a sandbox it then
 snapshots (`image.session_snapshot`; Docker's BuildKit, AL-285). Commands run through `bash -c`. `stream` holds a
 command open, its stdin and stdout piped to the caller, over the provider's
 own exec channel, so it works in a sandbox with no network: that is how a
-replay cell's model calls reach the worker (docs/task-replay.md §5.1).
+replay cell's model calls reach the worker (docs/internal/task-replay.md §5.1).
 """
 
 from __future__ import annotations

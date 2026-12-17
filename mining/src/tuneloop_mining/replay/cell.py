@@ -1,4 +1,4 @@
-"""One cell (docs/task-replay.md §5): a study's session run (`study/run.py`), its session's prep run by one
+"""One cell (docs/internal/task-replay.md §5): a study's session run (`study/run.py`), its session's prep run by one
 model in one harness, in a sandbox started from the session's snapshot with the harness image mounted. Enterprise's
 `eval/taskreplay/replay/cell.py` `run`, ported:
 
@@ -113,8 +113,8 @@ class RunLimits:
     tests: bool = True
 
 
-# A study's session run (docs/studies.md) sends every user turn of the session. Generous on purpose: no session is
-# dropped for its length (docs/studies.md, decisions). Graded by the session grader its run passes
+# A study's session run (docs/internal/studies.md) sends every user turn of the session. Generous on purpose: no session is
+# dropped for its length (docs/internal/studies.md, decisions). Graded by the session grader its run passes
 # (`study/grade.py`). No tests for now (AL-277): a cold build of the suite twice in setup and twice more after the
 # candidate cost most of a run on a laptop; the gates that read them are off with them (`score.SESSION_GATES`).
 SESSION_LIMITS = RunLimits(None, 2 * 3600, 24 * 3600, grade=True, tests=False)
@@ -198,7 +198,7 @@ class Outcome:
 
 
 class Progress:
-    """What a running study run's pages show of it (docs/studies.md, "A run's progress"; AL-268): its phase (setup,
+    """What a running study run's pages show of it (docs/internal/studies.md, "A run's progress"; AL-268): its phase (setup,
     agent, simulator, verifier, grader) with what the phase says of itself (its agent run and the session's user
     message it is on), the model calls the relay passed on in the phase's part and when the latest of any came, and
     the environment's answers. `write` takes each snapshot, at once on every phase and then every `PROGRESS_S` while
@@ -465,7 +465,7 @@ def _replay(
     progress = progress or Progress()
     home, cwd = task.home, task.sandbox.get("cwd") or task.home or "/"
     dev_home = home_of(cwd)
-    # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/task-replay.md §5.2)
+    # files the recordings read that the sandbox lacks: there, empty, before anything runs (docs/internal/task-replay.md §5.2)
     placeholders = stand_ins.make(sb, task, ctx.blobs.get, dev_home)
 
     # What a task's cells share, made by its first. A run with no tests neither reads nor keeps it: kept with none, it

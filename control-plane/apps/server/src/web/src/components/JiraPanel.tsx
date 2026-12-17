@@ -1,6 +1,6 @@
 /**
  * Settings → Integrations → Jira: the organization's Jira Cloud site
- * (`docs/artifacts.md` §7).
+ * (`docs/internal/artifacts.md` §7).
  *
  * Uses `<SecretInput>` + `NO_AUTOFILL_PROPS` so browser password managers do
  * not treat Jira service-account credentials as the user's Tuneloop login.

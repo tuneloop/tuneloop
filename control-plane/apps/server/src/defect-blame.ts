@@ -1,5 +1,5 @@
 /**
- * Blame evidence for defect-origin tracing (docs/metrics.md §6): enterprise's
+ * Blame evidence for defect-origin tracing (docs/internal/metrics.md §6): enterprise's
  * apps/worker/src/defect-blame.ts, ported. One change: the fix's merge commit
  * comes from GraphQL's `mergeCommit`, since REST API version 2026-03-10 no
  * longer returns `merge_commit_sha` (migrations/072_pr_base_sha.sql).

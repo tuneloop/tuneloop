@@ -37,11 +37,11 @@ const TABS = [
   // Providers, Signals, Routing and Versions, the bar that publishes them, Keys and Usage.
   { path: '/gateway', label: 'Gateway' },
   { path: '/sessions', label: 'Sessions' },
-  // The PRs and tickets sessions worked on, and what each cost (docs/artifacts.md §8).
+  // The PRs and tickets sessions worked on, and what each cost (docs/internal/artifacts.md §8).
   { path: '/artifacts', label: 'Artifacts' },
-  // Cost per shipped artifact first, read one team at a time (docs/metrics.md).
+  // Cost per shipped artifact first, read one team at a time (docs/internal/metrics.md).
   { path: '/metrics', label: 'Metrics' },
-  // Studies (docs/studies.md): candidate models and routing rules replayed over coding sessions.
+  // Studies (docs/internal/studies.md): candidate models and routing rules replayed over coding sessions.
   { path: '/benchmarks', label: 'Benchmarks' },
   { path: '/settings', label: 'Settings' },
 ]

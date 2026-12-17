@@ -1,5 +1,5 @@
 -- An organization's GitHub App, for the repo mirror task mining reads git
--- history from (docs/session-analytics.md, E4: the App and a repo mirror).
+-- history from (docs/internal/session-analytics.md, E4: the App and a repo mirror).
 --
 -- Gateway ledger, as `api_keys` is: the control plane writes it, through
 -- GitHub's manifest flow in Settings, and `router mine` reads it. Neither

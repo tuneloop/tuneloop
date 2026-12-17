@@ -1,4 +1,4 @@
--- The irreversible half of docs/signals.md §9, deliberately a migration of its
+-- The irreversible half of docs/internal/signals.md §9, deliberately a migration of its
 -- own and a deploy of its own.
 --
 -- Run only after 023 has been live and the distribution over `signals` has

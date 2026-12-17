@@ -19,7 +19,7 @@
  *   organization comes from the session, so a route that cannot be told which
  *   organization to act on cannot be told the wrong one.
  * - **Every key belongs to a user**, and that is how a request through the
- *   gateway is attributed to a person (docs/session-analytics.md, E0). Anyone
+ *   gateway is attributed to a person (docs/internal/session-analytics.md, E0). Anyone
  *   mints their own, scoped to the authenticated creator. A holder revokes
  *   their own keys; an owner or admin may revoke anyone's in the organization.
  *

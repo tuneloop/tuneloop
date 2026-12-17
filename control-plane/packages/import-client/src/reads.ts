@@ -1,5 +1,5 @@
 /**
- * The paths a session's tool calls named, for the other repos it used (docs/local-session-import.md, piece 6): a
+ * The paths a session's tool calls named, for the other repos it used (docs/internal/local-session-import.md, piece 6): a
  * repo it read to port from, ran the scripts of, or changed, besides the one it ran in. The server checks each out
  * beside the session's own (mining's `start.others`), once its mirror holds it.
  *

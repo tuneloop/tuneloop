@@ -367,7 +367,7 @@ function AccountView() {
 }
 
 /**
- * The email or GitHub username your commits are made under (`docs/artifacts.md` §6).
+ * The email or GitHub username your commits are made under (`docs/internal/artifacts.md` §6).
  */
 function CommitIdentity({ signInEmail }: { signInEmail: string }) {
   const [savedValue, setSavedValue] = useState<string | null | undefined>(undefined)

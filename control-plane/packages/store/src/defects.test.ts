@@ -1,5 +1,5 @@
 /**
- * The defect store (docs/metrics.md §6): enterprise's defects.test.ts store
+ * The defect store (docs/internal/metrics.md §6): enterprise's defects.test.ts store
  * cases (fix-PR resolution, the blame ladder's session join, the row's round
  * trip), with an organization on every row, and this port's queue and sweep
  * claim.

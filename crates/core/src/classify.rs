@@ -1,7 +1,7 @@
 //! What kind of work a turn is asking for.
 //!
 //! Two fields, `task_type` and `predicted_complexity`, from one call —
-//! docs/v0-plan.md §4's "classify all three fields, route on one", one field
+//! docs/internal/v0-plan.md §4's "classify all three fields, route on one", one field
 //! short. `steering` is still not taken: unlike complexity it would reach
 //! *into* §3's algorithm rather than widening the config, because a turn that
 //! corrects the agent is an escalation signal and escalation is `arbitrate`'s
@@ -60,7 +60,7 @@ pub struct Turn {
     /// **open** turn only, and empty on every turn before it.
     ///
     /// Not in `classify-turns.ts`, which labels a turn once from its ask. A
-    /// re-run on a continuation (docs/classifier-not-enough-data.md) exists
+    /// re-run on a continuation (docs/internal/classifier-not-enough-data.md) exists
     /// because the ask was a pointer -- "review PR 85" -- and what decides the
     /// labels is the thing the agent went and fetched. Without the results the
     /// re-run would see `gh pr diff 85` and never the diff.
@@ -113,7 +113,7 @@ impl Turn {
 
 /// How much of the open turn's tool output survives, in characters: about
 /// 12k tokens at four characters a token, the middle of the 8-16k range the
-/// design gives (docs/classifier-not-enough-data.md §2).
+/// design gives (docs/internal/classifier-not-enough-data.md §2).
 ///
 /// A starting point to measure against the classifier's latency on re-runs,
 /// which are off the request path: a re-run waits on nobody, but a slower one
@@ -874,7 +874,7 @@ fn truncate(text: &str, max: usize) -> String {
 /// which made the prompt a policy -- a core rule, an ordered decision
 /// procedure, task boundaries -- aimed at the two errors the shadow corpus
 /// shows: `coding:explore` absorbing anything interrogative (our largest coding
-/// bucket, 76% of it the harness's own activity caption, docs/v0-plan.md §1a),
+/// bucket, 76% of it the harness's own activity caption, docs/internal/v0-plan.md §1a),
 /// and agent-to-agent reports and continuation summaries read as work. Both
 /// fixes survive, split by whom they are about. "A question asked inside a task
 /// belongs to that task" and "machinery while a task is in flight belongs to
@@ -1789,7 +1789,7 @@ impl Endpoint {
         let auth = match (&resolved.credential, resolved.transport) {
             // A custom provider's key goes where its author said, and a custom
             // provider with none is a gateway that takes none -- as its
-            // requests go (docs/custom-providers.md).
+            // requests go (docs/internal/custom-providers.md).
             (Credential::ApiKey(key), _) if resolved.custom.auth_header.is_some() => Auth::Header {
                 name: resolved.custom.auth_header.clone().unwrap_or_default(),
                 key: key.clone(),
@@ -2453,7 +2453,7 @@ mod tests {
     /// tool loop after it. The re-run's rendering is for re-runs: on the
     /// request path it would add up to the whole output budget in front of a
     /// developer's first token, and change what an opener has always been
-    /// asked (docs/classifier-not-enough-data.md §2).
+    /// asked (docs/internal/classifier-not-enough-data.md §2).
     #[test]
     fn a_deciding_turn_is_read_as_asked() {
         let body = json!({ "messages": [

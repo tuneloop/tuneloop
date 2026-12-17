@@ -55,7 +55,7 @@ LINE_NO_DECISION="$MARK · no decision held"
 # Show a model's rank as its *position* among the distinct prices the
 # configuration names, cheapest first, out of how many there are: `1/3`.
 #
-# The gateway ranks by output prices frozen at publish (docs/tierless-routing.md)
+# The gateway ranks by output prices frozen at publish (docs/internal/tierless-routing.md)
 # and reports only where a model sits among them, so the colour is computed
 # against `of`: a configuration naming five prices must not have its dearest
 # painted as cheap.
@@ -142,7 +142,7 @@ for path in sys.argv[1:]:
 
 # Strip a trailing `[1m]` (any casing), the same convention `registry.rs`'s
 # `strip_1m_suffix` applies before matching. The gateway advertises both
-# `tuneloop-auto` and `tuneloop-auto[1m]` (`docs/context-windows.md`), and
+# `tuneloop-auto` and `tuneloop-auto[1m]` (`docs/internal/context-windows.md`), and
 # Claude Code picks either spelling into `model.id` on stdin here -- an exact
 # match against the bare id would treat the `[1m]` session as a named model
 # and never call the gateway at all.

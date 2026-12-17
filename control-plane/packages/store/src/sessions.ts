@@ -61,7 +61,7 @@ export interface SessionListItem {
   /** Whether a Benchmark study can replay this session (`RUNNABLE`). */
   runnable: boolean
   owner: SessionOwner | null
-  /** Why it isn't developer work, as its client declared (docs/synthetic-traffic.md); null when it is. */
+  /** Why it isn't developer work, as its client declared (docs/internal/synthetic-traffic.md); null when it is. */
   synthetic: string | null
 }
 
@@ -103,7 +103,7 @@ export interface SessionListOptions {
   teamId?: string
   /**
    * Only the sessions a viewer below admin may open: their own, and a team
-   * lead's team's (docs/metrics.md §2). Absent: no narrowing.
+   * lead's team's (docs/internal/metrics.md §2). Absent: no narrowing.
    */
   visibleTo?: SessionVisibility
   /** Filter by coding-agent harness (`claude-code`, `codex`, `opencode`, `pi`, `antigravity`). */
@@ -481,7 +481,7 @@ export async function sessionListMeta(
  * `linked` is true) to an artifact (or anything under it, with `subtree`) that
  * a viewer may not open, and what they spent on it -- the distinct usage rows
  * of those blocks. With what the viewer's own sessions spent, it adds up to the
- * Artifacts tab's cost column (docs/metrics.md §3), which leaves replays out,
+ * Artifacts tab's cost column (docs/internal/metrics.md §3), which leaves replays out,
  * so this does too. The caller checks the viewer's scope reaches the artifact
  * (`artifactInReach`).
  */

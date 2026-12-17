@@ -1,5 +1,5 @@
 /**
- * Custom providers' model lists (docs/custom-providers.md).
+ * Custom providers' model lists (docs/internal/custom-providers.md).
  *
  * **A preset fills fields, and the form does that.** The address, wires and
  * fixed headers a preset suggests live in the provider form, which writes them

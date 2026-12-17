@@ -1,4 +1,4 @@
-"""Picking a study's sessions (docs/studies.md, "Picking sessions").
+"""Picking a study's sessions (docs/internal/studies.md, "Picking sessions").
 
 A claimed study works a few sessions at a time:
 

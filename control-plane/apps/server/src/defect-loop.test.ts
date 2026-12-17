@@ -1,5 +1,5 @@
 /**
- * The defect sweep (docs/metrics.md §6): what each pass asks Jira, what it
+ * The defect sweep (docs/internal/metrics.md §6): what each pass asks Jira, what it
  * queues, that the trace drains the queue only with a GitHub token, and that
  * turning on defect origin tracking traces again, once, what blame alone traced.
  */

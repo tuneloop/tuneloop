@@ -1,5 +1,5 @@
 /**
- * The defect trace (docs/metrics.md §6): enterprise's defect-trace.test.ts,
+ * The defect trace (docs/internal/metrics.md §6): enterprise's defect-trace.test.ts,
  * the deterministic slice, against a real store with no Jira and no LLM:
  * ticket facts from the artifact row, the fix PR by key, the origin by the
  * blame ladder's gate, and the honest downgrades (untraced, unlinked,

@@ -50,7 +50,7 @@
 struct BedrockBeta {
     /// The name as the client asks for it, and — for now — as Bedrock knows it.
     ///
-    /// The two can differ: `docs/litellm-notes.md` records
+    /// The two can differ: `docs/internal/litellm-notes.md` records
     /// `advanced-tool-use-2025-11-20` being called `tool-search-tool-2025-10-19`
     /// on Bedrock and Vertex. Nothing here needs renaming yet, and the field to
     /// do it with is deliberately not invented until one does.

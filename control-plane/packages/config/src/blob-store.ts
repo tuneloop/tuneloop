@@ -1,5 +1,5 @@
 /**
- * Writing to the gateway's blob store from the control plane (docs/local-session-import.md, piece 6): a repo an
+ * Writing to the gateway's blob store from the control plane (docs/internal/local-session-import.md, piece 6): a repo an
  * import sends, as a git bundle, which the mining worker reads by its digest into the organization's mirror.
  *
  * **Into the store itself, not through the gateway** (`blobs.ts` reads through it): a bundle is the size of a repo's

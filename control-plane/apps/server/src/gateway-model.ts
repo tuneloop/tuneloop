@@ -1,6 +1,6 @@
 /**
  * The organization's analysis model, asked through the gateway, for the idle
- * pass's ticket call (docs/artifacts.md §13): mining's `llm.py` `structured`, as
+ * pass's ticket call (docs/internal/artifacts.md §13): mining's `llm.py` `structured`, as
  * much of it as one call needs.
  *
  * The model is the one picked under Settings → Analysis for the switch asking

@@ -14,7 +14,7 @@
 //! request and hides the difference. `grok-4.6`, `muse-spark-1.3`, `glm-5.3`
 //! and `mimo-v2.5-pro` report only what they read, on **both** wires — which is
 //! what ruled out keying the fix on [`Wire`]. See §4.9 of
-//! `docs/prefix-matching.md`.
+//! `docs/internal/prefix-matching.md`.
 //!
 //! Read it by chaining a session: what `LIVE` claims one turn is what `READ`
 //! should show on the next turn of the same model. `RECORDED` is the old rule,

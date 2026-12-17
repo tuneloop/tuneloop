@@ -1,5 +1,5 @@
 /**
- * The defect-origin investigation agent (docs/metrics.md §6): enterprise's
+ * The defect-origin investigation agent (docs/internal/metrics.md §6): enterprise's
  * apps/worker/src/defect-agent.ts, ported as it is, asking the organization's
  * analysis model through the gateway (Settings → Analysis).
  *

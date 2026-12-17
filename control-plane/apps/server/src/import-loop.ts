@@ -1,6 +1,6 @@
 /**
  * The parse loop: stored uploads (`session_uploads`) into the gateway's `sessions` and `session_blobs`
- * (docs/local-session-import.md, piece 4).
+ * (docs/internal/local-session-import.md, piece 4).
  *
  * In the control plane's process because the parsers are TypeScript. It claims uploads as `router sessions` claims
  * sessions, under a lease, so two control planes share the work and one that dies mid-parse hands its uploads on.

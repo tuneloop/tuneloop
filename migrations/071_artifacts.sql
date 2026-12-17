@@ -1,4 +1,4 @@
--- PRs, tickets and what they cost (docs/artifacts.md).
+-- PRs, tickets and what they cost (docs/internal/artifacts.md).
 --
 -- Enterprise's artifact, block and attribution tables
 -- (tuneloop-enterprise/packages/store/migrations 001, 014, 015, 016), with an
@@ -16,7 +16,7 @@
 -- rebuilt in place, and each writer replaces its own rows for a session.
 
 -- ---------------------------------------------------------------------------
--- The analysis loop (control plane, docs/artifacts.md §3)
+-- The analysis loop (control plane, docs/internal/artifacts.md §3)
 -- ---------------------------------------------------------------------------
 
 -- A session's analysis: beside `sessions`, as `session_titles` is, since the
@@ -165,7 +165,7 @@ create table if not exists block_artifacts (
 create index if not exists block_artifacts_artifact on block_artifacts (org_id, artifact_id);
 
 -- A PR's tickets: keys its title, head branch or commit messages name
--- (docs/artifacts.md §7). Any number per PR; the first version writes one.
+-- (docs/internal/artifacts.md §7). Any number per PR; the first version writes one.
 create table if not exists pr_ticket (
     org_id    text not null,
     pr_id     text not null,
@@ -213,7 +213,7 @@ select r.org_id, r.session_id, r.block_idx, pt.ticket_id, 'contributed', 'derive
  where r.n = 1;
 
 -- ---------------------------------------------------------------------------
--- GitHub: the PR record (control plane's poll, docs/artifacts.md §4)
+-- GitHub: the PR record (control plane's poll, docs/internal/artifacts.md §4)
 -- ---------------------------------------------------------------------------
 
 -- Enterprise's `pull_requests` (014), filled by polling rather than webhooks.
@@ -308,7 +308,7 @@ create table if not exists github_polls (
 );
 
 -- ---------------------------------------------------------------------------
--- Jira (control plane, docs/artifacts.md §7)
+-- Jira (control plane, docs/internal/artifacts.md §7)
 -- ---------------------------------------------------------------------------
 
 -- Enterprise's 404 cache (013): a key Jira doesn't know, checked again after
@@ -321,7 +321,7 @@ create table if not exists jira_missing_keys (
 );
 
 -- ---------------------------------------------------------------------------
--- References for every session (mining service, docs/artifacts.md §5)
+-- References for every session (mining service, docs/internal/artifacts.md §5)
 -- ---------------------------------------------------------------------------
 
 -- A session's reference, made by the reference-only prep. One row per
@@ -378,7 +378,7 @@ create index if not exists session_reference_lines_lookup
     on session_reference_lines (org_id, repo_owner, repo_name, path, line_hash, side);
 
 -- ---------------------------------------------------------------------------
--- Content match (mining service, docs/artifacts.md §6)
+-- Content match (mining service, docs/internal/artifacts.md §6)
 -- ---------------------------------------------------------------------------
 
 -- Enterprise's ledger (015): every attributable line of a merged PR, and

@@ -1,7 +1,7 @@
 """A cell end to end on a real Docker daemon (`-m docker`) and a real Postgres
 (TUNELOOP_TEST_DATABASE_URL): each real harness, from the harness image
 mounted into the cell's sandbox, runs as root with no network and reaches a stub
-gateway on the host through the relay (docs/task-replay.md §13), and Claude
+gateway on the host through the relay (docs/internal/task-replay.md §13), and Claude
 Code grades it. The stub answers as the Messages API or the Responses API
 streams, so nothing is spent; the simulated user and the environment agent are
 fakes. Slow: the harness image installs every harness from npm, and the base image runs

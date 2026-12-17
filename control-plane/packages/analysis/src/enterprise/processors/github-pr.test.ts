@@ -1,7 +1,7 @@
 /**
  * Enterprise's `packages/core/src/processors/github-pr.test.ts`, on our
  * document. Its `enrichPrArtifact` cases are not here: a PR's details come from
- * `pull_requests`, which the GitHub poll keeps (docs/artifacts.md §4), not from
+ * `pull_requests`, which the GitHub poll keeps (docs/internal/artifacts.md §4), not from
  * a call to GitHub while a session is analysed. The cases after "Ours" are ours.
  */
 import { describe, expect, it } from 'vitest'

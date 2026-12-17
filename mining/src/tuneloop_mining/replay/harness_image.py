@@ -1,4 +1,4 @@
-"""The harness image (docs/sandbox-images.md, AL-284): every harness a run can use, at the versions `harness.py`
+"""The harness image (docs/internal/sandbox-images.md, AL-284): every harness a run can use, at the versions `harness.py`
 pins, on a Node of its own, built from `harness.Dockerfile` once per organization, provider and bundle of
 versions, and mounted read-only into every sandbox that runs a harness (a study's runs, their grading and
 judging). Built when one of the organization's studies starts (`prebuild`, on the replay worker's thread of its

@@ -1,6 +1,6 @@
 /**
  * Sealing a provider's credential, and the three properties
- * `docs/control-plane.md` asks C2 to verify by name.
+ * `docs/internal/control-plane.md` asks C2 to verify by name.
  *
  * *Assert no API response contains plaintext or ciphertext* is the first test
  * below, and it is written as a sweep over every route that can answer with a

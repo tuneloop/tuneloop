@@ -52,7 +52,7 @@ pub struct Usage {
     /// *at all*, which is the difference between a zero that means "nothing was
     /// written" and a zero that means "we were not told". Only
     /// [`crate::cache::live_tokens`] reads it, and §4.9 of
-    /// `docs/prefix-matching.md` is why it has to exist.
+    /// `docs/internal/prefix-matching.md` is why it has to exist.
     #[serde(default)]
     pub reports_cache_writes: bool,
 }
@@ -209,7 +209,7 @@ pub fn summarize_anthropic_sse(raw: &[u8]) -> StreamSummary {
 }
 
 /// The cost a custom provider's gateway reported for this response, in USD:
-/// the `cost` beside its usage (docs/custom-providers.md, "Cost").
+/// the `cost` beside its usage (docs/internal/custom-providers.md, "Cost").
 ///
 /// OpenRouter writes it on every response and LiteLLM on a stream when asked,
 /// each into the usage it already sends: a non-streamed body's `usage`, a
@@ -331,7 +331,7 @@ fn redact_value<S: AsRef<str>>(name: &str, value: &str, extra_sensitive: &[S]) -
 }
 
 /// The header a client marks traffic that isn't developer work with: a
-/// replay, an eval, the mining model's own calls (docs/synthetic-traffic.md).
+/// replay, an eval, the mining model's own calls (docs/internal/synthetic-traffic.md).
 ///
 /// It describes the traffic, not a policy. What a marked session stays out of
 /// is the gateway's to decide, so an analysis added later inherits it without
@@ -1028,7 +1028,7 @@ pub struct CaptureRecord {
     /// became.
     ///
     /// `route_tier` was the first of them and is no longer written: there are
-    /// no tiers (docs/tierless-routing.md). Which rule decided is recoverable
+    /// no tiers (docs/internal/tierless-routing.md). Which rule decided is recoverable
     /// from the row's labels and its config version, and a spooled record that
     /// still carries the field decodes, unknown fields being ignored here.
     ///
@@ -1066,7 +1066,7 @@ pub struct CaptureRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_prefix_tokens: Option<u64>,
     /// On a continuation that decided again mid-turn: which re-run resolved
-    /// the labels it decided on (docs/classifier-not-enough-data.md §4), so a
+    /// the labels it decided on (docs/internal/classifier-not-enough-data.md §4), so a
     /// replay can score mid-turn moves apart from ordinary decisions. Null on
     /// every other row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1075,7 +1075,7 @@ pub struct CaptureRecord {
     /// organization's `active_config_version` as the gateway held it. Null
     /// for a gateway serving a configuration file, which has no version.
     ///
-    /// On every row, for draft routing configs (docs/draft-routing-configs.md):
+    /// On every row, for draft routing configs (docs/internal/draft-routing-configs.md):
     /// a draft runs on the published classifier and providers, so a publish
     /// mid-study changes them under its runs, and this is how a study tells
     /// which runs mixed versions. Which rule decided is recoverable from the

@@ -1,4 +1,4 @@
-"""Pairwise ratings (docs/session-grading.md, "The pairwise judge"), and what a study's judge (`study/judge.py`) shares
+"""Pairwise ratings (docs/internal/session-grading.md, "The pairwise judge"), and what a study's judge (`study/judge.py`) shares
 with the task judge enterprise's `eval/taskreplay/replay/pairwise.py` had: its budget, its overall answer and its
 scope criterion for code.
 

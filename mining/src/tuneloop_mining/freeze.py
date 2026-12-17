@@ -1,6 +1,6 @@
 """Freeze: a spec version that passed verification, copied into an immutable
 task (`tr_tasks`), the only thing a replay, the user simulator, the
-environment agent and the grader read (docs/session-analytics.md, E7).
+environment agent and the grader read (docs/internal/session-analytics.md, E7).
 Enterprise's `mine/freeze.py`, ported.
 
 A frozen task has two halves:

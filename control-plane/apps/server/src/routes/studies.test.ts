@@ -1,5 +1,5 @@
 /**
- * Studies (docs/studies.md): a rule's candidates expanded into routing drafts,
+ * Studies (docs/internal/studies.md): a rule's candidates expanded into routing drafts,
  * run over the sessions the rule touches.
  *
  * What is checked is the control plane's half: what the New study dialog is
@@ -594,7 +594,7 @@ describe('creating a study', () => {
   })
 })
 
-describe('a study\'s grading and judging (docs/studies.md, "Grading")', () => {
+describe('a study\'s grading and judging (docs/internal/studies.md, "Grading")', () => {
   const criterion = (name: string, weight: number) => ({
     name,
     weight,
@@ -743,7 +743,7 @@ describe('effort (AL-270)', () => {
   })
 })
 
-describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+describe('a study of models alone (docs/internal/local-session-import.md, piece 9)', () => {
   // Providers published, and nothing else: no signals, no classifier, no routing. An organization that imported
   // its sessions and has never routed a request.
   let plain: Session

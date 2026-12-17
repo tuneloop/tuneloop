@@ -1,4 +1,4 @@
-"""A reference for every session (docs/artifacts.md §5): the reference-only prep (`worker.reference_one`), which makes
+"""A reference for every session (docs/internal/artifacts.md §5): the reference-only prep (`worker.reference_one`), which makes
 the session snapshot and replays the session, and nothing else of a study's prep; and a study's prep using a current
 one. Real Postgres and git; a scripted sandbox, and no mining model."""
 

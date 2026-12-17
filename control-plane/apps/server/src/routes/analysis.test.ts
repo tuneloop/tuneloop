@@ -1,8 +1,8 @@
 /**
  * Settings → Analysis: two switches, each with its own model and key. Whether
- * the idle pass enriches an organization's sessions (docs/artifacts.md §13), and
+ * the idle pass enriches an organization's sessions (docs/internal/artifacts.md §13), and
  * whether the defect sweep asks a model where blame can't settle a bug's origin
- * (docs/metrics.md §6). A row per switch in `org_analysis` while it is on.
+ * (docs/internal/metrics.md §6). A row per switch in `org_analysis` while it is on.
  *
  * What is checked: the default offered is the first of ours the published
  * configuration serves on a credential of its own; turning a switch on mints a

@@ -1,4 +1,4 @@
-//! The names repos go by on GitHub (docs/session-analytics.md, E4): what a
+//! The names repos go by on GitHub (docs/internal/session-analytics.md, E4): what a
 //! session's git remote says about which repository it was in. The App's
 //! token and the repo mirror are the mining service's (`mining/`).
 

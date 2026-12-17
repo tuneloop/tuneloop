@@ -4,7 +4,7 @@
 -- adds the three columns around it that nothing can read from inside a jsonb
 -- blob without knowing its per-kind shape.
 --
--- `credential_key_version` is the one `docs/control-plane.md` asks for by name,
+-- `credential_key_version` is the one `docs/internal/control-plane.md` asks for by name,
 -- and it is a column rather than a jsonb read because of what a rotation
 -- actually needs: *find every provider still sealed under version N*. Reaching
 -- that through the blob means `credential->'key'->>'key_version'` for an API

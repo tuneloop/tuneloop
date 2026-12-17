@@ -1,5 +1,5 @@
 /**
- * Onboarding Step 1: Import local transcripts (`docs/onboarding.md` §3.2).
+ * Onboarding Step 1: Import local transcripts (`docs/internal/onboarding.md` §3.2).
  *
  * Shows a ready-to-copy `npx` command immediately (pre-minted on the Welcome
  * screen and cached in `sessionStorage` keyed by `userId` so reloads don't

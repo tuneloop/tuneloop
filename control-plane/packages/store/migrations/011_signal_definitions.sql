@@ -1,4 +1,4 @@
--- Each signal carries its own instructions (docs/classifier-models.md §3).
+-- Each signal carries its own instructions (docs/internal/classifier-models.md §3).
 --
 -- The classifier prompt used to define every `task_type` value, the phases
 -- that separate one task from the next, and complexity's tie-break, all in

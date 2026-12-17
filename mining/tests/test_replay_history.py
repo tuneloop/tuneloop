@@ -1,4 +1,4 @@
-"""Text history (docs/task-replay.md §5.2): the session before a task as a
+"""Text history (docs/internal/task-replay.md §5.2): the session before a task as a
 plain-text transcript atop its first message, for every harness. Enterprise's
 `history.text_history`, ported with its tests."""
 

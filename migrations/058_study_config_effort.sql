@@ -1,4 +1,4 @@
--- The reasoning effort a config's runs start their harness with (docs/studies.md,
+-- The reasoning effort a config's runs start their harness with (docs/internal/studies.md,
 -- "Effort"; AL-270): one for the baseline and one for every candidate, chosen
 -- when the study is made. Null is the harness's own default, which is what
 -- every config made before 058 ran with. Part of the config's identity when

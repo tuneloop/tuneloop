@@ -18,7 +18,7 @@ export type Wire = 'anthropic_messages' | 'openai_responses' | 'openai_chat_comp
 export type Transport = 'http' | 'bedrock'
 export type Billing = 'metered' | 'subscription'
 /** `routing.bare_alias_fallback`: which providers a generated alias may fall to
- * after its owner. `docs/provider-types-and-catalog.md` §4. */
+ * after its owner. `docs/internal/provider-types-and-catalog.md` §4. */
 export type BareAliasFallback = 'none' | 'same_billing' | 'any'
 
 export type { SealedCredential }
@@ -38,7 +38,7 @@ export interface ModelRow {
    * the model's own id. */
   upstreamId: string | null
   position: number
-  /** A custom provider's model only (docs/custom-providers.md): in place of
+  /** A custom provider's model only (docs/internal/custom-providers.md): in place of
    * the provider's wires. Null on every catalog model. */
   wires?: Wire[] | null
   /** A custom provider's model only: advertised with a `[1m]` suffix. */
@@ -92,7 +92,7 @@ export interface ProviderRow {
   credentialSetBy: string | null
   position: number
   models: ModelRow[]
-  /** A custom provider's alone (docs/custom-providers.md); null, or empty,
+  /** A custom provider's alone (docs/internal/custom-providers.md); null, or empty,
    * on every catalog provider, and absent on rows kept before custom
    * providers existed. The gateway's root. */
   baseUrl?: string | null
@@ -119,7 +119,7 @@ export interface AliasRow {
  * A model in a list -- a rule's, or the default -- at its place in the
  * fallback order. The order is only the fallback order: a model's rank is its
  * output price, which the gateway's compiler writes at publish
- * (docs/tierless-routing.md).
+ * (docs/internal/tierless-routing.md).
  */
 export interface ListModelRow {
   model: string
@@ -157,7 +157,7 @@ export const DEFAULT_CLASSIFIER: ClassifierRow = {
 }
 
 /** `llm`: one field of the classifier's tool call. `header`: read from
- * `x-tuneloop-<name>` on the request. `docs/signals.md` §2. */
+ * `x-tuneloop-<name>` on the request. `docs/internal/signals.md` §2. */
 export type SignalMethod = 'llm' | 'header'
 
 export interface SignalValueRow {

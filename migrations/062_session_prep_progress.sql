@@ -1,4 +1,4 @@
--- What a running prep is doing, for its study's page (docs/studies.md, "A
+-- What a running prep is doing, for its study's page (docs/internal/studies.md, "A
 -- prep's progress"; AL-274): the step it is on (the session snapshot,
 -- classifying its calls, `draft.draft`, the reference replay or the decision
 -- list) and when that step began. The worker writes it as each step starts and

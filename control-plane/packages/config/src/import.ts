@@ -121,7 +121,7 @@ function ruleEntry(vocabulary: Vocabulary) {
   // Any other key is a signal name. Whether the document defines it, and
   // whether each pattern covers a value it declares, is the validator's
   // question at publish -- the organization owns its signals, so there is no
-  // list here to check against (`docs/signals.md` §11).
+  // list here to check against (`docs/internal/signals.md` §11).
   const signalPattern = z
     .string()
     .trim()
@@ -408,7 +408,7 @@ function refuseCredentialBlocks(document: unknown): void {
 
 /**
  * Refuse a `routing:` block in the tiered shape before the schema calls its
- * keys unknown, and say what replaced them (docs/tierless-routing.md).
+ * keys unknown, and say what replaced them (docs/internal/tierless-routing.md).
  *
  * Not converted: a ladder's order was its rank and lists are ranked by price,
  * so the same document read as lists can route differently, and whoever

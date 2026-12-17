@@ -1,4 +1,4 @@
--- Grading a study's runs (docs/session-grading.md).
+-- Grading a study's runs (docs/internal/session-grading.md).
 --
 -- A kept session's decision list: what the developer chose in the prod
 -- session that its outcome should reflect, extracted once by the mining model
@@ -22,7 +22,7 @@ alter table study_runs add column if not exists checks jsonb not null default '[
 alter table study_runs add column if not exists grade_cost_usd numeric;
 
 -- A study is judged once its runs have all ended, then rated: selecting →
--- running → judging → done (docs/session-grading.md, "The pairwise judge").
+-- running → judging → done (docs/internal/session-grading.md, "The pairwise judge").
 alter table studies drop constraint if exists studies_status_check;
 alter table studies add constraint studies_status_check
     check (status in ('selecting', 'running', 'judging', 'done', 'failed', 'cancelled'));

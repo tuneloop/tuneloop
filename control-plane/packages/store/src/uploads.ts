@@ -1,5 +1,5 @@
 /**
- * Sessions uploaded from a developer's machine (docs/local-session-import.md, piece 4): the stored uploads
+ * Sessions uploaded from a developer's machine (docs/internal/local-session-import.md, piece 4): the stored uploads
  * (`session_uploads`, this package's), and the gateway's `sessions` and `session_blobs` rows they become.
  *
  * **An imported session is a `sessions` row like a captured one,** so every reader takes it as it is: its owner by

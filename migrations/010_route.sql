@@ -30,7 +30,7 @@ alter table requests add column if not exists route_model text;
 --
 -- `default_tier` is the only value R2 writes, because R2 has no other reason:
 -- every routed request goes to the default tier by construction. §8 of
--- docs/auto-routing.md is the rest of the table -- `classifier_timeout`,
+-- docs/internal/auto-routing.md is the rest of the table -- `classifier_timeout`,
 -- `pin_unavailable`, `pin_missed`, `no_rule`, `target_unresolvable` -- and
 -- several of those are failures wearing a 200. A routing decision that fails
 -- silently is worse than one that fails loudly, because the symptom is a bill

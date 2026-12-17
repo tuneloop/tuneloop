@@ -1,5 +1,5 @@
 -- GitHub failing a fix's blame, told apart from a fix with nothing to blame
--- (docs/metrics.md §6, AL-317). Both were `no-blame`, which the sweep retried
+-- (docs/internal/metrics.md §6, AL-317). Both were `no-blame`, which the sweep retried
 -- only for two weeks after the close and the page counted as a fix that
 -- pointed to no one PR.
 --

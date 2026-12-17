@@ -1019,7 +1019,7 @@ def test_a_codex_program_the_reader_cant_read_is_run_whole(tmp_path):
 
 
 def test_each_step_names_the_call_it_replays_and_a_program_run_whole_its_exec(tmp_path):
-    """A reference line's step charges the block its call is in (docs/artifacts.md §5), which the control plane keys
+    """A reference line's step charges the block its call is in (docs/internal/artifacts.md §5), which the control plane keys
     by the document's call id (`block_tool`): each step carries it, a program's the exec call it ran whole."""
     repo, commits = tiny_repo(tmp_path)
     doc = session(

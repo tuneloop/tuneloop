@@ -367,7 +367,7 @@ mod tests {
     ///
     /// Two subagents of one *kind*, spawned concurrently. They share
     /// `agent_name` exactly and differ in `thread_id`, so a key built on the
-    /// name collapses them into one pin — and docs/v0-plan.md records a Codex
+    /// name collapses them into one pin — and docs/internal/v0-plan.md records a Codex
     /// session where 91% of spend was a subagent's.
     #[test]
     fn two_subagents_of_one_kind_are_two_lineages() {

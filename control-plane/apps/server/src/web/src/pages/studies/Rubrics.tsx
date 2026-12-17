@@ -1,5 +1,5 @@
 /**
- * A study's grading and judging (`docs/studies.md`, "Grading"; `docs/benchmarks-ux.md`):
+ * A study's grading and judging (`docs/internal/studies.md`, "Grading"; `docs/internal/benchmarks-ux.md`):
  * - `RubricsView`: the study page's `Grading` tab, explaining how Stage 1
  *   (Per-run rubric score, `0–100 Avg score`) and Stage 2 (Head-to-head pairwise
  *   comparison, feeding the `1000`-anchored `Rating`) work together, with a

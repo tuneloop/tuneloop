@@ -1,5 +1,5 @@
 /**
- * Metrics tab (docs/metrics.md, docs/metrics-ux.md):
+ * Metrics tab (docs/internal/metrics.md, docs/internal/metrics-ux.md):
  *
  * - 3 full-width headline KPI tiles (`grid-cols-3`), with Option A dual-column
  *   PR | Ticket figures on both Cost and Time to Ship, governed strictly by

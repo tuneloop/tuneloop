@@ -1,5 +1,5 @@
 /**
- * Signals, Classifier, and Auto-routing (`docs/tierless-routing.md`).
+ * Signals, Classifier, and Auto-routing (`docs/internal/tierless-routing.md`).
  *
  * `Signals` and `Classifier` are decoupled from live `Routing`: organizations
  * can define signals, select a classifier model, publish, and evaluate signal-

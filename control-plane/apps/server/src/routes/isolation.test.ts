@@ -1,7 +1,7 @@
 /**
  * Two organizations, and nothing that crosses between them.
  *
- * This is the test `docs/control-plane.md` asks C0 to end on -- *confirm they
+ * This is the test `docs/internal/control-plane.md` asks C0 to end on -- *confirm they
  * cannot reach another org's rows at any role* -- and it is the reason the
  * harness injects through the real app rather than calling the store. The
  * property is not "the queries filter correctly"; it is that no route, at any

@@ -1,5 +1,5 @@
 /**
- * Import session transcripts from a developer's machine (`docs/local-session-import.md`):
+ * Import session transcripts from a developer's machine (`docs/internal/local-session-import.md`):
  *
  * - Checks `/api/import/client` on open without auto-minting any key. If the
  *   user already generated an import command earlier in this tab (`sessionStorage`),

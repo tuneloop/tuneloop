@@ -414,7 +414,7 @@ def main():
             )
         ]
 
-        # docs/tierless-routing.md: a position among the distinct rank prices
+        # docs/internal/tierless-routing.md: a position among the distinct rank prices
         # the configuration names, and `tier` kept null for older statuslines.
         rank = (pinned or {}).get("rank") or {}
         failures += [

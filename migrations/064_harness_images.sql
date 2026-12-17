@@ -1,4 +1,4 @@
--- An organization's harness image (docs/sandbox-images.md, AL-284): every
+-- An organization's harness image (docs/internal/sandbox-images.md, AL-284): every
 -- harness a run can use, at the versions the mining service pins, built by the
 -- organization's sandbox provider from `replay/harness.Dockerfile` and mounted
 -- read-only into each sandbox that runs one. One per organization, provider

@@ -1,6 +1,6 @@
 /**
  * Settings → Analysis: optional background AI passes routed through the
- * organization's gateway (`docs/artifacts.md` §13, `docs/metrics.md` §6).
+ * organization's gateway (`docs/internal/artifacts.md` §13, `docs/internal/metrics.md` §6).
  *
  * Each feature mints and manages its own dedicated gateway key (`Analysis` and
  * `Defect tracking`) so its spend is tracked separately in `Gateway → Usage`.

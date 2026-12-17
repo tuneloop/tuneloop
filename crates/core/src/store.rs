@@ -451,7 +451,7 @@ pub struct Snapshot {
     pub compiled: serde_json::Value,
 }
 
-/// One routing draft the gateway should serve (docs/draft-routing-configs.md).
+/// One routing draft the gateway should serve (docs/internal/draft-routing-configs.md).
 ///
 /// `routing` is left as JSON for the reason [`Snapshot::compiled`] is: a
 /// draft that does not parse is that draft's failure, found when it is built
@@ -473,7 +473,7 @@ impl RoutingDraft {
     /// (`Config::check_models`) and held to the two things only a draft must
     /// be. One definition for both readers: the gateway, which serves it, and
     /// `router labels --drafts`, which routes a study's turns with it to find
-    /// the sessions its rule touches (docs/studies.md).
+    /// the sessions its rule touches (docs/internal/studies.md).
     pub fn build(
         &self,
         signals: &crate::signal::Signals,
@@ -564,7 +564,7 @@ impl StoredTurn {
     /// The turn's label: its **last** classification under this question.
     ///
     /// The opener's, unless a re-run on a continuation answered since
-    /// (docs/classifier-not-enough-data.md §5): the ask was a pointer, and the
+    /// (docs/internal/classifier-not-enough-data.md §5): the ask was a pointer, and the
     /// re-run read what it pointed at. So `not-enough-data` is never what a
     /// turn ends up labelled while a later answer exists. The opener's header
     /// signals stay: they are facts about the request, which a re-run does not
@@ -1565,7 +1565,7 @@ impl Store {
 
     /// These drafts of one organization, retired or not, by id: what
     /// `router labels --drafts` routes a study's turns with
-    /// (docs/studies.md). An id the organization doesn't have is left out.
+    /// (docs/internal/studies.md). An id the organization doesn't have is left out.
     pub async fn routing_drafts_of(
         &self,
         org_id: &str,
@@ -1639,7 +1639,7 @@ impl Store {
         // that it reaches the conflict and its update, never an insert.
         //
         // A session is synthetic once any of its requests says so
-        // (docs/synthetic-traffic.md), so the first reason stays: a request
+        // (docs/internal/synthetic-traffic.md), so the first reason stays: a request
         // without the header doesn't clear it, and the rebuild never writes
         // it.
         self.client
@@ -1690,7 +1690,7 @@ impl Store {
     /// A session the control plane imported from a transcript
     /// (`cost_source = 'import'`) has nothing to rebuild from until the gateway
     /// captures it too. Then it is rebuilt, and the captured document replaces
-    /// the imported one (docs/local-session-import.md).
+    /// the imported one (docs/internal/local-session-import.md).
     pub async fn claim_sessions(
         &self,
         claim: &SessionClaim,
@@ -1954,7 +1954,7 @@ insert into requests (
     cost_basis,
     turn_kind, harness_prompt_kind, cache_warmth, cache_prefix_tokens,
     turn_id, pin_hit, pin_model,
-    -- `route_tier` is no longer written (docs/tierless-routing.md): the column
+    -- `route_tier` is no longer written (docs/internal/tierless-routing.md): the column
     -- stays for the rows that hold one.
     route_model, route_reason, predicted_model, target_prefix_tokens,
     -- Written here only when the **request path** classified this turn. Left
@@ -3063,7 +3063,7 @@ mod postgres_backed {
             .and_then(|row| row.get(0))
     }
 
-    /// docs/synthetic-traffic.md: a session is synthetic once any of its
+    /// docs/internal/synthetic-traffic.md: a session is synthetic once any of its
     /// requests says so, and a later request can't take that back -- not one
     /// without the header, and not one giving another reason.
     #[tokio::test]
@@ -3307,7 +3307,7 @@ mod postgres_backed {
     }
 
     /// A replay rebuilds its candidate's session on demand
-    /// (docs/task-replay.md §5.6), from the harness the session was opened
+    /// (docs/internal/task-replay.md §5.6), from the harness the session was opened
     /// by; another organization's session of the same id is none of its.
     #[tokio::test]
     #[ignore = "needs a postgres; see the module doc"]
@@ -4120,7 +4120,7 @@ mod postgres_backed {
             .expect("reading labels");
         // `tool_loop` is a continuation, so it is no turn of its own. But this
         // question answered it -- a re-run -- and a turn's label is its last
-        // classification (docs/classifier-not-enough-data.md §5), so the turn
+        // classification (docs/internal/classifier-not-enough-data.md §5), so the turn
         // it continues takes it.
         let expected: std::collections::BTreeMap<String, Option<crate::signal::Labels>> = [
             ("routed", Some("coding:plan")),

@@ -1,4 +1,4 @@
-"""A reference for every session (docs/artifacts.md §5), in Postgres (TUNELOOP_TEST_DATABASE_URL): which sessions are
+"""A reference for every session (docs/internal/artifacts.md §5), in Postgres (TUNELOOP_TEST_DATABASE_URL): which sessions are
 due one, the claim that takes only the sandbox capacity no study waits for, and what a reference keeps."""
 
 import pytest
@@ -81,7 +81,7 @@ def test_the_newest_rebuilt_session_of_the_last_30_days_is_claimed_first_and_nev
 
 def test_a_session_from_before_the_last_30_days_is_due_if_it_opened_a_pr_merged_since(conn):  # noqa: F811
     """Content match credits a PR's lines only to a session that wrote them, so the session that opened one needs its
-    reference whatever its age (docs/artifacts.md §2); an open PR's opener is due once it merges. One that started
+    reference whatever its age (docs/internal/artifacts.md §2); an open PR's opener is due once it merges. One that started
     after the merge (a replay echoing an old `gh pr create`) could claim none of its lines."""
     org(conn)
     rebuilt(conn, "opened-merged", days=60)
@@ -135,7 +135,7 @@ def test_a_failed_reference_is_tried_again_up_to_its_attempts_and_a_lapsed_claim
 def test_a_skipped_session_is_tried_again_once_its_organization_can_reach_more(conn, then):  # noqa: F811
     """A session skipped for no sandbox setup, or a start no mirror held, is tried again when its document changes,
     and once its organization saves its sandbox setup, installs its GitHub App or imports a repo after the skip:
-    connecting GitHub reaches back 30 days (docs/artifacts.md §2)."""
+    connecting GitHub reaches back 30 days (docs/internal/artifacts.md §2)."""
     org(conn)
     rebuilt(conn, "s1")
     job = references.claim(conn, VERSION)

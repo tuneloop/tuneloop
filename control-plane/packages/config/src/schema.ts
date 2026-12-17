@@ -7,7 +7,7 @@
  * list names a model twice, whether two rules overlap without one being
  * narrower, whether a list names something no provider serves: every one of
  * those is the Rust validator's, and implementing any of them here would be the
- * second definition of "valid" that `docs/control-plane.md` is arranged to
+ * second definition of "valid" that `docs/internal/control-plane.md` is arranged to
  * prevent.
  *
  * The schemas that involve a closed set are **functions of the vocabulary**,
@@ -85,7 +85,7 @@ const ratesSchema = z
 
 /**
  * What a custom provider's author writes besides its models' ids and names
- * (docs/custom-providers.md). Shape only: the address rules, the headers a
+ * (docs/internal/custom-providers.md). Shape only: the address rules, the headers a
  * key may not hide in and the body fields a model may not set are the
  * gateway compiler's, judged at publish like everything else.
  */
@@ -298,7 +298,7 @@ const signalName = z
  * Shape only. Whether it covers a value the signal declares is the validator's
  * question, answered at publish against the document's own `signals:` -- the
  * organization, not the gateway, is the authority on what a signal's values
- * are (`docs/signals.md` §11).
+ * are (`docs/internal/signals.md` §11).
  */
 const pattern = z
   .string()
@@ -326,7 +326,7 @@ export function ruleSchema(vocabulary: Vocabulary) {
 
 /**
  * The answer every `llm` signal has besides the organization's own values:
- * the classifier was not shown what decides it (docs/classifier-not-enough-data.md).
+ * the classifier was not shown what decides it (docs/internal/classifier-not-enough-data.md).
  * The platform's, so an organization may name it in a rule and never list it
  * as a value. The gateway refuses one at publish too; this says so at the form.
  * The editor reads the same name from the vocabulary (`reserved_signal_value`).
@@ -487,7 +487,7 @@ export type RoutingInput = z.infer<typeof routingSchema>
  * here for the same reason `providerSchema` checks that an HTTP provider has a
  * base URL: it attaches the message to the field somebody filled in. The
  * authority is still the validator, which refuses the same combination as
- * `WrongCredentialKind` at publish -- see `docs/control-plane.md`.
+ * `WrongCredentialKind` at publish -- see `docs/internal/control-plane.md`.
  */
 const material = z.string().trim().min(1, 'a credential cannot be empty; clear it instead').max(8_192)
 

@@ -1,5 +1,5 @@
 /**
- * The analysis loop's reads and writes (docs/artifacts.md §3), against the
+ * The analysis loop's reads and writes (docs/internal/artifacts.md §3), against the
  * gateway ledger's tables (migration 071).
  *
  * **A session is due** while it has no `session_analysis` row, while its row

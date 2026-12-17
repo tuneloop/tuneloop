@@ -1,4 +1,4 @@
--- Routing drafts (docs/draft-routing-configs.md): a routing block a study runs
+-- Routing drafts (docs/internal/draft-routing-configs.md): a routing block a study runs
 -- sessions under, served beside an organization's published configuration on
 -- one key. It has no providers, classifier or signals of its own; the
 -- gateway builds it against the organization's active ones on every reconcile
@@ -20,7 +20,7 @@ create table if not exists routing_drafts (
     -- `org_sandbox`.
     key_id     text        not null references api_keys (id),
     -- The compiled routing block, as the validator returned it: rank prices
-    -- included (docs/tierless-routing.md), `use_subscription_models_first`
+    -- included (docs/internal/tierless-routing.md), `use_subscription_models_first`
     -- off, and `model_id` the id it is served as, `<model_id>-<id>`.
     routing    jsonb       not null,
     -- What it is, for the UI: "planning: opus, implement: deepseek".

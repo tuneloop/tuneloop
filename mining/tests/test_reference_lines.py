@@ -1,4 +1,4 @@
-"""Each line of a session's reference, with the step that last wrote it (docs/artifacts.md §5): the driver's
+"""Each line of a session's reference, with the step that last wrote it (docs/internal/artifacts.md §5): the driver's
 per-step lines (`driver.py`), read by `snapshot.reference_lines`. Real git repos in a temporary folder, the driver run
 as the host runs it, and no sandbox."""
 
@@ -40,7 +40,7 @@ def edit(app, rel, old, new):
 
 
 def test_a_session_that_edited_only_through_edit_has_each_line_on_the_edit_that_wrote_it(drv, tmp_path):
-    """docs/artifacts.md §10: every line of the reference points to the Edit call whose new_string holds it (or, removed,
+    """docs/internal/artifacts.md §10: every line of the reference points to the Edit call whose new_string holds it (or, removed,
     whose old_string did). A line one Edit wrote and a later one rewrote is the later one's; one written and taken
     out again is in no patch."""
     root, app = tmp_path / "rerun", tmp_path / "app"

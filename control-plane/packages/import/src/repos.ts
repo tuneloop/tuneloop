@@ -1,5 +1,5 @@
 /**
- * Which mirror an imported repo goes into (docs/local-session-import.md, piece 6), by the rule mining resolves
+ * Which mirror an imported repo goes into (docs/internal/local-session-import.md, piece 6), by the rule mining resolves
  * starts with (`mirror.repo_of_remote`, `mirror.valid_name`): `owner/name` on GitHub, as the GitHub App names it,
  * so an import and the App fill one mirror; `host/path` on any other host; and `local/<machine>/<folder>` for a repo
  * with no remote, which no one else's import can match. Both sides test against

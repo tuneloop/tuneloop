@@ -1,5 +1,5 @@
 """`python -m tuneloop_mining snapshot [--once] [--parallel N]`: pick, prep and
-title the sessions of studies (docs/studies.md); `replay [--once] [--parallel N]`:
+title the sessions of studies (docs/internal/studies.md); `replay [--once] [--parallel N]`:
 run studies' session runs and judge them; `busy [--replay]`: whether any of the
 worker's claims is held (with `--replay`, any run, comparison or harness image build),
 which deploy.sh asks before it restarts the service; and `mirror --org ORG

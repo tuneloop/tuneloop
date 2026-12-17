@@ -1,4 +1,4 @@
-"""The environment agent, the hook and the MCP stub (docs/task-replay.md §5.3),
+"""The environment agent, the hook and the MCP stub (docs/internal/task-replay.md §5.3),
 ported with enterprise's tests for them (`eval/taskreplay/replay/test_replay.py`):
 what a candidate's outside calls get back, decided by rule where no model is
 needed and by the model, cached, where a recording could answer."""

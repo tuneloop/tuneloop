@@ -25,7 +25,7 @@ def connect(url: str) -> psycopg.Connection:
     return psycopg.connect(url, autocommit=True)
 
 
-# A study's picking (docs/studies.md): renewed after every batch of sessions labelled.
+# A study's picking (docs/internal/studies.md): renewed after every batch of sessions labelled.
 LEASE_STUDY_S = 30 * 60
 # A session's prep: its session snapshot, then the mining model's calls.
 LEASE_PREP_S = LEASE_S
@@ -315,7 +315,7 @@ def in_flight(conn: psycopg.Connection) -> dict[str, int]:
     return held
 
 
-# --- repos imported from developers' machines (docs/local-session-import.md, piece 6) -----------------------------
+# --- repos imported from developers' machines (docs/internal/local-session-import.md, piece 6) -----------------------------
 
 
 @dataclass

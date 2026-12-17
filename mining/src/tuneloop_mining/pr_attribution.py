@@ -1,4 +1,4 @@
-"""Content match (docs/artifacts.md §6): one merged PR in, its line-provenance ledger out. Ported from enterprise's
+"""Content match (docs/internal/artifacts.md §6): one merged PR in, its line-provenance ledger out. Ported from enterprise's
 `apps/worker/src/pr-attribution.ts` (design in its `docs/plans/pr-attribution.md`).
 
 The PR's net change is matched against the references of its committers' sessions (`session_reference_lines`, §5),
@@ -144,7 +144,7 @@ def resolve_git_user(users: list[db.User], login: str | None, email: str | None)
       4. their commit identity is a username, and this is its GitHub noreply address
 
     Enterprise's 1 and 4 read a GitHub login it kept for each user, and its 2 the emails its upload hook saw; the
-    profile field stands in for both (docs/artifacts.md §6). Of two members found the same way, the first by id. None
+    profile field stands in for both (docs/internal/artifacts.md §6). Of two members found the same way, the first by id. None
     when nothing matches: a missing identity under-claims, never mis-claims."""
     login = (login or "").strip().lower() or None
     email = (email or "").strip().lower() or None

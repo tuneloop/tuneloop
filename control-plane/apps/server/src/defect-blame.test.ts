@@ -1,5 +1,5 @@
 /**
- * Blame evidence (docs/metrics.md §6): enterprise's defect-blame.test.ts,
+ * Blame evidence (docs/internal/metrics.md §6): enterprise's defect-blame.test.ts,
  * ported. Landed-diff parsing, the commit→PR rule (stacked PRs), target
  * aggregation and the concentration gate, the authorship (refactor-mask)
  * check, and buildBlameEvidence end to end over a faked GithubApi, the

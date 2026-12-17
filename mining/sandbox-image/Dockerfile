@@ -1,4 +1,4 @@
-# The image every session's snapshot starts from (docs/session-analytics.md,
+# The image every session's snapshot starts from (docs/internal/session-analytics.md,
 # E5): system dependencies only. A session's repos and their dependencies go in
 # on top, in a sandbox, and a task's replay on top of that.
 #

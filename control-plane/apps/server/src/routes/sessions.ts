@@ -2,7 +2,7 @@
  * The Sessions tab: an organization's sessions, and one session's transcript.
  *
  * Who sees what is `canOpenSession`: owners and admins every session in the
- * organization, a team lead their team's and their own (docs/metrics.md §2),
+ * organization, a team lead their team's and their own (docs/internal/metrics.md §2),
  * a member only the sessions run on their own keys. A session the viewer may
  * not open is a 404, exactly as one that does not exist, so a member cannot
  * learn which sessions a colleague has by trying ids -- the member and key

@@ -7,7 +7,7 @@
  * keeps working through a gateway outage, which is exactly when somebody wants
  * to look at it.
  *
- * Readable by every role, including `member`. `docs/control-plane.md`'s policy
+ * Readable by every role, including `member`. `docs/internal/control-plane.md`'s policy
  * sketch says a member reads *own* usage, and that could not be implemented as
  * written — see `canReadUsage` in `policy.ts` for why a request has no person
  * on it to scope to.

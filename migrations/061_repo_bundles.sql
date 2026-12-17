@@ -1,4 +1,4 @@
--- Repos imported from a developer's machine, as git bundles (docs/local-session-import.md, piece 6).
+-- Repos imported from a developer's machine, as git bundles (docs/internal/local-session-import.md, piece 6).
 --
 -- Gateway ledger, as `org_github` is: the control plane writes a row for each
 -- repo an import sends (`POST /api/import/repos/bundle`), and the mining worker

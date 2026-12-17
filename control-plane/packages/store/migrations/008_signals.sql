@@ -1,5 +1,5 @@
 -- Signals: the dimensions a rule matches on, as rows an organization edits
--- (docs/signals.md §11).
+-- (docs/internal/signals.md §11).
 --
 -- `task_type` and `complexity` stop being two columns on every rule and become
 -- the first two rows of a list. A rule's matches move to a child table keyed by

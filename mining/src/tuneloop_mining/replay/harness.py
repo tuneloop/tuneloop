@@ -1,4 +1,4 @@
-"""How a candidate's harness runs in a cell (docs/task-replay.md §5.2): one
+"""How a candidate's harness runs in a cell (docs/internal/task-replay.md §5.2): one
 adapter per harness. Claude Code's is enterprise's `cell.agent_flags` and
 `cell.agent_env`, ported; pi's, Codex's and opencode's are ours, each from a run
 of the real harness against a stub gateway.

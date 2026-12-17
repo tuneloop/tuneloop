@@ -260,7 +260,7 @@ describe('routing', () => {
   /**
    * Whether a pattern covers a value is a question about the document's own
    * signals, and the validator asks it at publish -- the organization, not
-   * this package, owns the value list (`docs/signals.md` §11). What import
+   * this package, owns the value list (`docs/internal/signals.md` §11). What import
    * still refuses is the shape: a bare `*`.
    */
   it('maps any signal a rule names and leaves coverage to the validator', () => {
@@ -334,7 +334,7 @@ describe('routing', () => {
   })
 
   /**
-   * docs/tierless-routing.md: published tiered configurations stop loading,
+   * docs/internal/tierless-routing.md: published tiered configurations stop loading,
    * and an import names the change rather than guessing a conversion -- a
    * ladder's order was its rank, and lists are ranked by price.
    */

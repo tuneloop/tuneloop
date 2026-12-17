@@ -1,5 +1,5 @@
 -- A registry secret pulls an organization's own private base image, and
--- nothing else (docs/session-analytics.md, E5). The deployment's image is
+-- nothing else (docs/internal/session-analytics.md, E5). The deployment's image is
 -- public (`ghcr.io/tuneloop/sandbox`), so a secret beside no image of the
 -- organization's own pulls nothing: 036 allowed one only while that image was
 -- private, and pulling it meant holding the deployment's credentials. Such a

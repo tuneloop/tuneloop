@@ -1,4 +1,4 @@
-"""How a candidate's harness runs in a cell (docs/task-replay.md §5.2): its
+"""How a candidate's harness runs in a cell (docs/internal/task-replay.md §5.2): its
 files, its environment, its command, and the few things its own output says
 that the cell's loop needs. Claude Code first; enterprise's `agent_flags` and
 `agent_env`, ported."""

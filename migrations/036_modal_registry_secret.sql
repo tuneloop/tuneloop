@@ -1,4 +1,4 @@
--- A private base image on Modal (docs/session-analytics.md, E5): the name of a
+-- A private base image on Modal (docs/internal/session-analytics.md, E5): the name of a
 -- Secret the organization keeps in its own Modal workspace, holding the
 -- registry's credentials. The mining service pulls the image with it
 -- (`Image.from_registry`), and the Secret's keys say which kind of registry

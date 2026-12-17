@@ -370,7 +370,7 @@ class Document:
                     command.polled, command.left_running = True, False
 
     def declared_openings(self) -> set[str]:
-        """The turns an imported document names itself (docs/local-session-import.md, Status): the `requestId` of
+        """The turns an imported document names itself (docs/internal/local-session-import.md, Status): the `requestId` of
         each user message whose `turnKind` opens one. A captured document declares none; its openings are its
         request rows' (`db.openings`)."""
         return {

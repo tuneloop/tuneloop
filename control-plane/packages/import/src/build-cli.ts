@@ -1,6 +1,6 @@
 /**
  * The documents a session's files make, as JSON on stdout: `tsx build-cli.ts <harness> <file>...`. For checking
- * the import against what the gateway built from the same session (the diff, docs/local-session-import.md).
+ * the import against what the gateway built from the same session (the diff, docs/internal/local-session-import.md).
  */
 import { build } from './build'
 import type { Harness } from './group'

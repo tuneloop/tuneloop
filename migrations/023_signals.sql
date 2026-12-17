@@ -1,4 +1,4 @@
--- Labels become one jsonb column keyed by signal name (docs/signals.md §9).
+-- Labels become one jsonb column keyed by signal name (docs/internal/signals.md §9).
 --
 -- `task_type` and `predicted_complexity` were two typed columns for two
 -- dimensions this binary knew. An organization now defines its own signals,

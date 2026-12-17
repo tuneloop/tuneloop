@@ -1,5 +1,5 @@
 """
-The session grader's rubrics (docs/session-grading.md): what a study run's grader is
+The session grader's rubrics (docs/internal/session-grading.md): what a study run's grader is
 asked, the shape of its answer, and the arithmetic that turns an answer into a score.
 Enterprise's `eval/taskreplay/replay/rubrics.py`, ported, with only the session's
 rubrics kept, built from its criteria.
@@ -96,7 +96,7 @@ _SUPPORT = crit(
 )
 RUBRICS: dict[str, dict] = {}
 
-# A study's session run (docs/session-grading.md): graded against the session's reference (a patch per place its own
+# A study's session run (docs/internal/session-grading.md): graded against the session's reference (a patch per place its own
 # calls changed) and its decision list, whatever the simulated user ended up sending. Each decision is marked on its
 # own (`DECIDED`) and counted here: the share of those that apply that the outcome honours.
 DECIDED = {

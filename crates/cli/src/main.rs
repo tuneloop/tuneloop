@@ -211,7 +211,7 @@ enum Command {
         sessions: Vec<String>,
         /// Its routing drafts to route each labelled turn with,
         /// comma-separated: printed as `routes`, for a study to find the
-        /// sessions its rule touches (docs/studies.md).
+        /// sessions its rule touches (docs/internal/studies.md).
         #[arg(long, value_delimiter = ',')]
         drafts: Vec<String>,
         /// The developer's own turns alone: a subagent's is neither asked
@@ -229,7 +229,7 @@ enum Command {
     },
     /// Rebuild one session now and write its document to stdout, gzipped as
     /// `session_blobs` keeps it. Written nowhere else, and no claim taken: a
-    /// replay reads its candidate's session this way (docs/task-replay.md).
+    /// replay reads its candidate's session this way (docs/internal/task-replay.md).
     SessionDoc {
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,

@@ -147,7 +147,7 @@ pub struct AssistantMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The captured request this is the reply to (`requests.id`): what ties
-    /// a reply's cost to the block it is in (docs/artifacts.md §3). Absent on
+    /// a reply's cost to the block it is in (docs/internal/artifacts.md §3). Absent on
     /// a message that was not served here, such as one a client sent as
     /// history that capture never saw answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]

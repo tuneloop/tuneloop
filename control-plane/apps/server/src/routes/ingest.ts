@@ -1,5 +1,5 @@
 /**
- * Sessions from a developer's machine (docs/local-session-import.md).
+ * Sessions from a developer's machine (docs/internal/local-session-import.md).
  *
  * - `POST /api/import/tokens` mints the viewer an import token, the credential the client uploads with.
  * - `POST /api/ingest/transcript` is the upload: the path and shape plugin-setup's client already posts, so either

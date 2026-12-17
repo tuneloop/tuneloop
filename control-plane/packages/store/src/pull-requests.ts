@@ -1,5 +1,5 @@
 /**
- * The PR record, as the GitHub poll keeps it (docs/artifacts.md §4): the repos
+ * The PR record, as the GitHub poll keeps it (docs/internal/artifacts.md §4): the repos
  * an installation reaches (`github_repos`), their PRs (`pull_requests`), a PR's
  * commits (`pr_commits`) and its tickets (`pr_ticket`), and the PR artifacts
  * kept current from them. Tables in the gateway ledger (migrations/071).
@@ -289,7 +289,7 @@ export async function syncPrArtifacts(db: DB, orgId: string): Promise<number> {
 export type PrTicketSource = 'title' | 'branch' | 'commits'
 
 /**
- * A PR's ticket (docs/artifacts.md §7): the key in its title, else in its head
+ * A PR's ticket (docs/internal/artifacts.md §7): the key in its title, else in its head
  * branch, else the key its commit messages name most, the first seen winning a
  * tie. A commit counts once however often its message repeats a key. A key Jira
  * answered 404 for lately loses to any other; with no other, it is the PR's

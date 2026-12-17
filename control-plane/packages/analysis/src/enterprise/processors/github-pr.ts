@@ -1,7 +1,7 @@
 /**
  * Enterprise's `packages/core/src/processors/github-pr.ts`, ported but for
  * `enrichPrArtifact`: a PR's live details come from `pull_requests`, which the
- * GitHub poll keeps (docs/artifacts.md §4), and are joined in when its row is
+ * GitHub poll keeps (docs/internal/artifacts.md §4), and are joined in when its row is
  * written (`store.ts`), not fetched while a session is analysed.
  *
  * One change of ours: a PR's id and repo are lowercased (`pr:owner/repo:N`), so
@@ -274,7 +274,7 @@ export function prArtifactBase(ref: PrRef): ArtifactInput {
   }
 }
 
-// Ours: lowercased (docs/artifacts.md's convention), so every writer names a PR alike.
+// Ours: lowercased (docs/internal/artifacts.md's convention), so every writer names a PR alike.
 function prId(owner: string, repo: string, num: string): string {
   return `pr:${owner.toLowerCase()}/${repo.toLowerCase()}:${num}`
 }

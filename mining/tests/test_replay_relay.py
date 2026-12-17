@@ -1,4 +1,4 @@
-"""The relay (docs/task-replay.md §5.1): what a cell's sandbox asks of the
+"""The relay (docs/internal/task-replay.md §5.1): what a cell's sandbox asks of the
 world goes to the worker over one exec stream held open into it. The
 harness's model calls go on to the gateway; the hook's and the MCP stub's go
 to the cell's environment agent, in the worker.

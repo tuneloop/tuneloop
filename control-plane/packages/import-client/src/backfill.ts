@@ -1,5 +1,5 @@
 /**
- * The sessions already on this machine, uploaded once (docs/local-session-import.md, piece 1).
+ * The sessions already on this machine, uploaded once (docs/internal/local-session-import.md, piece 1).
  *
  * plugin-setup's backfill (`tuneloop-plugin-setup` 0.2.0, `src/backfill.ts`), taken for the one-time import, with
  * what an import needs on top: every harness by default, Claude Code's `CLAUDE_CONFIG_DIR`, the folders filter

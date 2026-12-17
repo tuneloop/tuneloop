@@ -161,7 +161,7 @@ describe('complexityBucket', () => {
   })
 })
 
-describe('PR_COLS & the share column (docs/metrics.md §3)', () => {
+describe('PR_COLS & the share column (docs/internal/metrics.md §3)', () => {
   const scopedRow = (id: string, shareUsd: number | null, shareMeasured: boolean) =>
     ({
       id,

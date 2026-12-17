@@ -45,7 +45,7 @@ alter table requests add column if not exists classifier_model text;
 
 -- What asking cost, priced through the same table as everything else.
 --
--- docs/v0-plan.md §3 says the published savings figure should net out
+-- docs/internal/v0-plan.md §3 says the published savings figure should net out
 -- escalation cost. The classifier is the same kind of charge and is easier to
 -- forget, because it does not appear as a request row anywhere -- the worker
 -- calls Bedrock directly, off the inbound path, so these calls are invisible to

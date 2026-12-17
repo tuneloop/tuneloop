@@ -1,7 +1,7 @@
 """Each harness adapter run for real on the host (`-m harness`, TR_HARNESS_PATH naming the folders the harnesses'
 binaries and a Node new enough for them are in): the adapter's own files, environment, command and parser, with its paths under a temporary TR,
 against a stub gateway and a stub environment agent standing in for the relay's two ports
-(docs/task-replay.md §5.2). Two runs of one session: in the first the model runs a shell command that the
+(docs/internal/task-replay.md §5.2). Two runs of one session: in the first the model runs a shell command that the
 environment agent plays back through `hook.py`; the second continues the session. Skipped for a harness not found.
 
 What the sandbox adds, this does not check: no network, Linux, the relay itself. The cell's Docker test does that

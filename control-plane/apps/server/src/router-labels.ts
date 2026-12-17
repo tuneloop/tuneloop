@@ -1,7 +1,7 @@
 /**
  * A session's main-thread turns labelled with its organization's own
  * classifier, by `router labels` (crates/cli/src/labels.rs), for the idle pass's
- * review inference (docs/artifacts.md §13). The classifier is the gateway's --
+ * review inference (docs/internal/artifacts.md §13). The classifier is the gateway's --
  * its question, prompt, turn reading, model and sealed credential -- so the
  * control plane runs the command, as the mining service does, rather than
  * keeping a second copy that could drift.

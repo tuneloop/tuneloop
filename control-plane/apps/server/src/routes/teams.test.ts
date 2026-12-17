@@ -1,5 +1,5 @@
 /**
- * Teams (docs/metrics.md §2–3), through the routes: who may manage them, who
+ * Teams (docs/internal/metrics.md §2–3), through the routes: who may manage them, who
  * is on which, what a team lead opens, and whose numbers Artifacts shows.
  */
 import { gzipSync } from 'node:zlib'

@@ -1,5 +1,5 @@
 /**
- * Studies (docs/studies.md), in the gateway's `studies`, `study_configs`,
+ * Studies (docs/internal/studies.md), in the gateway's `studies`, `study_configs`,
  * `study_sessions` and `study_runs` (repo-root migrations/049_studies.sql).
  *
  * A study is made here in one go: its rule checked, expanded into configs
@@ -12,7 +12,7 @@
  *   the published block's settings. None of the published lists are in it.
  * - **A config of one model runs as that model**, as a one-model baseline
  *   does: a rule with no entries makes no draft. A study of models alone
- *   against a one-model baseline (docs/local-session-import.md, piece 9) so
+ *   against a one-model baseline (docs/internal/local-session-import.md, piece 9) so
  *   needs no published routing, no classifier and no validator.
  * - **The base routing is a current-routing baseline's**: the published
  *   routing, with its lists replaced by the study's own when it gives them

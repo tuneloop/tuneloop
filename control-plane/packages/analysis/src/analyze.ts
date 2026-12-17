@@ -1,5 +1,5 @@
 /**
- * One session's analysis, before any of it is written (docs/artifacts.md §3):
+ * One session's analysis, before any of it is written (docs/internal/artifacts.md §3):
  * its usage rows and the block each falls in, each call's block, the PRs its
  * tool calls created, merged or reviewed, and the ticket keys its own commits
  * and PR titles name.

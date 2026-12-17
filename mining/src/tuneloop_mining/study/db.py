@@ -1,4 +1,4 @@
-"""A study's work in Postgres (docs/studies.md): the gateway's `studies`,
+"""A study's work in Postgres (docs/internal/studies.md): the gateway's `studies`,
 `study_configs`, `study_sessions`, `session_prep` and `study_runs` (migration
 049), and `session_titles` (052).
 
@@ -43,7 +43,7 @@ class Study:
     # Its candidate configs' drafts: what a turn is compared with the baseline on.
     candidates: list[str]
     # Its candidate configs of one model each (a rule with no entries): every turn goes to that model, so none
-    # needs a draft to route it (docs/local-session-import.md, piece 9).
+    # needs a draft to route it (docs/internal/local-session-import.md, piece 9).
     models: list[str]
     # How many to keep at random, besides the sessions it was given by hand (AL-258).
     sessions_wanted: int

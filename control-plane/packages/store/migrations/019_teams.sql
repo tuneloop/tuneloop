@@ -1,4 +1,4 @@
--- Teams, their dated memberships, and the team-lead role (docs/metrics.md §2).
+-- Teams, their dated memberships, and the team-lead role (docs/internal/metrics.md §2).
 --
 -- A team is a set of people, and nothing else: no repos, no visibility level.
 -- Each person is on at most one team at a time. Only the control plane reads

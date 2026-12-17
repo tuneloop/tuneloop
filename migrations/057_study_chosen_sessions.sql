@@ -1,4 +1,4 @@
--- A study can be given sessions by hand (docs/studies.md, "Sessions chosen by
+-- A study can be given sessions by hand (docs/internal/studies.md, "Sessions chosen by
 -- hand"; AL-258), besides those it picks at random. The control plane writes
 -- each one's row as it makes the study, unlabelled; the mining service labels
 -- them first and keeps every one whose start resolves, touched by the rule or

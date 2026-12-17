@@ -1,7 +1,7 @@
 /**
  * What a configuration looks like on the wire.
  *
- * `docs/control-plane.md` states the rule plainly: *a provider serializes as
+ * `docs/internal/control-plane.md` states the rule plainly: *a provider serializes as
  * `{ credentialSet: true }`, never ciphertext and never plaintext.* **No API
  * path returns a credential.**
  *

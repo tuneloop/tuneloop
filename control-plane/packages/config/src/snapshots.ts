@@ -1,7 +1,7 @@
 /**
  * Compiled snapshots, as a fixture both languages read.
  *
- * `docs/control-plane.md` asks C1 to *compile a configuration through the new
+ * `docs/internal/control-plane.md` asks C1 to *compile a configuration through the new
  * pipeline and assert the snapshot matches what the Rust validator accepts,
  * then assert each of the ~15 invariants is rejected with the right structured
  * error*. The original wording said to compile the shipped
@@ -122,7 +122,7 @@ function signal(name: string, method: SignalRow['method'], values: string[], pos
  * block of the control plane's migration 011 (the latest to write it; 008 wrote
  * the first), which a Rust test holds equal to `Signals::seed()`. Not a copy typed out here -- a fixture that disagreed with
  * the seed would be modelling an organization that cannot exist, and one with
- * no classifier and edited signals is refused (`docs/signals.md` §10).
+ * no classifier and edited signals is refused (`docs/internal/signals.md` §10).
  */
 function seedSignals(): SignalRow[] {
   const sql = readFileSync(
