@@ -8,7 +8,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
 import { MasterKey } from '@tuneloop/cp-config'
 import { saveGithubApp, saveGithubInstallation, type GithubPull } from '@tuneloop/cp-store'
-import { githubPullsStatus, type PrCommit } from '@tuneloop/cp-store/pull-requests'
+import { githubPullsStatus, renameGithubRepo, type PrCommit } from '@tuneloop/cp-store/pull-requests'
 import { createTestDb, type TestDb } from '@tuneloop/cp-store/test-db'
 import { pollGithubDue, type GithubPollClient } from './github-poll'
 
@@ -45,6 +45,7 @@ function pull(number: number, updatedAt: string, over: Partial<GithubPull> = {})
 }
 
 interface FakeRepo {
+  id?: number
   fullName: string
   pulls: GithubPull[]
   /** What only `GET /pulls/{n}` adds. */
@@ -71,7 +72,13 @@ function fakeGithub(repos: FakeRepo[]) {
     async repositories(token: string) {
       expect(token).toBe('ghs_fake')
       return {
-        repos: fake.repos.map((r) => ({ fullName: r.fullName, private: true, archived: false, defaultBranch: 'main' })),
+        repos: fake.repos.map((r) => ({
+          ...(typeof r.id === 'number' ? { id: r.id } : {}),
+          fullName: r.fullName,
+          private: true,
+          archived: false,
+          defaultBranch: 'main',
+        })),
         total: fake.repos.length,
       }
     },
@@ -112,11 +119,23 @@ beforeEach(async () => {
     'pull_requests',
     'pr_commits',
     'artifacts',
+    'session_artifacts',
+    'block_artifacts',
     'pr_ticket',
     'github_missing_prs',
+    'pr_attributions',
+    'pr_attribution_lines',
+    'session_reference_lines',
+    'defects',
+    'sessions',
+    'study_sessions',
+    'repo_bundles',
+    'sandbox_recipes',
+    'recipe_requests',
   ]) {
     await t.db.run(`DELETE FROM ${table}`)
   }
+  await t.db.run(`INSERT INTO organizations (id, slug, name) VALUES ($1, 'acme', 'Acme') ON CONFLICT DO NOTHING`, [ORG])
   await saveGithubApp(
     t.db,
     KEY,
@@ -436,5 +455,231 @@ describe('a PR’s details', () => {
     )
     await poll(github)
     expect(github.calls.filter((c) => !c.startsWith('list'))).toEqual([])
+  })
+})
+
+describe('repository renames (keyed by GitHub numeric repository id)', () => {
+  it('moves cursor, PRs, artifacts, links, attributions, defects, sessions and recipes across a rename', async () => {
+    const mergedAt = hoursAgo(12)
+    const github = fakeGithub([
+      {
+        id: 77001,
+        fullName: 'Tuneloop/tuneloop-router',
+        pulls: [
+          pull(42, mergedAt, {
+            title: 'AL-10: ship router',
+            state: 'closed',
+            mergedAt,
+            closedAt: mergedAt,
+            htmlUrl: 'https://github.com/tuneloop/tuneloop-router/pull/42',
+          }),
+        ],
+        sizes: { 42: { additions: 50, deletions: 10, changedFiles: 2 } },
+        commits: {
+          42: [
+            {
+              sha: 'c42',
+              message: 'AL-10: ship router',
+              authorEmail: 'dev@tuneloop.io',
+              authorLogin: 'dev',
+              committerEmail: 'dev@tuneloop.io',
+              committerLogin: 'dev',
+              authoredAt: mergedAt,
+            },
+          ],
+        },
+      },
+    ])
+
+    await t.db.run(
+      `INSERT INTO artifacts (org_id, id, kind, repo, ident, external_id, producer)
+       VALUES ($1, 'pr:tuneloop/tuneloop-router:42', 'pr', 'tuneloop/tuneloop-router', '42',
+               'https://github.com/tuneloop/tuneloop-router/pull/42', 'outcomes-git')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 'sess_1', 'pr:tuneloop/tuneloop-router:42', 'created', 'explicit', 'outcomes-git')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO block_artifacts (org_id, session_id, block_idx, artifact_id, role, source, producer)
+       VALUES ($1, 'sess_1', 0, 'pr:tuneloop/tuneloop-router:42', 'created', 'explicit', 'outcomes-git')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO pr_attributions (org_id, repo_owner, repo_name, number, version, computed_at, added_total, added_ai)
+       VALUES ($1, 'tuneloop', 'tuneloop-router', 42, 1, now(), 50, 40)`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO pr_attribution_lines (org_id, repo_owner, repo_name, number, path, line_hash, side, session_id)
+       VALUES ($1, 'tuneloop', 'tuneloop-router', 42, 'src/main.rs', 'lh1', 'added', 'sess_1')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO session_reference_lines (org_id, session_id, repo_owner, repo_name, path, side, line_hash, nth)
+       VALUES ($1, 'sess_1', 'tuneloop', 'tuneloop-router', 'src/main.rs', 'added', 'lh1', 0)`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO defects (org_id, ticket_key, status, fix_repo_owner, fix_repo_name, fix_number, fix_url,
+                            origin_repo_owner, origin_repo_name, origin_number, origin_url)
+       VALUES ($1, 'AL-99', 'linked', 'tuneloop', 'tuneloop-router', 42,
+               'https://github.com/tuneloop/tuneloop-router/pull/42',
+               'tuneloop', 'tuneloop-router', 40,
+               'https://github.com/tuneloop/tuneloop-router/pull/40')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO sessions (org_id, session_id, source, first_request_at, last_request_at, repo)
+       VALUES ($1, 'sess_1', 'claude-code', now(), now(), 'tuneloop/tuneloop-router')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO sandbox_recipes (org_id, repo, version, dockerfile, install, read_at, written_by, provider, base_image, status)
+       VALUES ($1, 'tuneloop/tuneloop-router', 1, 'ARG BASE\\nFROM \${BASE}', 'cargo fetch', 'abc', 'agent', 'modal', 'base:1', 'ready')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO recipe_requests (org_id, reason, repos)
+       VALUES ($1, 'study', '["tuneloop/tuneloop-router", "other/repo"]'::jsonb)`,
+      [ORG],
+    )
+
+    await poll(github)
+
+    // Rename on GitHub: same repository id 77001, new full_name `Tuneloop/tuneloop`, plus an historical >30d PR #5.
+    await t.db.run(
+      `INSERT INTO pull_requests (org_id, repo_owner, repo_name, number, artifact_id, title, state, merged_at, updated_at)
+       VALUES ($1, 'tuneloop', 'tuneloop-router', 5, 'pr:tuneloop/tuneloop-router:5', 'Ancient PR', 'merged', $2, $2)`,
+      [ORG, hoursAgo(24 * 120)],
+    )
+    github.calls.length = 0
+    github.repos[0]!.fullName = 'Tuneloop/tuneloop'
+    await later()
+    await poll(github)
+
+    // Kept the cursor (only 1 list page read, no full re-backfill), and updated github_repos in place.
+    expect(github.calls.filter((c) => c.startsWith('list'))).toEqual(['list tuneloop/tuneloop 1'])
+    expect(await t.db.all(`SELECT repo_owner, repo_name, github_id FROM github_repos`)).toEqual([
+      { repo_owner: 'tuneloop', repo_name: 'tuneloop', github_id: 77001 },
+    ])
+
+    // Both recent PR #42 and >30d historical PR #5 moved to tuneloop/tuneloop.
+    expect(
+      await t.db.all(`SELECT repo_owner, repo_name, number, artifact_id FROM pull_requests ORDER BY number`),
+    ).toEqual([
+      { repo_owner: 'tuneloop', repo_name: 'tuneloop', number: 5, artifact_id: 'pr:tuneloop/tuneloop:5' },
+      { repo_owner: 'tuneloop', repo_name: 'tuneloop', number: 42, artifact_id: 'pr:tuneloop/tuneloop:42' },
+    ])
+    expect(await t.db.get(`SELECT repo, external_id FROM artifacts WHERE id = 'pr:tuneloop/tuneloop:42'`)).toEqual({
+      repo: 'tuneloop/tuneloop',
+      external_id: 'https://github.com/tuneloop/tuneloop/pull/42',
+    })
+    expect(await t.db.get(`SELECT artifact_id FROM session_artifacts WHERE session_id = 'sess_1'`)).toEqual({
+      artifact_id: 'pr:tuneloop/tuneloop:42',
+    })
+    expect(await t.db.get(`SELECT artifact_id FROM block_artifacts WHERE session_id = 'sess_1'`)).toEqual({
+      artifact_id: 'pr:tuneloop/tuneloop:42',
+    })
+    expect(await t.db.get(`SELECT pr_id FROM pr_ticket WHERE ticket_id = 'jira:AL-10'`)).toEqual({
+      pr_id: 'pr:tuneloop/tuneloop:42',
+    })
+    expect(await t.db.get(`SELECT repo_name, added_ai FROM pr_attributions WHERE number = 42`)).toEqual({
+      repo_name: 'tuneloop',
+      added_ai: 40,
+    })
+    expect(await t.db.get(`SELECT repo_name FROM pr_attribution_lines WHERE number = 42`)).toEqual({
+      repo_name: 'tuneloop',
+    })
+    expect(await t.db.get(`SELECT repo_name FROM session_reference_lines WHERE session_id = 'sess_1'`)).toEqual({
+      repo_name: 'tuneloop',
+    })
+    expect(
+      await t.db.get(
+        `SELECT fix_repo_name, fix_url, origin_repo_name, origin_url FROM defects WHERE ticket_key = 'AL-99'`,
+      ),
+    ).toEqual({
+      fix_repo_name: 'tuneloop',
+      fix_url: 'https://github.com/tuneloop/tuneloop/pull/42',
+      origin_repo_name: 'tuneloop',
+      origin_url: 'https://github.com/tuneloop/tuneloop/pull/40',
+    })
+    expect(await t.db.get(`SELECT repo FROM sessions WHERE session_id = 'sess_1'`)).toEqual({
+      repo: 'Tuneloop/tuneloop',
+    })
+    expect(await t.db.get(`SELECT repo FROM sandbox_recipes WHERE version = 1`)).toEqual({
+      repo: 'Tuneloop/tuneloop',
+    })
+    expect(await t.db.get(`SELECT repos FROM recipe_requests`)).toEqual({
+      repos: ['Tuneloop/tuneloop', 'other/repo'],
+    })
+  })
+
+  it('orders a double-rename (A -> A-legacy and A-router -> A) without mixing the two repos', async () => {
+    const github = fakeGithub([
+      { id: 111, fullName: 'tuneloop/tuneloop', pulls: [pull(1, hoursAgo(2), { title: 'Old CLI PR' })] },
+      { id: 222, fullName: 'tuneloop/tuneloop-router', pulls: [pull(1, hoursAgo(1), { title: 'Gateway PR' })] },
+    ])
+    await poll(github)
+
+    // Rename 111 -> tuneloop-session-analyzer and 222 -> tuneloop in the same poll interval.
+    github.repos[0]!.fullName = 'tuneloop/tuneloop-session-analyzer'
+    github.repos[1]!.fullName = 'tuneloop/tuneloop'
+    await later()
+    await poll(github)
+
+    expect(await t.db.all(`SELECT repo_name, github_id FROM github_repos ORDER BY repo_name`)).toEqual([
+      { repo_name: 'tuneloop', github_id: 222 },
+      { repo_name: 'tuneloop-session-analyzer', github_id: 111 },
+    ])
+    expect(await t.db.all(`SELECT repo_name, number, title FROM pull_requests ORDER BY repo_name`)).toEqual([
+      { repo_name: 'tuneloop', number: 1, title: 'Gateway PR' },
+      { repo_name: 'tuneloop-session-analyzer', number: 1, title: 'Old CLI PR' },
+    ])
+  })
+
+  it('reconciles overlapping rows cleanly when renameGithubRepo runs after a post-rename poll', async () => {
+    // Simulate a rename that happened before github_id existed: both old and new rows exist for PR #10.
+    await t.db.run(
+      `INSERT INTO github_repos (org_id, repo_owner, repo_name, cursor, github_id)
+       VALUES ($1, 'tuneloop', 'tuneloop', now(), 77001)`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO pull_requests (org_id, repo_owner, repo_name, number, artifact_id, title, state, merged_at)
+       VALUES ($1, 'tuneloop', 'tuneloop-router', 10, 'pr:tuneloop/tuneloop-router:10', 'PR 10', 'merged', now()),
+              ($1, 'tuneloop', 'tuneloop', 10, 'pr:tuneloop/tuneloop:10', 'PR 10', 'merged', now()),
+              ($1, 'tuneloop', 'tuneloop-router', 3, 'pr:tuneloop/tuneloop-router:3', 'Old PR 3', 'merged', now() - interval '60 days')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO artifacts (org_id, id, kind, repo, ident, status, producer)
+       VALUES ($1, 'pr:tuneloop/tuneloop-router:10', 'pr', 'tuneloop/tuneloop-router', '10', 'merged', 'outcomes-git'),
+              ($1, 'pr:tuneloop/tuneloop:10', 'pr', 'tuneloop/tuneloop', '10', 'merged', 'outcomes-git')`,
+      [ORG],
+    )
+    await t.db.run(
+      `INSERT INTO session_artifacts (org_id, session_id, artifact_id, role, source, producer)
+       VALUES ($1, 's_old', 'pr:tuneloop/tuneloop-router:10', 'created', 'explicit', 'outcomes-git'),
+              ($1, 's_old', 'pr:tuneloop/tuneloop:10', 'created', 'explicit', 'outcomes-git'),
+              ($1, 's_only_old', 'pr:tuneloop/tuneloop-router:10', 'reviewed', 'explicit', 'outcomes-git')`,
+      [ORG],
+    )
+
+    await renameGithubRepo(t.db, ORG, 'tuneloop/tuneloop-router', 'tuneloop/tuneloop')
+
+    expect(await t.db.all(`SELECT repo_name, number FROM pull_requests ORDER BY number`)).toEqual([
+      { repo_name: 'tuneloop', number: 3 },
+      { repo_name: 'tuneloop', number: 10 },
+    ])
+    expect(await t.db.all(`SELECT id FROM artifacts ORDER BY id`)).toEqual([{ id: 'pr:tuneloop/tuneloop:10' }])
+    expect(
+      await t.db.all(`SELECT session_id, artifact_id, role FROM session_artifacts ORDER BY session_id, role`),
+    ).toEqual([
+      { session_id: 's_old', artifact_id: 'pr:tuneloop/tuneloop:10', role: 'created' },
+      { session_id: 's_only_old', artifact_id: 'pr:tuneloop/tuneloop:10', role: 'reviewed' },
+    ])
   })
 })

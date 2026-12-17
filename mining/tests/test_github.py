@@ -89,6 +89,7 @@ def test_a_token_is_asked_for_the_installation_as_the_app_and_read_with_its_expi
 
 def test_repos_are_read_a_page_at_a_time_until_the_last():
     repo = lambda n: {
+        "id": 1000 + n,
         "full_name": f"acme/r{n}",
         "default_branch": "main",
         "clone_url": f"https://github.com/acme/r{n}.git",
@@ -100,7 +101,7 @@ def test_repos_are_read_a_page_at_a_time_until_the_last():
     )
     repos = app(http).repos(github.Token("ghs_abc", time.time() + 3600))
     assert len(repos) == 101
-    assert repos[0] == github.Repo("acme/r0", "main", "https://github.com/acme/r0.git", archived=True)
+    assert repos[0] == github.Repo("acme/r0", "main", "https://github.com/acme/r0.git", archived=True, id=1000)
     assert [u for _, u, _ in http.asked] == [
         "https://api.github.com/installation/repositories?per_page=100&page=1",
         "https://api.github.com/installation/repositories?per_page=100&page=2",

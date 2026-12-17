@@ -141,12 +141,7 @@ export async function pollGithubOrg(
     if (!app?.installationId) return
     const token = await github.installationToken(appJwt(app.clientId, app.pem), app.installationId)
     const listed = await github.repositories(token)
-    await saveGithubRepos(
-      db,
-      orgId,
-      listed.repos.map((r) => r.fullName),
-      listed.repos.length >= listed.total,
-    )
+    await saveGithubRepos(db, orgId, listed.repos, listed.repos.length >= listed.total)
 
     const touched: PrRef[] = []
     for (const repo of await githubReposOf(db, orgId)) {

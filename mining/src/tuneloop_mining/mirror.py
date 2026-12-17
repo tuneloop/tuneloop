@@ -72,6 +72,10 @@ IMPORTED = "refs/imported/"
 _IMPORTED_AS = {"refs/heads/": "heads/", "refs/remotes/origin/": "remotes/origin/", "refs/tuneloop/kept/": "kept/"}
 # In a mirror's git dir: the bundles it has taken (`Mirrors.intake`), by id.
 TAKEN = "tuneloop-bundles.json"
+# In a mirror's git dir: GitHub's immutable numeric repository id, so a renamed repo moves its mirror in place.
+GITHUB_ID = "tuneloop-github-id"
+# Under `<root>/<org>/`: `{old_lower: current_full_name}` recorded when a mirror is renamed.
+ALIASES = "tuneloop-aliases.json"
 
 # A remote as a URL (`https://`, `ssh://`, `git://`; a user and a port are no part of the name), or scp-like
 # (`[user@]host:path`, as git also prints a push's `To github.com:owner/name.git`). A local path is no remote.
@@ -214,6 +218,21 @@ class Mirror:
         except (OSError, ValueError):
             return []
         return [b for b in record if isinstance(b, str)] if isinstance(record, list) else []
+
+    def github_id(self) -> int | None:
+        """GitHub's numeric repository id recorded for this mirror, or None."""
+        try:
+            return int((self.path / GITHUB_ID).read_text().strip())
+        except (OSError, ValueError):
+            return None
+
+    def set_github_id(self, repo_id: int | None) -> None:
+        """Record GitHub's numeric repository id inside this mirror."""
+        if repo_id is None or self.github_id() == repo_id:
+            return
+        partial = self.path / f"{GITHUB_ID}.writing"
+        partial.write_text(f"{repo_id}\n")
+        os.replace(partial, self.path / GITHUB_ID)
 
     def branch_ref(self, branch: str, at: float | None = None) -> str:
         """The ref to read `branch` at (as `branches` picks it for `at`), else the name as given."""
@@ -379,15 +398,46 @@ class Mirrors:
                 if f.endswith(".git"):
                     path = Path(here) / f
                     out.append(Mirror(path, path.relative_to(base).as_posix().removesuffix(".git"), self.token))
-            folders[:] = [f for f in folders if not f.endswith((".git", ".cloning"))]
+            folders[:] = [f for f in folders if not f.endswith((".git", ".cloning", ".renaming"))]
         return sorted(out, key=lambda m: m.name)
+
+    def aliases(self) -> dict[str, str]:
+        """{old_lower: current_full_name} for mirrors moved across GitHub repository renames."""
+        try:
+            raw = json.loads((self.root / self.org / ALIASES).read_text())
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(raw, dict):
+            return {}
+        return {k.lower(): v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
+
+    def record_alias(self, old_name: str, new_name: str) -> None:
+        """Record that `old_name` moved to `new_name`, updating transitive aliases (`A -> B -> C` => `A -> C`)."""
+        old_l, new_l = old_name.lower(), new_name.lower()
+        if old_l == new_l:
+            return
+        mapping = {k: (new_name if v.lower() == old_l else v) for k, v in self.aliases().items() if k != new_l}
+        mapping[old_l] = new_name
+        base = self.root / self.org
+        base.mkdir(parents=True, exist_ok=True)
+        partial = base / f"{ALIASES}.writing"
+        partial.write_text(json.dumps(mapping, sort_keys=True))
+        os.replace(partial, base / ALIASES)
 
     def at(self, name: str) -> Mirror:
         """The mirror `name` has, or would have: where `open` and `intake` lay it out."""
         return Mirror(self.root / self.org / f"{name}.git", name, self.token)
 
     def named(self, full_name: str | None) -> Mirror | None:
-        return next((m for m in self.all() if full_name and m.name.lower() == full_name.lower()), None)
+        if not full_name:
+            return None
+        held = self.all()
+        direct = next((m for m in held if m.name.lower() == full_name.lower()), None)
+        if direct is not None:
+            return direct
+        if target := self.aliases().get(full_name.lower()):
+            return next((m for m in held if m.name.lower() == target.lower()), None)
+        return None
 
     def holding(self, rev: str | None) -> tuple[Mirror, str] | None:
         """Which mirror holds the commit `rev` names, and its full hash."""
@@ -396,10 +446,89 @@ class Mirrors:
                 return m, sha
         return None
 
-    def open(self, full_name: str, url: str) -> Mirror:
+    def _move_mirror(self, src_path: Path, old_name: str, new_name: str) -> None:
+        """Move or merge an existing mirror directory `src_path` (`old_name`) into `<new_name>.git` and record an alias."""
+        dst_path = self.root / self.org / f"{new_name}.git"
+        if src_path.resolve() != dst_path.resolve():
+            dst_path.parent.mkdir(parents=True, exist_ok=True)
+            if (dst_path / "HEAD").exists():
+                # Destination already exists (e.g. created by an import bundle or a post-rename clone before id was known):
+                # carry over seen and imported refs so historical branch tips are never lost, then remove the old dir.
+                dst = Mirror(dst_path, new_name, self.token)
+                dst.must(
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    str(src_path),
+                    f"+{SEEN}*:{SEEN}*",
+                    f"+{IMPORTED}*:{IMPORTED}*",
+                    what="merge refs from the renamed mirror",
+                )
+                shutil.rmtree(src_path, ignore_errors=True)
+            else:
+                src_path.rename(dst_path)
+            # Clean up an empty old owner directory if the repository also transferred owners.
+            try:
+                if src_path.parent != self.root / self.org and not any(src_path.parent.iterdir()):
+                    src_path.parent.rmdir()
+            except OSError:
+                pass
+        self.record_alias(old_name, new_name)
+
+    def _reconcile_renames(self, repos) -> None:
+        """Move mirrors whose GitHub numeric repository id arrived under a new `full_name`, ordering vacated paths first."""
+        by_id: dict[int, Mirror] = {}
+        by_slug: dict[str, Mirror] = {}
+        for m in self.all():
+            by_slug[m.name.lower()] = m
+            if (gid := m.github_id()) is not None:
+                by_id[gid] = m
+        incoming_ids = {r.id for r in repos if getattr(r, "id", None) is not None}
+        pending = {
+            r.id: r
+            for r in repos
+            if getattr(r, "id", None) is not None and r.id in by_id and by_id[r.id].name.lower() != r.full_name.lower()
+        }
+        while pending:
+            progressed = False
+            for gid, r in list(pending.items()):
+                target_slug = r.full_name.lower()
+                occupant = by_slug.get(target_slug)
+                occ_id = occupant.github_id() if occupant is not None else None
+                # Wait if destination holds a *different* repo that is also in this installation (e.g. A->A-old, B->A).
+                if occupant is not None and occ_id is not None and occ_id != gid and occ_id in incoming_ids:
+                    continue
+                if occupant is not None and occ_id is not None and occ_id != gid and occ_id not in incoming_ids:
+                    # Old uninstalled repo occupied this name: park it out of the way rather than merging histories.
+                    parked = f"{r.full_name}__uninstalled_{occ_id}"
+                    self._move_mirror(occupant.path, occupant.name, parked)
+                    by_slug.pop(target_slug, None)
+                    by_id.pop(occ_id, None)
+                prev = by_id[gid]
+                self._move_mirror(prev.path, prev.name, r.full_name)
+                by_slug.pop(prev.name.lower(), None)
+                moved = Mirror(self.root / self.org / f"{r.full_name}.git", r.full_name, self.token)
+                by_slug[target_slug] = moved
+                by_id[gid] = moved
+                del pending[gid]
+                progressed = True
+            if not progressed:
+                # Break a pure rename cycle (A->B, B->A) by parking one mirror in a `.renaming` staging path.
+                gid, _ = next(iter(pending.items()))
+                prev = by_id[gid]
+                staged_path = prev.path.with_name(f"{prev.path.stem}.{gid}.renaming")
+                shutil.rmtree(staged_path, ignore_errors=True)
+                prev.path.rename(staged_path)
+                by_slug.pop(prev.name.lower(), None)
+                by_id[gid] = Mirror(staged_path, prev.name, self.token)
+
+    def open(self, full_name: str, url: str, repo_id: int | None = None) -> Mirror:
         """The repo's mirror, cloned if it is not here yet and fetched if it
         is. `full_name` is `owner/name`; `url` is what to clone."""
         mirror = Mirror(self.root / self.org / f"{full_name}.git", full_name, self.token)
+        if not (mirror.path / "HEAD").exists() and repo_id is not None:
+            if prev := next((m for m in self.all() if m.github_id() == repo_id), None):
+                self._move_mirror(prev.path, prev.name, full_name)
         if (mirror.path / "HEAD").exists():
             if mirror.has_origin():
                 # The URL again, in case the repo was renamed or moved since.
@@ -426,7 +555,9 @@ class Mirrors:
                 cwd=partial.path.parent,
             )
             _fetch_what_github_serves(partial)
+            partial.set_github_id(repo_id)
             partial.path.rename(mirror.path)
+        mirror.set_github_id(repo_id)
         return mirror
 
     def intake(
@@ -492,9 +623,10 @@ class Mirrors:
         requests GitHub won't list, or whose contents won't come, is synced
         still, and comes back with that error."""
         out = []
+        self._reconcile_renames(repos)
         for repo in repos:
             try:
-                mirror = self.open(repo.full_name, repo.clone_url)
+                mirror = self.open(repo.full_name, repo.clone_url, repo_id=getattr(repo, "id", None))
                 if not repo.default_branch:
                     raise MirrorError("no default branch to point the mirror at")
                 mirror.must("symbolic-ref", "HEAD", f"refs/heads/{repo.default_branch}", what="set the default branch")

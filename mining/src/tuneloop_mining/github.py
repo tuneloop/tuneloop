@@ -42,6 +42,7 @@ class Repo:
     default_branch: str
     clone_url: str
     archived: bool = False
+    id: int | None = None  # GitHub's immutable numeric repository id; None when unlisted
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,11 @@ class App:
                 raise GitHubError(f"GitHub answered with no repositories: {json.dumps(answer)[:300]}")
             for r in listed:
                 try:
-                    repos.append(Repo(r["full_name"], r["default_branch"], r["clone_url"], bool(r.get("archived"))))
+                    rid = r.get("id")
+                    repo_id = rid if isinstance(rid, int) and not isinstance(rid, bool) else None
+                    repos.append(
+                        Repo(r["full_name"], r["default_branch"], r["clone_url"], bool(r.get("archived")), id=repo_id)
+                    )
                 except KeyError as e:
                     raise GitHubError(f"a repository with no `{e.args[0]}`") from None
             if page * PER_PAGE >= int(answer.get("total_count") or 0):

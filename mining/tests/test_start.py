@@ -761,3 +761,76 @@ def test_a_harness_that_starts_each_command_afresh_runs_it_from_its_workdir_or_t
     start = resolve(d, m, started=DAY(2))
     found = others(d, start, m, started=DAY(2))
     assert found.unmirrored == ["/Users/b/secret", "/Users/b/tools/vault"]
+
+
+def test_a_new_commit_pushed_after_a_repo_rename_resolves_even_when_the_checkout_keeps_the_old_remote(
+    mirrors, tmp_path
+):
+    """When a repo is renamed (`acme/router` -> `acme/platform`), a stale mirror under the old name may lack a new
+    commit while the developer's local checkout still sends the old remote URL. `resolve` falls back to the mirror
+    holding the commit rather than failing on the frozen old mirror."""
+    m, commits = mirrors
+    work = tmp_path / "work"
+    (work / "crates" / "core" / "lib.rs").write_text("// post-rename\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "after rename", when=DAY(5))
+    post_rename = git(work, "rev-parse", "HEAD")
+
+    # Clone the updated repo as `acme/platform.git` while leaving `acme/router.git` frozen at DAY(3).
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(tmp_path / "mirrors" / "org1" / "acme" / "platform.git"))
+
+    got = resolve(
+        doc(
+            {
+                "source": "codex_header",
+                "cwd": "/Users/b/projects/router",
+                "remote": "git@github.com:acme/router.git",
+                "branch": "main",
+                "commit": post_rename,
+            }
+        ),
+        m,
+        started=DAY(6),
+    )
+    assert (got.repo, got.commit, got.guessed) == ("acme/platform", post_rename, False)
+
+
+def test_a_recorded_rename_alias_resolves_old_remotes_and_old_folder_names(tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    git(work, "init", "-q", "-b", "main")
+    git(work, "config", "user.email", "t@t")
+    git(work, "config", "user.name", "t")
+    (work / "README.md").write_text("# tuneloop\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "init", when=DAY(1))
+    sha = git(work, "rev-parse", "HEAD")
+
+    root = tmp_path / "mirrors"
+    (root / "org1" / "tuneloop").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", "--bare", str(work), str(root / "org1" / "tuneloop" / "tuneloop.git"))
+    m = Mirrors(root, "org1")
+    m.record_alias("tuneloop/tuneloop-router", "tuneloop/tuneloop")
+
+    # 1. Session whose remote still says tuneloop-router.git
+    by_remote = resolve(
+        doc(
+            {
+                "source": "codex_header",
+                "cwd": "/Users/b/projects/tuneloop-router",
+                "remote": "git@github.com:tuneloop/tuneloop-router.git",
+                "commit": sha,
+            }
+        ),
+        m,
+        started=DAY(2),
+    )
+    assert (by_remote.repo, by_remote.commit) == ("tuneloop/tuneloop", sha)
+
+    # 2. Session with working directory alone (`rev=None`) still named `tuneloop-router`
+    by_folder = resolve(
+        doc({"source": "working_directory", "cwd": "/Users/b/projects/tuneloop-router"}),
+        m,
+        started=DAY(2),
+    )
+    assert (by_folder.repo, by_folder.commit, by_folder.guessed) == ("tuneloop/tuneloop", sha, True)

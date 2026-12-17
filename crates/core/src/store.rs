@@ -319,6 +319,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "076_antigravity_harness",
         include_str!("../../../migrations/076_antigravity_harness.sql"),
     ),
+    (
+        "077_github_repo_id",
+        include_str!("../../../migrations/077_github_repo_id.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
