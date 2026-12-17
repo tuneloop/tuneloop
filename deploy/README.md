@@ -1,6 +1,6 @@
 # Building and deploying
 
-Client setup lives in [CONNECT.md](CONNECT.md). This is the other half: getting
+Client setup lives in [../docs/user/integrations/overview.md](../docs/user/integrations/overview.md). This is the other half: getting
 a new build into the cluster.
 
 ## Builder — once per machine
