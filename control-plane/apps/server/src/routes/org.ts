@@ -86,7 +86,7 @@ export function registerOrgRoutes(app: FastifyInstance, deps: OrgDeps): void {
   })
 
   /**
-   * The identity you commit under (docs/artifacts.md §6): an email or a GitHub
+   * The identity you commit under (docs/internal/artifacts.md §6): an email or a GitHub
    * username, matched to the commits of pull requests in place of your sign-in
    * email. Your own only: there is no route that takes another person's id, and
    * owners and admins don't set it for anyone else for now.

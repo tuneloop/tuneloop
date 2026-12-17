@@ -1,7 +1,7 @@
 /**
  * The cross-implementation crypto vector, as a fixture both languages read.
  *
- * `docs/control-plane.md` calls the GCM tag placement the highest-risk detail
+ * `docs/internal/control-plane.md` calls the GCM tag placement the highest-risk detail
  * in the project and asks for a vector produced by the TypeScript side and
  * checked into the Rust tree **before the gateway reads its first snapshot**.
  * R1 shipped that as a standalone `sealed-vectors.mjs`; C2 replaced it with

@@ -18,7 +18,7 @@ import type { DB, PgHandle } from './db'
 import { newUserId } from './ids'
 import { revokeUserKeys } from './keys'
 
-/** `team-lead`: a member who also sees their current team's sessions and numbers (docs/metrics.md §2). */
+/** `team-lead`: a member who also sees their current team's sessions and numbers (docs/internal/metrics.md §2). */
 export type OrgRole = 'owner' | 'admin' | 'team-lead' | 'member'
 export type UserStatus = 'pending' | 'active'
 
@@ -188,7 +188,7 @@ const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
 
 /**
  * The identity a person commits under, as typed, in the shape its readers take
- * (docs/artifacts.md §6): a value with an `@` is an email, kept as typed and
+ * (docs/internal/artifacts.md §6): a value with an `@` is an email, kept as typed and
  * trimmed; anything else is a GitHub username, kept without a leading `@`; blank
  * is unset, which means the sign-in email. `value` null: blank. `error`: neither
  * shape.

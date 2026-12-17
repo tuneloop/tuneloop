@@ -1,4 +1,4 @@
-"""One cell end to end (docs/task-replay.md §5), on a session's prep as a study
+"""One cell end to end (docs/internal/task-replay.md §5), on a session's prep as a study
 run hands it one, against a real Postgres (TUNELOOP_TEST_DATABASE_URL) with fake
 sandboxes, a fake relay that also writes the gateway's capture, and fake models
 for the simulated user. The grader phase is the caller's (`study/grade.py`, in

@@ -1,4 +1,4 @@
-"""Sandbox providers (docs/session-analytics.md, E5). The contract is base.py.
+"""Sandbox providers (docs/internal/session-analytics.md, E5). The contract is base.py.
 
 An organization uses one provider, and each provider's snapshots are in its
 own native format: an image in our registry (kubernetes), a local image

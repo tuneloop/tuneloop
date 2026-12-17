@@ -1,4 +1,4 @@
-"""Replay's Postgres (docs/studies.md): the gateway's `replay_ratings`,
+"""Replay's Postgres (docs/internal/studies.md): the gateway's `replay_ratings`,
 `replay_task_prep` and `replay_env_cache` (migration 041) and `harness_images`
 (064), which a study's runs and judging share, and what the gateway captured
 of a run's or a comparison's calls (`requests`).
@@ -28,7 +28,7 @@ PREP_LEASE_S = 4 * 3600  # a session's prep, mining's (`tuneloop_mining.db.LEASE
 REFERENCE_LEASE_S = (
     15 * 60
 )  # a session's reference, renewed as it goes: mining's (`tuneloop_mining.db.LEASE_REFERENCE_S`)
-# A study's session run (docs/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
+# A study's session run (docs/internal/studies.md): renewed after every agent run, of at most `cell.SESSION_LIMITS`' two hours,
 # and long enough for the test stages around them.
 STUDY_RUN_LEASE_S = 4 * 3600
 _PART = "record -> 'request_headers' ->> 'x-tuneloop-replay-cell'"

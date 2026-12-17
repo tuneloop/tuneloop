@@ -18,7 +18,7 @@ use crate::turn::codex_user_goal;
 
 /// Provider-held state a request leans on, so its `input` is only what is
 /// new. Neither is used by any client seen through the gateway, and either may
-/// be; see docs/session-analytics.md, E2.
+/// be; see docs/internal/session-analytics.md, E2.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Continues {
     /// The reply with this id, and everything before it.

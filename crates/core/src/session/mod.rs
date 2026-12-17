@@ -1,4 +1,4 @@
-//! Sessions rebuilt from capture (docs/session-analytics.md, E2).
+//! Sessions rebuilt from capture (docs/internal/session-analytics.md, E2).
 //!
 //! The gateway is one more adapter for enterprise's session model: a source
 //! with no transcript file, whose sessions are rebuilt from the requests it

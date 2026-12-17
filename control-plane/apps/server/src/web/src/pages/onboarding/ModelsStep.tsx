@@ -1,5 +1,5 @@
 /**
- * Onboarding Step 3: Set up models to try (`docs/onboarding.md` §3.4).
+ * Onboarding Step 3: Set up models to try (`docs/internal/onboarding.md` §3.4).
  *
  * Lets the admin search models across the catalog, connect per-token provider
  * keys (auto-enabling their catalog models), choose 1–8 candidate models, and

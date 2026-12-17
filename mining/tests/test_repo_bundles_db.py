@@ -1,4 +1,4 @@
-"""Repos an import sent (`repo_bundles`, docs/local-session-import.md piece 6), taken into the organization's mirrors
+"""Repos an import sent (`repo_bundles`, docs/internal/local-session-import.md piece 6), taken into the organization's mirrors
 by the worker as it syncs them, with or without a GitHub App, against a real Postgres (TUNELOOP_TEST_DATABASE_URL)."""
 
 import json

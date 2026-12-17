@@ -1,4 +1,4 @@
--- Sessions rebuilt from capture (docs/session-analytics.md, E2).
+-- Sessions rebuilt from capture (docs/internal/session-analytics.md, E2).
 --
 -- Enterprise's `sessions` and `session_blobs`, ported: a summary row per
 -- session, and the rebuilt session document beside it, gzipped, so a list

@@ -1,5 +1,5 @@
 /**
- * The import client, served by the control plane (docs/local-session-import.md, piece 2): what the Import page
+ * The import client, served by the control plane (docs/internal/local-session-import.md, piece 2): what the Import page
  * shows, and the tarball `npx` installs from it.
  */
 import { gunzipSync } from 'node:zlib'

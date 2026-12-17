@@ -1,9 +1,9 @@
 /**
  * Settings → Analysis: two switches, each with its own model and key
  * (`analysis-setup.ts` in the store). `sessions`: whether the idle pass enriches
- * the organization's sessions (docs/artifacts.md §13). `defects`: whether the
+ * the organization's sessions (docs/internal/artifacts.md §13). `defects`: whether the
  * defect sweep asks a model where blame can't settle which PR introduced a bug
- * (docs/metrics.md §6).
+ * (docs/internal/metrics.md §6).
  *
  * - `GET /api/analysis`: each switch's setup, null while it is off; the models
  *   either may ask; the one offered by default, null when none of ours is

@@ -1,4 +1,4 @@
-"""A cell's score (docs/task-replay.md §5.7): the grader's answer, scored by its rubric, composed with the
+"""A cell's score (docs/internal/task-replay.md §5.7): the grader's answer, scored by its rubric, composed with the
 mechanical gates. Enterprise's `eval/taskreplay/verify.py`, its v2 path (`GRADER_SPECS`, `spec_for` for a v2
 task, `evaluate`) with only the checks that path runs; the judge checks of its older replays stay behind.
 

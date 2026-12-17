@@ -1,4 +1,4 @@
-"""What the grader is given (docs/task-replay.md §5.7): enterprise's tests for `grader.py`'s inputs
+"""What the grader is given (docs/internal/task-replay.md §5.7): enterprise's tests for `grader.py`'s inputs
 (`eval/taskreplay/replay/test_replay.py`: GraderInputs, EnvironmentJudgment), with the candidate's session
 as the gateway rebuilt it (§5.6) in place of Claude Code's stream output, so every harness's reads the same."""
 

@@ -1,5 +1,5 @@
 # `router sessions`: rebuild sessions from capture once they go quiet
-# (docs/session-analytics.md, E2).
+# (docs/internal/session-analytics.md, E2).
 #
 # Its own Deployment rather than a task in the gateway: a rebuild reads every
 # body in a session, and a long session's bodies add up to more than the

@@ -1,5 +1,5 @@
 """The organization's mining model, asked through the gateway
-(docs/session-analytics.md, E7). Enterprise's `mine/llm.py`, ported.
+(docs/internal/session-analytics.md, E7). Enterprise's `mine/llm.py`, ported.
 
 The model is the one the organization's admin picked on the Session Replay tab
 (`org_sandbox.mining_model`, a gateway id), one model for every step: a
@@ -9,7 +9,7 @@ control plane minted for that admin ("Mining"), so the gateway resolves the
 model, holds the provider's credential, translates to whatever wire the model
 speaks, and prices and records each call like any other. Every call says it
 isn't developer work, `x-tuneloop-synthetic: mining`
-(docs/synthetic-traffic.md), so the sessions the gateway rebuilds from mining's
+(docs/internal/synthetic-traffic.md), so the sessions the gateway rebuilds from mining's
 calls are never studied.
 
 One shape of call, `structured`: a system prompt, context blocks (what other
@@ -74,7 +74,7 @@ class Model:
     ):
         """`headers` go on every call besides the key's: a replay's
         `x-tuneloop-synthetic` (in place of mining's) and the part of a cell
-        it is for (docs/task-replay.md §7). They never replace the key.
+        it is for (docs/internal/task-replay.md §7). They never replace the key.
 
         A busy or unreachable gateway is asked again `retries` times, the
         wait from `backoff` seconds doubling up to `BACKOFF_CAP_S`, each a

@@ -1,6 +1,6 @@
 /**
  * An organization's GitHub App: registered through GitHub's manifest flow, and
- * read back for Settings (docs/session-analytics.md, E4: the App and a repo
+ * read back for Settings (docs/internal/session-analytics.md, E4: the App and a repo
  * mirror). Rows live in the gateway's `org_github` and `github_setups`
  * (repo-root migrations/030_github.sql).
  *
@@ -90,7 +90,7 @@ const REPO_PAGES = 20
 /** GitHub's largest page, which the PR poll reads at. */
 export const GITHUB_PAGE_SIZE = 100
 
-/** A pull request as GitHub lists it, or returns it alone (docs/artifacts.md §4). */
+/** A pull request as GitHub lists it, or returns it alone (docs/internal/artifacts.md §4). */
 export interface GithubPull {
   number: number
   title: string | null

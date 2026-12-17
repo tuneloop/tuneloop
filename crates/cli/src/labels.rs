@@ -1,5 +1,5 @@
 //! `router labels`: an organization's sessions labelled with its own
-//! classifier, for task mining (docs/session-analytics.md, E7), and the labels
+//! classifier, for task mining (docs/internal/session-analytics.md, E7), and the labels
 //! printed.
 //!
 //! The mining service (`mining/`) segments a dataset's sessions into tasks on
@@ -27,14 +27,14 @@
 //!   draft id, as the gateway would route it ([`routes`]). A study compares
 //!   each candidate's lists with its baseline's (the base routing's draft, or
 //!   a one-model baseline's model) to find the sessions its rule touches
-//!   (docs/studies.md). A draft that won't load against the published
+//!   (docs/internal/studies.md). A draft that won't load against the published
 //!   configuration is refused before anything is labelled.
 //!
 //! Or `{"refused": reason}` when the organization can't be labelled for: no
 //! published configuration, no classifier, or one that won't build. With no
 //! sessions it only states the question, and asks the model nothing.
 //!
-//! **Imported sessions too** (docs/local-session-import.md). A session the
+//! **Imported sessions too** (docs/internal/local-session-import.md). A session the
 //! control plane imported from a transcript has no requests to claim, so its
 //! turns are the ones its document declares, keyed by the id it names each
 //! by (the turn's first message's), and each is read as a captured opener is
@@ -449,7 +449,7 @@ mod tests {
     }
 
     /// A study picks the sessions its rule touches by routing each labelled
-    /// turn with each of its drafts (docs/studies.md): every turn gets the
+    /// turn with each of its drafts (docs/internal/studies.md): every turn gets the
     /// models of the list each draft's own rules pick, narrowest match and
     /// all, and a turn with no labels gets each one's default.
     #[test]

@@ -1,5 +1,5 @@
 /**
- * The Jira poll (docs/artifacts.md §7), against a fake Jira behind `fetch`: it
+ * The Jira poll (docs/internal/artifacts.md §7), against a fake Jira behind `fetch`: it
  * signs in first, through the site or Atlassian's API as the token needs; a
  * ticket first linked is read whole, one already read is read again only when
  * Jira changed it, a key Jira won't show keeps its links and is asked about

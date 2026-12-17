@@ -21,7 +21,7 @@ export interface Viewer {
   orgId: string
   role: OrgRole
   /**
-   * The team they are on now (docs/metrics.md §2). Only a team lead's is ever
+   * The team they are on now (docs/internal/metrics.md §2). Only a team lead's is ever
    * read; absent is no team, so a viewer built without it fails closed to a
    * member's view.
    */
@@ -48,7 +48,7 @@ export function canReadConfig(viewer: Viewer): boolean {
 /**
  * Read the organization's usage and spend.
  *
- * Every role, a departure from `docs/control-plane.md`'s sketch of own usage.
+ * Every role, a departure from `docs/internal/control-plane.md`'s sketch of own usage.
  * Keys now identify their creators, but this screen still shows organization
  * spend, including older requests attributed only by their key prefix.
  *
@@ -101,7 +101,7 @@ export function canManageTeams(viewer: Viewer): boolean {
 
 /**
  * Whose numbers a metric or the Artifacts tab is computed over
- * (docs/metrics.md §3): enterprise's `MetricScope`, without its repo axis.
+ * (docs/internal/metrics.md §3): enterprise's `MetricScope`, without its repo axis.
  *
  * - `team`: a team id, `NO_TEAM` (`'none'`, the sessions whose owner was on
  *   no team), or null for no narrowing;

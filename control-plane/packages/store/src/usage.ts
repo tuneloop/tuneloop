@@ -3,7 +3,7 @@
  *
  * **Fact tables only.** There is no rollup table, no materialized view and no
  * nightly job: every figure here is aggregated at read time from the rows the
- * gateway captured, filtered on `org_id`. That is `docs/control-plane.md`'s
+ * gateway captured, filtered on `org_id`. That is `docs/internal/control-plane.md`'s
  * instruction and it is the right one at this scale -- a pre-aggregate is a
  * second copy of the truth that goes stale, and the first thing anybody asks
  * of a usage screen is a cut nobody pre-computed.
@@ -222,7 +222,7 @@ export interface AutoRouting {
 
 /**
  * What routed traffic cost, against what it would have cost had every request
- * gone to the default model. **An estimate**: `docs/auto-routing.md` §10 --
+ * gone to the default model. **An estimate**: `docs/internal/auto-routing.md` §10 --
  * without a holdout arm the counterfactual is modelled, not measured.
  *
  * The method, and why each piece is there:
@@ -233,7 +233,7 @@ export interface AutoRouting {
  *   A request served on Opus 5.5 is the default's choice, and Opus 5.5 is
  *   *cheaper* than Opus 5 -- repricing it would credit routing with a saving it
  *   did not make. Matched on the model, whichever provider served it, since
- *   there are no tiers to match on (docs/tierless-routing.md).
+ *   there are no tiers to match on (docs/internal/tierless-routing.md).
  * - **Everything else is repriced at Opus 5 rates, token for token**, output
  *   included: it assumes Opus would have written as much.
  * - **The cache split is corrected at switches only.** A request whose

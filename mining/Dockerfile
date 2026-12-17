@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# The mining service (docs/session-analytics.md, E5 and E7). Python, with the
+# The mining service (docs/internal/session-analytics.md, E5 and E7). Python, with the
 # `router` binary beside it for what stays in Rust: labelling turns with the
 # organization's own classifier (`router labels`).
 #

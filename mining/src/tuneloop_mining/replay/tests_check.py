@@ -1,4 +1,4 @@
-"""What a repo's tests said (docs/task-replay.md §5.5): JUnit read back into
+"""What a repo's tests said (docs/internal/task-replay.md §5.5): JUnit read back into
 an outcome, and the pass-to-pass baseline a task's cells are measured
 against, and the gates that read a cell against it (`evaluate_p2p`,
 `evaluate_fail_on_base`). Enterprise's `eval/taskreplay/tests_check.py`, its

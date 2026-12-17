@@ -28,7 +28,7 @@ spec:
         app: control-plane
     spec:
       # Its own, for the blob store: it writes the repos an import sends
-      # (docs/local-session-import.md, piece 6). Below.
+      # (docs/internal/local-session-import.md, piece 6). Below.
       serviceAccountName: control-plane
       initContainers:
         # The control plane's own migration ledger, `control_plane_migrations`.
@@ -148,7 +148,7 @@ spec:
               cpu: 100m
               memory: 256Mi
             limits:
-              # Node plus Fastify plus a pg pool, and since docs/artifacts.md
+              # Node plus Fastify plus a pg pool, and since docs/internal/artifacts.md
               # the analysis loop, which parses each session's document whole:
               # 512Mi was OOM-killed on 2026-11-30 working through prod's
               # backlog, a 12 MB and a 39 MB (gzipped) document one after the
@@ -156,7 +156,7 @@ spec:
               # respecting for a different reason -- see `deploy/README.md` on
               # never running the CLI inside the gateway pod.
               #
-              # Since docs/artifacts.md §13 this pod does run the CLI: the idle
+              # Since docs/internal/artifacts.md §13 this pod does run the CLI: the idle
               # pass starts `router labels` for one session at a time, and the
               # child shares this cgroup. The 256Mi above the old 1Gi is for it.
               # It reads the blob store with the ServiceAccount's S3 access, as

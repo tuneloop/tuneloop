@@ -22,7 +22,7 @@ class Answer:
     """What `router labels` says about an organization's sessions."""
 
     spent_usd: float  # what labelling them cost
-    # With drafts asked for (a study's, docs/studies.md): each session's turns, by request, with the models of the
+    # With drafts asked for (a study's, docs/internal/studies.md): each session's turns, by request, with the models of the
     # list each draft's routing picks for it, by draft id.
     routes: dict[str, dict[str, dict[str, list[str]]]] = field(default_factory=dict)
 

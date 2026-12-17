@@ -945,7 +945,7 @@ mod tests {
         assert_eq!(orgs.len(), 0);
     }
 
-    // --- routing drafts (docs/draft-routing-configs.md) ---------------------
+    // --- routing drafts (docs/internal/draft-routing-configs.md) ---------------------
 
     #[tokio::test]
     async fn a_live_draft_is_built_beside_the_published_configuration() {

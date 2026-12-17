@@ -1,5 +1,5 @@
 """The Modal provider: sandboxes on the organization's own Modal account
-(docs/session-analytics.md, E5).
+(docs/internal/session-analytics.md, E5).
 
 The credentials are the organization's, passed in by the caller, never read
 from the environment: one deployment serves many organizations, each paying

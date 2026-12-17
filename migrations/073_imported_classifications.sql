@@ -1,4 +1,4 @@
--- Labels for imported turns (docs/local-session-import.md, "Still open for
+-- Labels for imported turns (docs/internal/local-session-import.md, "Still open for
 -- studies", 2).
 --
 -- A session the control plane imported from a transcript has no `requests`

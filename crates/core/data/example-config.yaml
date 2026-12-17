@@ -1,7 +1,7 @@
 # An example configuration, in the typed form `router publish --config` reads.
 #
 # Every provider names a `type:` from the catalog (crates/core/data/
-# providers.json, docs/provider-types-and-catalog.md), which fixes its wire,
+# providers.json, docs/internal/provider-types-and-catalog.md), which fixes its wire,
 # transport, base URL, billing and price list, and what each of its models is:
 # upstream id, wire, context window, capabilities. What is left here is an
 # instance name, a credential, a region for Bedrock, and which of the type's
@@ -65,7 +65,7 @@ classifier:
 # names `tuneloop-auto` gets one chosen from the lists below: the narrowest
 # rule that matches the turn names an ordered list of models, `default` takes
 # everything no rule decides, and a move between models is an escalation or a
-# downgrade by their output prices (docs/tierless-routing.md).
+# downgrade by their output prices (docs/internal/tierless-routing.md).
 #
 # `tuneloop-auto` is not a provider model and must not become one. It is
 # intercepted before the registry is asked, and appears in `GET /v1/models`

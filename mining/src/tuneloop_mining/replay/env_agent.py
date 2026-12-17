@@ -1,5 +1,5 @@
 """
-The environment agent (docs/task-replay.md §5.3): what a replay cell's outside calls get back. Enterprise's
+The environment agent (docs/internal/task-replay.md §5.3): what a replay cell's outside calls get back. Enterprise's
 `eval/taskreplay/replay/env_agent.py`, ported; its rules, prompts and decisions are unchanged. What changed:
 
   - it runs in the worker, one `Environment` per cell, where enterprise ran an HTTP service in a sidecar. The

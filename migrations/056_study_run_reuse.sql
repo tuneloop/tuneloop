@@ -1,5 +1,5 @@
 -- A study reuses a run an earlier study made of the same session the same way
--- (docs/studies.md, "Reusing runs"; AL-245), unless it is forced to run them
+-- (docs/internal/studies.md, "Reusing runs"; AL-245), unless it is forced to run them
 -- all again. Two runs are the same when their session, its harness, their
 -- configs' identities, their studies' simulator, environment and grader models,
 -- and the prep and grade versions they were made under all match. Which run a

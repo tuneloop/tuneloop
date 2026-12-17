@@ -1,5 +1,5 @@
 /**
- * Defect rate's read (docs/metrics.md §6): enterprise's
+ * Defect rate's read (docs/internal/metrics.md §6): enterprise's
  * composeDefectRate cases (defects.test.ts), ported, and the two reads it
  * composes, on this repository's scope.
  */

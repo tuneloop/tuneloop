@@ -1,7 +1,7 @@
 /**
  * Model providers, by catalog type or custom gateway.
  *
- * `docs/provider-types-and-catalog.md`: a catalog provider fixes its endpoint,
+ * `docs/internal/provider-types-and-catalog.md`: a catalog provider fixes its endpoint,
  * API format, billing basis, pricing, and capabilities; an account adds a
  * prefix, credential, optional region/endpoint, and enabled models. Provider
  * order determines priority when a client sends an unprefixed model ID.

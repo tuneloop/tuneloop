@@ -1,5 +1,5 @@
 /**
- * Onboarding Step 4: Consolidated Review & Run Study (`docs/onboarding.md` §3.5).
+ * Onboarding Step 4: Consolidated Review & Run Study (`docs/internal/onboarding.md` §3.5).
  *
  * Pre-selects sandbox infrastructure (Local Docker when offered), support/judge
  * models (`pickSupportAndJudgeModels`), and default judging rubrics so the

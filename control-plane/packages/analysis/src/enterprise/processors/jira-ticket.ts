@@ -1,6 +1,6 @@
 /**
  * From enterprise's `packages/core/src/processors/jira-ticket.ts`, two parts
- * (docs/artifacts.md §3):
+ * (docs/internal/artifacts.md §3):
  *
  * - `ticketBoundaryKind`, with the MCP and acli matchers it reads, so the block
  *   partition cuts where enterprise's does and porting the rest of the ticket
@@ -281,7 +281,7 @@ export function ticketBoundaryKind(tc: ToolCall): 'ticket_create' | 'ticket_tran
  * origin names the CARRIER, not the syntax that delivered it — a key in a commit
  * message is the same evidence however the shell got the text there.
  *
- * Ours: `branch` is not sighted yet (docs/artifacts.md §11).
+ * Ours: `branch` is not sighted yet (docs/internal/artifacts.md §11).
  */
 export type SightingOrigin = 'branch' | 'commit_message' | 'pr_title'
 
@@ -430,7 +430,7 @@ function prTitleKeys(raw: string): string[] {
  * are already read by the commit arm.
  *
  * Ours: enterprise's first line, the session's branch (toolIndex -1), is not read
- * yet (docs/artifacts.md §11).
+ * yet (docs/internal/artifacts.md §11).
  */
 export function parseKeySightings(session: Session, opts: SightingOptions = {}): KeySighting[] {
   const sightings: KeySighting[] = []

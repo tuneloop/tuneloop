@@ -1,4 +1,4 @@
-"""The recipe agent (docs/sandbox-images.md, AL-283, AL-289): Claude Code writes the sandbox recipe of each repo it is
+"""The recipe agent (docs/internal/sandbox-images.md, AL-283, AL-289): Claude Code writes the sandbox recipe of each repo it is
 given, in a sandbox of the organization's base image with no network, over the repos at their default branches. Its
 model calls go through the relay (`replay/relay.py`) on the Mining key, so no key enters the sandbox.
 

@@ -1,5 +1,5 @@
 /**
- * A study's rule, and the configs it becomes (docs/studies.md, "The rule
+ * A study's rule, and the configs it becomes (docs/internal/studies.md, "The rule
  * becomes configs"). Dependency-free, so the New study dialog previews the same
  * configs, and the same estimate, that creating the study makes.
  *
@@ -17,7 +17,7 @@
  * A rule with no entries makes configs of one model each: every turn goes to
  * Everything else's candidate. Such a config runs as that model, as a
  * one-model baseline does, with no draft, so a study of models alone needs no
- * published routing (docs/local-session-import.md, piece 9).
+ * published routing (docs/internal/local-session-import.md, piece 9).
  *
  * The baseline is never run twice: a config equal to it is left out. The base
  * routing is the baseline's alone, when the baseline is the current routing;

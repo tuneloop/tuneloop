@@ -1,4 +1,4 @@
-"""The commands the host puts first on the replay driver's PATH (driver.py, docs/session-analytics.md, E5).
+"""The commands the host puts first on the replay driver's PATH (driver.py, docs/internal/session-analytics.md, E5).
 
 Sessions are recorded on developers' Macs, with BSD tools and Mac-only commands; the sandbox is Linux, with GNU
 tools. Without these, a recorded `sed -i '' …` fails where it succeeded, and `open` or `pbcopy` fails where it

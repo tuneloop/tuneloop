@@ -1,4 +1,4 @@
-"""A kept session's prep (docs/studies.md, "From a kept session to its runs"):
+"""A kept session's prep (docs/internal/studies.md, "From a kept session to its runs"):
 what its runs read, made once per prep version for every study that runs it.
 
 It is a frozen task's two halves (`replay/task.py`), built from what already
@@ -85,7 +85,7 @@ STEPS = {
 
 
 class Steps:
-    """What a developer sees of a prep while it runs (docs/studies.md, "A prep's progress"; AL-274): the step it is
+    """What a developer sees of a prep while it runs (docs/internal/studies.md, "A prep's progress"; AL-274): the step it is
     on, written for its study's page as `{step, since}` as each starts and then every `PROGRESS_S` while `ticking`,
     changed or not, as a run's progress is (`cell.Progress`); and in the worker's log, each step as it finishes,
     with how long it took, and a failure with the step it was in. A write that fails is left for the next, never

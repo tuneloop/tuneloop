@@ -3,7 +3,7 @@
  *
  * **Signup creates an organization.** Not "the first signup creates the
  * organization" -- every one does, and the first is notable only for being
- * first. That is the same decision `docs/control-plane.md` states as *self
+ * first. That is the same decision `docs/internal/control-plane.md` states as *self
  * hosted is not a special case*: a self-hosted deployment is one organization
  * that signed up on its own hardware, and giving it a different door would
  * reintroduce the single-tenant mode the whole design deletes. Everybody after
@@ -215,7 +215,7 @@ export function registerAuthRoutes(app: FastifyInstance, deps: AuthDeps): void {
     const viewer = viewerOf(request)
     const [org, team, onboarding] = await Promise.all([
       findOrg(deps.db, viewer.orgId),
-      // The team they are on now, for the pages a team lead sees it on (docs/metrics.md §2).
+      // The team they are on now, for the pages a team lead sees it on (docs/internal/metrics.md §2).
       currentTeamOf(deps.db, viewer.orgId, viewer.id),
       readOnboardingSummary(deps.db, viewer.orgId),
     ])

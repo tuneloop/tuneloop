@@ -1,5 +1,5 @@
 /**
- * A study's rule becoming configs (docs/studies.md, "The rule becomes
+ * A study's rule becoming configs (docs/internal/studies.md, "The rule becomes
  * configs"): each combination of candidates is a routing of its own, exactly
  * the rule's entries plus Everything else, whatever the base holds.
  */
@@ -180,7 +180,7 @@ describe('effort (AL-270)', () => {
   })
 })
 
-describe('a study of models alone (docs/local-session-import.md, piece 9)', () => {
+describe('a study of models alone (docs/internal/local-session-import.md, piece 9)', () => {
   const alone: StudyRule = { rules: [], default: [SONNET, SOL] }
 
   it('makes a config of each model it tries, which runs as that model, with nothing published to route by', () => {

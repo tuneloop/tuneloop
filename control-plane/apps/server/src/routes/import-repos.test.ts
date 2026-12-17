@@ -1,5 +1,5 @@
 /**
- * Repos sent from a developer's machine (docs/local-session-import.md, piece 6): the tips the server holds, which the
+ * Repos sent from a developer's machine (docs/internal/local-session-import.md, piece 6): the tips the server holds, which the
  * client leaves out of its bundle, and the bundle upload, into the blob store and a `repo_bundles` row for the mining
  * worker to take into the organization's mirror.
  */

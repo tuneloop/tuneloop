@@ -1,4 +1,4 @@
--- When each of a study's steps ran (docs/studies.md, "A study's steps";
+-- When each of a study's steps ran (docs/internal/studies.md, "A study's steps";
 -- AL-295), so its page can list them with their times: the harness image,
 -- the base image, the recipe agent, each repo's image build, the session
 -- preps, then the runs. A step finished before the study began reads as

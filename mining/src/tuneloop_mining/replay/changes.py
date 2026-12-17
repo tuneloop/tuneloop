@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The candidate's own changes, for the verifier phase (docs/task-replay.md §5.5). It runs in the cell's sandbox
+"""The candidate's own changes, for the verifier phase (docs/internal/task-replay.md §5.5). It runs in the cell's sandbox
 on the image's python3 (standard library only), for the repo of the task's checkout and each other repo the session
 used (AL-223, a study's run: `<other>`, each a checkout of its own repo):
 

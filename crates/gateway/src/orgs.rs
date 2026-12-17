@@ -61,7 +61,7 @@ pub struct OrgRuntime {
     /// call is made.
     pub classifier: Option<Classifier>,
     /// The organization's routing drafts, built against this registry and
-    /// these signals (docs/draft-routing-configs.md). Held here rather than
+    /// these signals (docs/internal/draft-routing-configs.md). Held here rather than
     /// beside the runtime so that a draft is never served against a registry
     /// other than the one it was checked against: a publish rebuilds both.
     pub drafts: Drafts,
@@ -142,7 +142,7 @@ impl OrgRuntime {
     /// ruled out.
     ///
     /// A question about the key as well as the model, for drafts
-    /// (docs/draft-routing-configs.md): the published `model_id` is the
+    /// (docs/internal/draft-routing-configs.md): the published `model_id` is the
     /// organization's on every key, and a draft's served id is routed on the
     /// one key it is bound to. On any other key it is `None`, so the request
     /// takes the named-model path and 404s as an unknown model would: another

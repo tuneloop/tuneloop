@@ -1,5 +1,5 @@
 /**
- * Time to ship panels on the Metrics tab (docs/metrics.md §5, docs/metrics-ux.md):
+ * Time to ship panels on the Metrics tab (docs/internal/metrics.md §5, docs/internal/metrics-ux.md):
  *
  * - Median time to ship over time (single-axis line chart; shipped count in tooltip)
  * - Time to ship by repository / size / type (populated by default with inline selector)

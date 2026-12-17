@@ -1,6 +1,6 @@
 -- Every gateway key belongs to a user.
 --
--- Identity for session analytics is the key (docs/session-analytics.md, E0):
+-- Identity for session analytics is the key (docs/internal/session-analytics.md, E0):
 -- a request is attributed to whoever the key that authenticated it belongs to,
 -- resolved through this column when reading rather than copied onto the
 -- request, so correcting a key's user corrects its history.

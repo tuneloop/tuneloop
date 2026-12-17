@@ -124,7 +124,7 @@ def test_mirrors_sync_in_the_background_so_a_branch_deleted_before_any_snapshot_
 
 
 def test_an_organization_without_an_installed_app_has_no_token_and_asks_nothing_of_github(conn, tmp_path):  # noqa: F811
-    """Its repos may come from imports instead (docs/local-session-import.md, piece 6), so none is no error."""
+    """Its repos may come from imports instead (docs/internal/local-session-import.md, piece 6), so none is no error."""
     gh = github_for(conn, tmp_path, Answers())  # asked anything, it fails
     assert gh.token("org_alpha") is None
     gh.sync("org_alpha")

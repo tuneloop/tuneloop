@@ -1,6 +1,6 @@
 /**
  * `tuneloop-import`: upload the coding-agent sessions already on this machine to a control plane, once
- * (docs/local-session-import.md). The control plane serves this client, and its Import page shows the command with
+ * (docs/internal/local-session-import.md). The control plane serves this client, and its Import page shows the command with
  * the server and a token filled in.
  */
 import { homedir } from 'node:os'

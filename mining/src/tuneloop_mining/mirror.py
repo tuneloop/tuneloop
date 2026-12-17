@@ -1,4 +1,4 @@
-"""The organization's repo mirrors (docs/session-analytics.md, E4).
+"""The organization's repo mirrors (docs/internal/session-analytics.md, E4).
 
 A bare partial clone per repo the GitHub App reaches, at
 `<root>/<org>/<owner>/<name>.git` (`git clone --mirror --filter=blob:none`):
@@ -26,7 +26,7 @@ so it is never written into a remote URL, a config file or a process's
 arguments. A partial clone fetches the contents it lacks on later commands
 too, which is why every command carries it.
 
-**Repos imported from a developer's machine** (docs/local-session-import.md, piece 6) come as git bundles the client
+**Repos imported from a developer's machine** (docs/internal/local-session-import.md, piece 6) come as git bundles the client
 cut from the developer's own clone (`Mirrors.intake`), into the same mirror the App fills, or one of their own where
 there is no App. Each machine's refs go under `IMPORTED<machine>/`: its branches, its remote-tracking branches, and
 the commits its reflogs named that no ref reaches (`kept/`). No fetch from GitHub prunes them, and no later bundle

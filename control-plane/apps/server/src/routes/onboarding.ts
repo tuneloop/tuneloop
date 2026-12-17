@@ -1,5 +1,5 @@
 /**
- * First-run admin onboarding routes (`docs/onboarding.md` §5.2).
+ * First-run admin onboarding routes (`docs/internal/onboarding.md` §5.2).
  *
  * Owners and admins only (`canEditConfig`): onboarding configures providers,
  * sandboxes, and studies for the whole organization.

@@ -1,4 +1,4 @@
-"""The session grader (docs/session-grading.md, "The session grader"): a study run graded against its session's
+"""The session grader (docs/internal/session-grading.md, "The session grader"): a study run graded against its session's
 reference and decision list, by a session rubric, with the decisions counted on the host, and the score composed with
 the verifier's gates as a cell's is."""
 

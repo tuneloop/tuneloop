@@ -5,7 +5,7 @@
 import type { CustomPreset, ProviderRow, ProviderType, Vocabulary } from '@/lib/api'
 
 /** The one type the catalog does not hold: a gateway of the customer's own
- * (docs/custom-providers.md). Its models are whatever its author lists. */
+ * (docs/internal/custom-providers.md). Its models are whatever its author lists. */
 export const CUSTOM_TYPE: ProviderType = {
   id: 'custom',
   transport: 'http',

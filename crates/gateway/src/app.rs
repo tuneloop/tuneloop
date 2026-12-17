@@ -87,7 +87,7 @@ pub struct AppState {
     pub validator_token: Arc<str>,
     /// The blob store the capture writer fills, for the control plane to read
     /// through `/internal/blobs/:digest`: a session reference's patches and a
-    /// study run's outputs, which mining stores there (docs/studies.md). `None`
+    /// study run's outputs, which mining stores there (docs/internal/studies.md). `None`
     /// where there is none to read, as in most tests.
     pub blobs: Option<Arc<AnyBlobStore>>,
 }
@@ -319,7 +319,7 @@ async fn convert_config(
 }
 
 /// One GET from a custom provider's gateway, for the control plane's model
-/// list (docs/custom-providers.md, "Listing models").
+/// list (docs/internal/custom-providers.md, "Listing models").
 ///
 /// Here rather than in the control plane so a custom address is held to one
 /// rule, enforced once: the request goes out on the pool custom providers
@@ -472,7 +472,7 @@ async fn fetch_custom(State(state): State<AppState>, headers: HeaderMap, body: B
 /// which is exactly what `UnknownTaskType` refuses -- so the form is served its
 /// options by the thing that will judge them.
 /// What calls cost, each named by its model alone, for the control plane: an
-/// imported session's (docs/local-session-import.md, piece 4), whose
+/// imported session's (docs/internal/local-session-import.md, piece 4), whose
 /// transcript records each reply's model and tokens and no price.
 ///
 /// **The control plane holds no price table**, for the reason it holds no YAML
@@ -544,7 +544,7 @@ async fn config_vocabulary(State(state): State<AppState>, headers: HeaderMap) ->
 }
 
 /// One blob, by its sha256, decompressed, for the control plane
-/// (docs/studies.md): a session reference's patch, or a study run's output,
+/// (docs/internal/studies.md): a session reference's patch, or a study run's output,
 /// which mining stores here and the Benchmarks pages show.
 ///
 /// **Anyone holding the token reads any blob.** Blobs are addressed by content,
@@ -1041,7 +1041,7 @@ async fn route(
         // answer (`rank_position` says so), and the renderer must show a line
         // with no rank rather than invent one for it.
         "rank": rank,
-        // Always null since there are no tiers (docs/tierless-routing.md). Kept
+        // Always null since there are no tiers (docs/internal/tierless-routing.md). Kept
         // for the statuslines on developer machines, outside the deploy cycle:
         // null is a shape they already render, as a line with no tier.
         "tier": serde_json::Value::Null,
@@ -2194,7 +2194,7 @@ async fn route_auto(
     }
 
     // A continuation whose turn a re-run has just resolved decides again
-    // rather than inheriting: §5's one exception (docs/classifier-not-enough-data.md
+    // rather than inheriting: §5's one exception (docs/internal/classifier-not-enough-data.md
     // §4), and the point of re-running at all.
     let mut redecision: Option<(u32, tuneloop_core::signal::Labels)> = None;
     if turn.inherits() {
@@ -2371,7 +2371,7 @@ fn resolved_recheck(
     Some((open.attempts, pin.signals.clone()))
 }
 
-/// The re-run this continuation is due, if any (docs/classifier-not-enough-data.md
+/// The re-run this continuation is due, if any (docs/internal/classifier-not-enough-data.md
 /// §3): its pin holds a decision taken short of data that no re-run has
 /// resolved, and this is the round the organization's schedule names.
 ///
@@ -6090,7 +6090,7 @@ providers:
 
     /// A request is recorded with the key that authenticated it, by id. The
     /// prefix only labels a key; the id is how a request reaches a person,
-    /// through `api_keys.user_id` (docs/session-analytics.md, E0).
+    /// through `api_keys.user_id` (docs/internal/session-analytics.md, E0).
     #[tokio::test]
     async fn a_request_is_recorded_with_the_key_that_authenticated_it() {
         use tower::ServiceExt;
@@ -7719,7 +7719,7 @@ providers:
         );
     }
 
-    // ---- Bare-alias fallback (docs/provider-types-and-catalog.md §4) -------
+    // ---- Bare-alias fallback (docs/internal/provider-types-and-catalog.md §4) -------
 
     /// Two providers behind one stub: `a` answers every message with
     /// `a_status`, `b` with a 200. Returns the app, the paths asked in order,
@@ -7800,7 +7800,7 @@ providers:
 
     const FALLING_BACK: &str = "aliases:\n  - id: m\n    options: [{model: a/m}, {model: b/m}]";
 
-    // --- routing drafts (docs/draft-routing-configs.md) ---------------------
+    // --- routing drafts (docs/internal/draft-routing-configs.md) ---------------------
 
     /// The Mining key, which the draft below is bound to, and a developer's
     /// key in the same organization, which it is not.
@@ -9079,7 +9079,7 @@ providers:
         assert_eq!(pin, Some(haiku_pin()));
     }
 
-    // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
+    // --- re-runs (docs/internal/classifier-not-enough-data.md §3) --------------------
 
     /// A pointer ask labelled short of data on a signal a rule reads asks the
     /// writer to open a recheck. Nothing has to be turned on for it.
@@ -9903,7 +9903,7 @@ providers:
     }
 
     /// A draft's request reads its own session's entries, for the incumbent
-    /// and for every candidate (docs/draft-routing-configs.md): what the
+    /// and for every candidate (docs/internal/draft-routing-configs.md): what the
     /// organization's traffic warmed is not credited to a draft's downgrade,
     /// and what the run warmed itself is.
     #[tokio::test]
@@ -10269,7 +10269,7 @@ providers:
         assert!(handled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
-    /// An imported session's calls (docs/local-session-import.md, piece 4):
+    /// An imported session's calls (docs/internal/local-session-import.md, piece 4):
     /// each named by its model alone, priced at the gateway's table, since the
     /// control plane holds none.
     #[tokio::test]
@@ -11488,7 +11488,7 @@ providers:
         }
     }
 
-    // --- custom providers (docs/custom-providers.md) ------------------------
+    // --- custom providers (docs/internal/custom-providers.md) ------------------------
 
     /// What a stub gateway saw of each request: path, headers and body.
     type Seen = Arc<std::sync::Mutex<Vec<(String, HeaderMap, serde_json::Value)>>>;

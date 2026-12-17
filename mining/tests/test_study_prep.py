@@ -1,4 +1,4 @@
-"""A kept session's prep (docs/studies.md, "From a kept session to its runs"):
+"""A kept session's prep (docs/internal/studies.md, "From a kept session to its runs"):
 its session snapshot, made as task mining makes one, `draft.draft` over its
 whole main thread, frozen into the halves a run reads, and its reference: the
 whole main thread replayed from the session snapshot. Real Postgres and git; a
@@ -189,7 +189,7 @@ def test_a_kept_session_is_prepped_from_its_session_snapshot_over_its_whole_main
 
 def test_an_imported_session_is_prepped_from_the_turns_its_document_declares(conn, mirrors, tmp_path):  # noqa: F811
     """An import has no request rows: its developer's messages say which open a turn (`turnKind`), and its prep
-    reads them as a captured session's rows (docs/local-session-import.md, piece 9)."""
+    reads them as a captured session's rows (docs/internal/local-session-import.md, piece 9)."""
     root, commit = mirrors
     doc = talked(commit)
     doc["events"][0]["turnKind"] = doc["events"][2]["turnKind"] = "user"

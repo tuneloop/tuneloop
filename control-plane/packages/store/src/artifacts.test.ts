@@ -1,5 +1,5 @@
 /**
- * What a PR or a ticket cost (docs/artifacts.md §8): enterprise's own tests of
+ * What a PR or a ticket cost (docs/internal/artifacts.md §8): enterprise's own tests of
  * `artifactList` and `costPerArtifact`, ported, and this port's additions.
  *
  * Ported from tuneloop-enterprise's packages/store/src: review-cost.test.ts,
@@ -15,7 +15,7 @@
  *   (`block_artifacts_resolved`, from `pr_ticket`). So `charge` gives each
  *   charged block a PR that names the tickets charged to that block.
  * - **Teams are people.** A team reaches an artifact through its sessions,
- *   never its repos (docs/metrics.md §3), so enterprise's two-team cases are
+ *   never its repos (docs/internal/metrics.md §3), so enterprise's two-team cases are
  *   two members here, and the team cases at the end check the same rules
  *   through a team.
  * - **Every test has its own organization**, in one schema for the file, so
@@ -737,7 +737,7 @@ describe("a member's slice (ticket-cost-slicing)", () => {
 
   it('slices the share column, and leaves the cost and the session count whole', async () => {
     // Enterprise slices the cost column; here that is the share column, and
-    // the cost column is the whole cost under every scope (docs/metrics.md §3).
+    // the cost column is the whole cost under every scope (docs/internal/metrics.md §3).
     const { w, ua, ub } = await sharedTicket()
     const one = async (scope: MetricScope) => {
       const rows = await list(w.org, 'ticket', scope)
@@ -805,7 +805,7 @@ describe("a member's slice of a PR", () => {
   // Enterprise keeps a PR's full cost under every scope (it reaches a team by
   // its repo); here a member reaches a PR only through their own sessions, so
   // by enterprise's own rule -- cost is sliced by the spender exactly when
-  // reach was granted by the spender -- a PR is sliced too (docs/metrics.md §3).
+  // reach was granted by the spender -- a PR is sliced too (docs/internal/metrics.md §3).
   async function crossUser() {
     const w = await world()
     const x = await w.user('x')
@@ -848,7 +848,7 @@ describe("a member's slice of a PR", () => {
 })
 
 // ---------------------------------------------------------------------------
-// Teams (docs/metrics.md §3): the spender rule, on the team axis
+// Teams (docs/internal/metrics.md §3): the spender rule, on the team axis
 // ---------------------------------------------------------------------------
 
 describe("a team's slice", () => {
@@ -1153,7 +1153,7 @@ describe("a session's artifacts", () => {
 })
 
 // ---------------------------------------------------------------------------
-// The Metrics tab's curves (docs/metrics.md §4): ticket-cost-panels.test.ts's
+// The Metrics tab's curves (docs/internal/metrics.md §4): ticket-cost-panels.test.ts's
 // costCurves and ticketItypes cases, cost-curves-scope.test.ts on the team
 // axis, dashboard-scope.test.ts's unconverted table, and this port's own.
 // ---------------------------------------------------------------------------
@@ -1493,7 +1493,7 @@ describe('the unconverted table (dashboard-scope)', () => {
 })
 
 // ---------------------------------------------------------------------------
-// Time to ship (docs/metrics.md §5). Enterprise only mocks it, so these
+// Time to ship (docs/internal/metrics.md §5). Enterprise only mocks it, so these
 // cases are this port's own.
 // ---------------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 -- How a turn short of data is classified again.
 --
--- docs/classifier-not-enough-data.md §3. A deciding turn whose rule-read signal
+-- docs/internal/classifier-not-enough-data.md §3. A deciding turn whose rule-read signal
 -- comes back `not-enough-data` is classified again on every `every`th
 -- continuation of the turn, at most `max` times, and decided again once its
 -- labels resolve. Always: there is nothing to turn on, because only a turn

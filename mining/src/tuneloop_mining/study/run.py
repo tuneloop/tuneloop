@@ -1,4 +1,4 @@
-"""A study's session run, in the replay loop (docs/studies.md, "From a kept
+"""A study's session run, in the replay loop (docs/internal/studies.md, "From a kept
 session to its runs").
 
 It is the cell (`replay/cell.py`), given the session's prep in place of a

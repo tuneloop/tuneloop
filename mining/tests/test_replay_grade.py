@@ -1,4 +1,4 @@
-"""The session grader's rubrics, the host's scoring and the test gates (docs/session-grading.md), ported with
+"""The session grader's rubrics, the host's scoring and the test gates (docs/internal/session-grading.md), ported with
 enterprise's tests for them (`eval/taskreplay/replay/test_replay.py`: Rubrics, Baseline, HostGrading,
 EnvironmentJudgment), on the session's rubrics."""
 

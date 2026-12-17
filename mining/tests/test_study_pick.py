@@ -1,4 +1,4 @@
-"""Picking a study's sessions (docs/studies.md, "Picking sessions"): label
+"""Picking a study's sessions (docs/internal/studies.md, "Picking sessions"): label
 them, route every turn with every draft, and keep those the rule touches whose
 start resolves."""
 
@@ -339,7 +339,7 @@ def test_a_study_none_of_whose_sessions_can_run_fails(conn):  # noqa: F811
 
 def test_a_study_of_models_alone_labels_nothing_and_reads_its_turns_from_the_document(conn):  # noqa: F811
     """No draft to route by and no rule to touch: every turn goes to each model it tries, none the baseline's, so
-    no classifier is asked and nothing is spent (docs/local-session-import.md, piece 9). Exposure is 1."""
+    no classifier is asked and nothing is spent (docs/internal/local-session-import.md, piece 9). Exposure is 1."""
     org(conn)
     study(conn, wanted=5, baseline_model=OPUS[0], candidate_model=SONNET[0])
     for s in ("s-a", "s-b", "s-c"):

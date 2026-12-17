@@ -1,6 +1,6 @@
 /**
- * A study's steps, in order, as its page lists them (docs/studies.md, "A study's steps"; AL-295): the harness image,
- * the base image, the recipe agent's run and each repo's image build (docs/sandbox-images.md), its sessions' preps,
+ * A study's steps, in order, as its page lists them (docs/internal/studies.md, "A study's steps"; AL-295): the harness image,
+ * the base image, the recipe agent's run and each repo's image build (docs/internal/sandbox-images.md), its sessions' preps,
  * its runs, then their pairwise judging (AL-296). Each says whether it is to come, running, done, failed, or skipped,
  * and when it ran.
  *

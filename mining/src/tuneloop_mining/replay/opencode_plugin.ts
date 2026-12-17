@@ -1,4 +1,4 @@
-// The replay's interception for opencode (docs/task-replay.md §5.2): every bash command and every read of a file goes
+// The replay's interception for opencode (docs/internal/task-replay.md §5.2): every bash command and every read of a file goes
 // past the environment agent first, as Claude Code's do through its PreToolUse hook. Not a second implementation:
 // each call is handed to the same `hook.py`, in the shape Claude Code gives it, and its answer is applied here:
 //

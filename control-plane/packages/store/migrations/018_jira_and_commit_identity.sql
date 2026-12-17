@@ -1,4 +1,4 @@
--- Jira, and the identity a person commits under (docs/artifacts.md §6, §7).
+-- Jira, and the identity a person commits under (docs/internal/artifacts.md §6, §7).
 
 -- An organization's Jira Cloud site: one per organization, reached with a
 -- service account's email and API token. The token is sealed under the

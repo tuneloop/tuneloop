@@ -1,4 +1,4 @@
-"""What a study run's live call list shows of a model call (AL-297; docs/studies.md, "A run's progress").
+"""What a study run's live call list shows of a model call (AL-297; docs/internal/studies.md, "A run's progress").
 
 The relay (`relay.py`) feeds a `Tap` the gateway's reply as it passes it back to the harness, each part after it has
 gone on, and the tap keeps what the reply asked for: the tools it called, each by the input that names its target

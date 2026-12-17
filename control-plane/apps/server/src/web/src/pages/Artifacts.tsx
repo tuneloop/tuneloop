@@ -1,5 +1,5 @@
 /**
- * Artifacts tab (docs/artifacts.md §8, docs/artifacts-ux.md):
+ * Artifacts tab (docs/internal/artifacts.md §8, docs/internal/artifacts-ux.md):
  *
  * - Global scope bar (`WindowPicker` defaulting to `30d` + `Team` picker or
  *   read-only scope badge), decoupled from lifecycle `Status` so active open

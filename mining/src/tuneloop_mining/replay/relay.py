@@ -1,4 +1,4 @@
-"""The worker's half of the relay (docs/task-replay.md §5.1).
+"""The worker's half of the relay (docs/internal/task-replay.md §5.1).
 
 For the life of a cell the worker holds an exec open into the candidate's own
 container, running `relay_server`. What the sandbox asks of the world arrives
@@ -14,7 +14,7 @@ What a model call carries to the gateway is decided here, never by the sandbox:
   - the organization's Mining key, as `x-tuneloop-key`; the sandbox's own
     credentials (placeholders) are dropped, and so is every `x-tuneloop-*`
     header it sent;
-  - `x-tuneloop-synthetic: replay` (docs/synthetic-traffic.md);
+  - `x-tuneloop-synthetic: replay` (docs/internal/synthetic-traffic.md);
   - `x-tuneloop-replay-cell: <cell>/agent-<n>`, from `tag`, read as each call
     arrives, so the cell moves it on from one agent run to the next.
 Everything else passes through: the harness's session headers too, so the

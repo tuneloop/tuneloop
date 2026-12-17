@@ -1,4 +1,4 @@
-"""The session before a task as a plain-text transcript (docs/task-replay.md
+"""The session before a task as a plain-text transcript (docs/internal/task-replay.md
 §5.2): what a candidate gets atop the task's first message, in every harness.
 Enterprise's `eval/taskreplay/replay/history.py`, its text half ported; there
 is no native history here, since a task's history is a slice of the session

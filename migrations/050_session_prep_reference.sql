@@ -1,4 +1,4 @@
--- A study session's reference (docs/studies.md, "The session's reference"):
+-- A study session's reference (docs/internal/studies.md, "The session's reference"):
 -- what the prod session's calls changed, rebuilt by replaying its whole main
 -- thread from the session snapshot, as a task's snapshot does
 -- (`tr_snapshots.reference`). What a run is graded against.

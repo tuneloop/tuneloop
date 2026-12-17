@@ -10,7 +10,7 @@
 //! `--idle-minutes`, and again whenever it resumes and goes quiet again. The
 //! queue is the `sessions` table: the capture writer keeps each row's newest
 //! request current, and `Store::claim_sessions` hands out the ones that are
-//! due, to any number of workers at once (docs/session-analytics.md, E2).
+//! due, to any number of workers at once (docs/internal/session-analytics.md, E2).
 
 use std::time::Duration;
 
@@ -93,7 +93,7 @@ pub async fn run(store: &Store, blobs: &AnyBlobStore, options: &Options) -> Resu
 /// One session's document, rebuilt now from what capture holds, gzipped as
 /// `session_blobs` keeps it, and written nowhere: `router session-doc`. A
 /// replay reads its candidate's session this way after each agent run
-/// (docs/task-replay.md §5.6), without waiting for the session to go quiet or
+/// (docs/internal/task-replay.md §5.6), without waiting for the session to go quiet or
 /// taking a claim from the workers that rebuild it for good.
 pub async fn document(
     store: &Store,

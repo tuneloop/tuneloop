@@ -1,4 +1,4 @@
-"""Content match (docs/artifacts.md §6): a merged PR's lines, read from the organization's mirror, matched against
+"""Content match (docs/internal/artifacts.md §6): a merged PR's lines, read from the organization's mirror, matched against
 the references of its committers' sessions. Net-new lines and base containment, removal credit, exclusive assignment
 with the author first, the iterated evidence floor and the inferred-link threshold, the timeline gate, and the block
 cluster rule. Ported from enterprise's `apps/worker/src/pr-attribution.test.ts`, with a real git repo as the mirror in
@@ -297,7 +297,7 @@ def test_a_clean_case_end_to_end_writes_the_ledger_rollup_link_and_artifact(ledg
 
 @db_test
 def test_a_session_whose_edits_were_python_heredocs_is_credited_on_a_pr_opened_by_hand(ledger, repo):
-    """docs/artifacts.md §10's red→green pair. The session made its changes with `python3 - <<EOF` scripts, so no
+    """docs/internal/artifacts.md §10's red→green pair. The session made its changes with `python3 - <<EOF` scripts, so no
     edit tool's input holds its lines, and its developer opened and merged the PR by hand, so no tool call links it:
     enterprise's index would credit nobody. Its reference holds the lines, each pointing to the shell call that wrote
     it, so content match credits the session, its AI% counts them, and the call's block is charged to the PR."""

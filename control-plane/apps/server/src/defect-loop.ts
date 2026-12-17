@@ -1,9 +1,9 @@
 /**
- * The defect sweep (docs/metrics.md §6): each organization's closed Jira
+ * The defect sweep (docs/internal/metrics.md §6): each organization's closed Jira
  * Bugs found and traced to the PRs behind them, beside the Jira poll.
  * Enterprise traced a bug when Jira's webhook said it closed, and swept
  * history with a backfill command; here, as every other read of Jira, a poll
- * (docs/artifacts.md §2):
+ * (docs/internal/artifacts.md §2):
  *
  * 1. **The sweep.** The first pass asks for the bugs resolved in the last 30
  *    days, as far back as the GitHub poll's first pass reads PRs (enterprise's

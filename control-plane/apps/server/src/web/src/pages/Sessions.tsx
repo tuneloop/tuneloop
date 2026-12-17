@@ -1,5 +1,5 @@
 /**
- * Sessions tab (`docs/sessions-ux.md`):
+ * Sessions tab (`docs/internal/sessions-ux.md`):
  *
  * - Two-row filter header aligned with `Metrics` and `Artifacts`: global scope
  *   bar (`WindowPicker` defaulting to `30d` + role-appropriate `Team` / `Person`

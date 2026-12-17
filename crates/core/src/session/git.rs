@@ -1,5 +1,5 @@
 //! What a session declares about its git state, read off the wire: the
-//! checkout it started in (docs/session-analytics.md, E7).
+//! checkout it started in (docs/internal/session-analytics.md, E7).
 //!
 //! The rebuild records it in the document's `git` section (`GitState`). It is
 //! evidence, not resolution: a short hash stays short and a remote stays a

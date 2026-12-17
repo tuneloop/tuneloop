@@ -3,7 +3,7 @@
  * `project` or `raw` on a session. Its `blockSpine` case is not here, since
  * `blockSpine` (the LLM segmenter's prompt) is not ported, and its
  * `parseTicketRefs` agreement case asserts the cuts that function finds, since
- * the Jira refs are not ported yet (docs/artifacts.md §11).
+ * the Jira refs are not ported yet (docs/internal/artifacts.md §11).
  *
  * The `blockMembership`, `assignSeq` and real-user-turn cases at the end are
  * ours: enterprise tests those only through its processors.

@@ -1,5 +1,5 @@
 /**
- * The analysis loop (docs/artifacts.md §3), against a real Postgres: rows as
+ * The analysis loop (docs/internal/artifacts.md §3), against a real Postgres: rows as
  * the gateway's capture and rebuild leave them, analysed by `analyzeDue`, and
  * read back from the tables it writes.
  */

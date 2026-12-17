@@ -19,7 +19,7 @@
  * match the validator's, which is the drift the endpoint exists to close.
  *
  * **The vocabulary covers closed platform sets, and signals are not one.** An
- * organization's signals and their values are its own rows (`docs/signals.md`
+ * organization's signals and their values are its own rows (`docs/internal/signals.md`
  * §11), so a rule's patterns are checked here for shape only, and the signal
  * routes need no vocabulary at all. Whether a pattern covers a declared value
  * is the validator's question at publish, asked against the document's own
@@ -287,7 +287,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
    * key this deployment holds.
    *
    * **This is the check the validator structurally cannot do**, and it closes
-   * the gap `docs/control-plane.md` names.
+   * the gap `docs/internal/control-plane.md` names.
    * `/internal/config/validate` substitutes a placeholder for every sealed blob
    * (`config::structural_opener`), which is what makes it stateless -- whether a
    * blob decrypts is a property of a *key*, not of a document. The control plane
@@ -462,7 +462,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
 
   /**
    * A custom gateway's model list, for the provider form's pick list
-   * (docs/custom-providers.md, "Listing models").
+   * (docs/internal/custom-providers.md, "Listing models").
    *
    * Read through the gateway, which holds the address to the rule a request
    * is held to. The key is the one typed into the form, or for a provider
@@ -787,7 +787,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   /**
    * Publish: compile, validate, write an immutable version, move the pointer.
    *
-   * The order is `docs/control-plane.md`'s, and the step that must not move is
+   * The order is `docs/internal/control-plane.md`'s, and the step that must not move is
    * the third: **nothing is written until the validator has accepted it.** A
    * version row that the gateway cannot load is not merely useless -- it is a
    * rollback target somebody will reach for.
@@ -834,7 +834,7 @@ export function registerConfigRoutes(app: FastifyInstance, deps: ConfigDeps): vo
   /**
    * Import a whole configuration document.
    *
-   * The paste box. `docs/control-plane.md` deleted `router.config.yaml` along
+   * The paste box. `docs/internal/control-plane.md` deleted `router.config.yaml` along
    * with the idea that a repository owns a deployment's configuration; it did
    * not delete the *format*, which is still what the gateway reads and what
    * `router publish --config` accepts. This is that format arriving through a

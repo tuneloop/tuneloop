@@ -1,5 +1,5 @@
 """
-The replay driver (docs/session-analytics.md, E5). It runs inside a sandbox, standard library only, as
+The replay driver (docs/internal/session-analytics.md, E5). It runs inside a sandbox, standard library only, as
 `python3 /rerun/driver.py`: a session's recorded calls, in order, run again from where each checkout stood when the
 session started, in two phases.
 

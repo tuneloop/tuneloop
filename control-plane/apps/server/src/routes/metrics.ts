@@ -1,5 +1,5 @@
 /**
- * The Metrics tab (docs/metrics.md, docs/metrics-ux.md): cost per shipped
+ * The Metrics tab (docs/internal/metrics.md, docs/internal/metrics-ux.md): cost per shipped
  * artifact (§4), time to ship (§5), and defect rate (§6), with fast dual-kind
  * `kpi` routes for the closed tiles.
  *

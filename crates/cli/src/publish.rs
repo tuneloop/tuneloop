@@ -7,7 +7,7 @@
 //! coverage and has to be able to put a gateway in front of a mock upstream.
 //!
 //! **Sealing lives here rather than in those scripts.** The Node↔Rust tag
-//! placement is called out in `docs/control-plane.md` as the highest-risk detail
+//! placement is called out in `docs/internal/control-plane.md` as the highest-risk detail
 //! in the project — a mismatch is a silent, total failure to decrypt every
 //! credential in every organization. A third implementation, in Python, would be
 //! a third chance to get it wrong and a third thing to keep in step. The scripts

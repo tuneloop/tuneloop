@@ -1,5 +1,5 @@
 """Images in a registry, for the Kubernetes provider's snapshots
-(docs/session-analytics.md, E5).
+(docs/internal/session-analytics.md, E5).
 
 containerd starts pods only from registry images, so a snapshot is an image
 pushed to the deployment's registry (`SNAPSHOT_REGISTRY`): the image the pod

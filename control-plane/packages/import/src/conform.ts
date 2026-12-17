@@ -1,5 +1,5 @@
 /**
- * Enterprise's merged session, as the document our readers read (docs/local-session-import.md, piece 5).
+ * Enterprise's merged session, as the document our readers read (docs/internal/local-session-import.md, piece 5).
  *
  * The adapters produce the model `model.rs` was ported from, not the document the readers were tuned on. This
  * step is ours, outside the sync surface, so the parsers stay file-compatible with enterprise's. What it fills is

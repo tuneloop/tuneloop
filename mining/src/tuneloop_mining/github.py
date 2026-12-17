@@ -1,5 +1,5 @@
 """An organization's GitHub App, as mining calls it: an installation token,
-and the repos the installation reaches (docs/session-analytics.md, E4).
+and the repos the installation reaches (docs/internal/session-analytics.md, E4).
 
 The App's private key is the only GitHub credential kept (`org_github`,
 sealed by the control plane). Everything else is minted from it when needed:
@@ -193,7 +193,7 @@ def installed(conn) -> list[str]:
 
 def installed_for(conn, org_id: str) -> bool:
     """Whether the organization's App is installed. One that has none, or one not installed yet, reaches nothing on
-    GitHub, and its mirrors are its imports alone (docs/local-session-import.md, piece 6)."""
+    GitHub, and its mirrors are its imports alone (docs/internal/local-session-import.md, piece 6)."""
     row = conn.execute("select 1 from org_github where org_id = %s and installation_id is not null", (org_id,))
     return row.fetchone() is not None
 

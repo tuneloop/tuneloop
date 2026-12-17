@@ -1,5 +1,5 @@
 /**
- * Full-screen first-run admin onboarding shell (`docs/onboarding.md` §3.1).
+ * Full-screen first-run admin onboarding shell (`docs/internal/onboarding.md` §3.1).
  *
  * Replaces the main 6-tab chrome while onboarding is `in_progress` (or when an
  * admin opens `/onboarding` via "Finish setup"), supporting both the 4-step

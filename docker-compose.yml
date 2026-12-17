@@ -1,4 +1,4 @@
-# Everything on one machine (docs/local-session-import.md, "A study end to
+# Everything on one machine (docs/internal/local-session-import.md, "A study end to
 # end on one machine"): Postgres, the gateway, the session rebuilder, the
 # control plane, and the mining and replay workers, with sandboxes as Docker
 # containers on this machine's own daemon.

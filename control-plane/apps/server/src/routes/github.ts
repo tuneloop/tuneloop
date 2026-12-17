@@ -1,6 +1,6 @@
 /**
  * Settings → GitHub: connecting an organization's GitHub App through GitHub's
- * manifest flow (docs/session-analytics.md, E4: the App and a repo mirror).
+ * manifest flow (docs/internal/session-analytics.md, E4: the App and a repo mirror).
  *
  * 1. `POST /api/github/setup` stores a one-hour `state` and returns the
  *    manifest and where to post it. The page posts it to GitHub.
@@ -98,7 +98,7 @@ export function registerGithubRoutes(app: FastifyInstance, deps: GithubDeps): vo
 
   /**
    * What Settings shows: the App, a setup link still out, and when the PR poll
-   * last read the organization's PRs (docs/artifacts.md §4). Never a secret or
+   * last read the organization's PRs (docs/internal/artifacts.md §4). Never a secret or
    * a token.
    */
   async function shown(orgId: string) {

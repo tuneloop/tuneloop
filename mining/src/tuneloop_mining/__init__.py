@@ -1,4 +1,4 @@
-"""The mining service: what studies (docs/studies.md) run on.
+"""The mining service: what studies (docs/internal/studies.md) run on.
 
 A study's sessions labelled with the organization's own classifier
 (`router labels`) and routed by its drafts; each kept session's starting

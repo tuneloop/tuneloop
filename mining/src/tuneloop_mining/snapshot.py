@@ -1,6 +1,6 @@
 """A task's snapshot: its session replayed up to the task, snapshotted, and
 then the task's own calls, whose changes are a code task's reference
-(docs/session-analytics.md, E5). Enterprise's `mine/snapshot.py`, ported.
+(docs/internal/session-analytics.md, E5). Enterprise's `mine/snapshot.py`, ported.
 
   run      a sandbox from the session's snapshot, with no network: the commits
            the plan needs go in as a pack, the driver takes the steps before
@@ -507,7 +507,7 @@ def _session_reference(ran: dict, done: dict, recs: list[dict], evidence_of) -> 
     return {"patches": patches, "empty": empty}
 
 
-# --- each line's step (docs/artifacts.md §5) -------------------------------------------------------------------------
+# --- each line's step (docs/internal/artifacts.md §5) -------------------------------------------------------------------------
 
 # The git commands that only move what git already holds into or out of the tree: a branch switched to, work stashed
 # or popped, a reset, a file restored, another branch's commits merged, rebased onto, pulled (the planner makes a pull

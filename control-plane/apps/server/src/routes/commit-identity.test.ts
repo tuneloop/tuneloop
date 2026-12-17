@@ -1,5 +1,5 @@
 /**
- * The identity a person commits under (docs/artifacts.md §6): an email or a
+ * The identity a person commits under (docs/internal/artifacts.md §6): an email or a
  * GitHub username, which content match reads in place of their sign-in email.
  * Each person sets their own, at any role, and nobody else's: the route takes
  * no user id.

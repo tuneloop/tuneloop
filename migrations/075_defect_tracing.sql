@@ -1,5 +1,5 @@
 -- Settings → Analysis: a row per switch (`use`), each with its own model and
--- its own key, so each one's spend shows on Usage apart (docs/metrics.md §6).
+-- its own key, so each one's spend shows on Usage apart (docs/internal/metrics.md §6).
 --
 -- `sessions`: the idle pass enriches sessions active since `since` (074's
 -- `enrich_from`; every row before this is one). `defects`: the defect sweep asks

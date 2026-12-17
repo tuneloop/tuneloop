@@ -1,7 +1,7 @@
 /**
  * The shapes enterprise's enrichment reads (`packages/core/src/core/processor.ts`
  * and `packages/core/src/llm/types.ts`), as much of them as the ported layers
- * use (docs/artifacts.md §13): the ticket candidates, the owner's backlog pool,
+ * use (docs/internal/artifacts.md §13): the ticket candidates, the owner's backlog pool,
  * and the structured model call. Enterprise's comments are kept where they say
  * what a field means.
  */

@@ -1,5 +1,5 @@
 """Draft: what a replay of a task needs beyond its snapshot
-(docs/session-analytics.md, E7), written as the task's next spec version
+(docs/internal/session-analytics.md, E7), written as the task's next spec version
 (`spec.py`), stage `draft`. Enterprise's `mine/draft.py`, ported.
 
   input      the task's first message, verbatim, with what in it the sandbox

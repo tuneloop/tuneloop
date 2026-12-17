@@ -83,7 +83,7 @@ async function session(input: {
   firstPrompt: string | null
   rebuilt?: boolean
   costUsd?: number
-  /** Why it isn't developer work, as `x-tuneloop-synthetic` said (docs/synthetic-traffic.md). */
+  /** Why it isn't developer work, as `x-tuneloop-synthetic` said (docs/internal/synthetic-traffic.md). */
   synthetic?: string
 }) {
   const rebuilt = input.rebuilt ?? true

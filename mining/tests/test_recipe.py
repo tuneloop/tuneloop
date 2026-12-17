@@ -1,4 +1,4 @@
-"""A repo's sandbox recipe (docs/sandbox-images.md, AL-283, AL-289): a Dockerfile for the repo's image and the
+"""A repo's sandbox recipe (docs/internal/sandbox-images.md, AL-283, AL-289): a Dockerfile for the repo's image and the
 script its session snapshots run, versioned per repo; each version built with the repo's files at the commit it was
 written from. The build is its only test: no script is run until a session snapshot runs it. The versions' table
 against a real Postgres: TUNELOOP_TEST_DATABASE_URL, a throwaway schema per test with the gateway's migrations

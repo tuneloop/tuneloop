@@ -1,4 +1,4 @@
-"""A study's comparisons (docs/session-grading.md, "The pairwise judge"), against a real Postgres: once its runs
+"""A study's comparisons (docs/internal/session-grading.md, "The pairwise judge"), against a real Postgres: once its runs
 have all ended, every two configs' graded runs of each session are queued and it is judging; each is judged in a
 sandbox from the session's harness layer (fakes here), with a worktree per place each side changed; once none is
 left, the study is rated as one pool, its baseline at 1000, and it is done."""

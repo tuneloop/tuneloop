@@ -1,5 +1,5 @@
 /**
- * Defect rate's read (docs/metrics.md §6): enterprise's
+ * Defect rate's read (docs/internal/metrics.md §6): enterprise's
  * packages/store/src/defect-rate.ts and the two reads it composes from
  * defects.ts (`defectRateDenominators`, `listDefectsEnriched`), with an
  * organization on every query and this repository's scope.
@@ -23,7 +23,7 @@
  *   Nor is the share of bugs AI-introduced reported (discussion of
  *   2026-12-02). A PR content match hasn't read yet is sized by GitHub's
  *   counts.
- * - **Scope is the spender rule** (docs/metrics.md §3): a team's PRs are the
+ * - **Scope is the spender rule** (docs/internal/metrics.md §3): a team's PRs are the
  *   ones its sessions touched, and its defects those whose origin (or, with
  *   none, fix) PR its sessions touched. Enterprise reached a PR through its
  *   repo. An unlinked defect has no PR, so a scope hides it, as there.

@@ -1,4 +1,4 @@
-"""The pairwise judge for a study (docs/session-grading.md, "The pairwise judge"): two configs' runs of one session,
+"""The pairwise judge for a study (docs/internal/session-grading.md, "The pairwise judge"): two configs' runs of one session,
 side by side in one sandbox, and a judge that says which did the session better, per criterion and overall: A, B or a
 tie. Task replay's (`replay/pairwise.py`), with configs as the sides and the session's reference, decision list and
 conversation in place of a task's.
@@ -16,7 +16,7 @@ through the relay as the comparison's `judge` part:
                             patch applied; the dependencies installed in the checkout are linked in
 
 The rules and each rubric's criteria are the study's judging, fixed when the study was created: `defaults`, or as the
-user edited its criteria (docs/studies.md, "Grading"). Only the overall preference is rated; the criteria are what
+user edited its criteria (docs/internal/studies.md, "Grading"). Only the overall preference is rated; the criteria are what
 the judge weighs.
 """
 

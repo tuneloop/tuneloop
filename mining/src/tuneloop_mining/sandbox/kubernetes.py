@@ -1,5 +1,5 @@
 """The Kubernetes provider: a Pod per sandbox, on EKS under gVisor
-(docs/session-analytics.md, E5; setup in deploy/k8s/SANDBOXES.md).
+(docs/internal/session-analytics.md, E5; setup in deploy/k8s/SANDBOXES.md).
 
 A sandbox is a Pod idling in `sleep infinity`, in the sandbox namespace:
 
@@ -312,7 +312,7 @@ class KubernetesSandbox:
         return self._run(deadline.argv(command, timeout, env), timeout)
 
     def stream(self, argv: list[str]) -> KubernetesStream:
-        """`argv` held open over the exec websocket, in binary mode, with stdin (docs/task-replay.md §5.1)."""
+        """`argv` held open over the exec websocket, in binary mode, with stdin (docs/internal/task-replay.md §5.1)."""
         try:
             ws = self._provider._connect(self.pod, argv, True, binary=True)
         except Exception as e:  # ApiException(status=0) for a failed websocket handshake

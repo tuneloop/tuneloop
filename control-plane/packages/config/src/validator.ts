@@ -1,7 +1,7 @@
 /**
  * The client for the gateway's validator.
  *
- * `docs/control-plane.md` makes the gateway the authority on whether a
+ * `docs/internal/control-plane.md` makes the gateway the authority on whether a
  * configuration is acceptable, because the ~15 invariants depend on nothing but
  * the document and because **the gateway must run the same function it will
  * load with.** Reimplementing them here would put two definitions of "valid" in
@@ -86,7 +86,7 @@ export interface ValidationReport {
 export interface Vocabulary {
   harness_prompt: string[]
   /** Where a signal's value comes from. An organization's signals themselves
-   * are its own rows, not a set the gateway serves -- `docs/signals.md` §11. */
+   * are its own rows, not a set the gateway serves -- `docs/internal/signals.md` §11. */
   method: string[]
   /** The answer every `llm` signal has besides the organization's own values:
    * offered in the rules editor, listed as reserved on the signals page. */
@@ -175,7 +175,7 @@ export interface Validator {
   /**
    * What each call cost at the gateway's price table, in USD, or null for a
    * model it can't price: an imported session's calls, each named by its model
-   * alone (docs/local-session-import.md, piece 4).
+   * alone (docs/internal/local-session-import.md, piece 4).
    *
    * **There is no price table in this package either**, for the reason there
    * is no YAML parser: a captured session and an imported one are priced by
@@ -184,7 +184,7 @@ export interface Validator {
   price(calls: PricedCall[]): Promise<Array<number | null>>
   /**
    * One GET from a custom provider's gateway, sent by the gateway so the
-   * address is held to the rule a request is (docs/custom-providers.md).
+   * address is held to the rule a request is (docs/internal/custom-providers.md).
    * Throws `CustomProviderRefused` for an address, header or auth header
    * publish would refuse.
    */

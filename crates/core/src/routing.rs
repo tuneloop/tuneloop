@@ -4,7 +4,7 @@
 //! [`Routing::model_id`] gets one chosen from the configured model lists — and
 //! the whole of the choosing is the design document's §2.
 //!
-//! **There is no tier ladder** (docs/tierless-routing.md). Each rule names an
+//! **There is no tier ladder** (docs/internal/tierless-routing.md). Each rule names an
 //! ordered list of models, [`Routing::default`] is the list for everything
 //! nothing else decides, and a model's rank is its output price, frozen into
 //! the snapshot at publish as [`Routing::rank_prices`].
@@ -43,7 +43,7 @@
 //! list that cannot say so collapses them — and the design document punts that
 //! deliberately (§10: effort is part of the cache key, so applying it at a seam
 //! and not on continuations misses cache on every continuation, silently, at
-//! 5-10x). The failure to avoid is the one docs/v0-plan.md names against the Go
+//! 5-10x). The failure to avoid is the one docs/internal/v0-plan.md names against the Go
 //! router's `NormalizationNotes`: a field that parses and does nothing. A list
 //! entry is a bare model id, so there is nowhere to write one, and an object
 //! entry fails to parse.
@@ -85,7 +85,7 @@ pub struct Routing {
     /// capture.
     ///
     /// **API calls, not user turns**, and getting that wrong once inverted
-    /// docs/v0-plan.md's entire conclusion: counted in user turns the same
+    /// docs/internal/v0-plan.md's entire conclusion: counted in user turns the same
     /// horizon reads a median of 0, and an EV that multiplies by zero never
     /// moves.
     #[serde(default = "default_horizon_calls")]
@@ -195,7 +195,7 @@ pub struct Routing {
 
 /// The seed for [`Routing::horizon_calls`], and the number the cluster
 /// actually measures: a median of 3 API calls per decision, against the replay
-/// corpus's 6. docs/v0-plan.md's 33% saving assumes the longer horizon, which
+/// corpus's 6. docs/internal/v0-plan.md's 33% saving assumes the longer horizon, which
 /// is why §2 requires the EV replay to be re-run on cluster horizons before
 /// that figure is quoted anywhere.
 fn default_horizon_calls() -> u32 {
@@ -531,7 +531,7 @@ impl Footprint<'_> {
 /// **The stored strings outlived the tiers** they were named for:
 /// `default_tier`, `tier_incapable` and `fell_back_in_tier` are what old rows
 /// hold, and renaming them would make every reader accept both. Only the
-/// variants were renamed (docs/tierless-routing.md).
+/// variants were renamed (docs/internal/tierless-routing.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteReason {
     /// `default_tier`: a decision taken with no label to match on at all, so
@@ -721,7 +721,7 @@ pub enum RouteReason {
     /// A reason of its own so these turns can be counted apart from the
     /// labels an organization simply wrote no rule for: they are the turns a
     /// re-run on a later continuation exists to settle
-    /// (docs/classifier-not-enough-data.md).
+    /// (docs/internal/classifier-not-enough-data.md).
     NotEnoughData,
 }
 
@@ -2452,7 +2452,7 @@ fn serves_subscription(models: &dyn Models, model: &str) -> bool {
 
 /// The option in an ordered list that serves this request, and what it
 /// stepped over to get there -- a rule's models, or a bare alias's
-/// (`docs/provider-types-and-catalog.md` §4, whose walk is this one).
+/// (`docs/internal/provider-types-and-catalog.md` §4, whose walk is this one).
 ///
 /// **Filtering only ever removes**, which is what lets this land without
 /// settling the question `options` has been waiting on: choosing *among*
@@ -3878,7 +3878,7 @@ rules:
     }
 
     /// Published tiered snapshots stop loading, by design: every organization
-    /// republishes (docs/tierless-routing.md).
+    /// republishes (docs/internal/tierless-routing.md).
     #[test]
     fn the_tiered_shape_no_longer_parses() {
         let tiered = serde_yaml::from_str::<Routing>(
@@ -5256,7 +5256,7 @@ rules:
     /// **only the horizon changes**.
     ///
     /// That is §2's sharpest claim made testable: *"the horizon is API calls,
-    /// not user turns, and getting that wrong once inverted docs/v0-plan.md's
+    /// not user turns, and getting that wrong once inverted docs/internal/v0-plan.md's
     /// entire conclusion."* Over one call the 100k-token rebuild is not worth
     /// it; over twenty it plainly is, and nothing else about the turn is
     /// different.

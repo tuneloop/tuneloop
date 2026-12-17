@@ -1,4 +1,4 @@
-"""A reference for every session (docs/artifacts.md §5): what a session changed, rebuilt by replaying its calls, with
+"""A reference for every session (docs/internal/artifacts.md §5): what a session changed, rebuilt by replaying its calls, with
 the step that last wrote each changed line, which content match reads to link a session to the pull requests that
 hold its lines (§6). The gateway's `session_references` and `session_reference_lines` (migration 071).
 
@@ -49,7 +49,7 @@ _BUILDING_ON_DOCKER = """(o.provider = 'docker' and (
              where q.org_id = o.org_id
                and ((q.status = 'queued' and q.created_at > now() - interval '1 hour')
                     or (q.status = 'running' and q.claimed_at > now() - interval '1 hour')))))"""
-# How far back a session's start is for it to get a reference (docs/artifacts.md §2), unless it opened a PR merged after
+# How far back a session's start is for it to get a reference (docs/internal/artifacts.md §2), unless it opened a PR merged after
 # it started: content match credits a PR's lines only to a session whose own steps wrote them, so its opener's is
 # wanted at any age. One that started after the merge (a replay echoing an old `gh pr create`) can claim none of them.
 DAYS = 30

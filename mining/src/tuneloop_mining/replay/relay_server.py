@@ -1,4 +1,4 @@
-"""The sandbox's half of the relay (docs/task-replay.md §5.1):
+"""The sandbox's half of the relay (docs/internal/task-replay.md §5.1):
 `python3 -m tuneloop_mining.replay.relay_server`, started by the worker in
 the candidate's own container through the provider's exec, and held open for
 the life of a cell.

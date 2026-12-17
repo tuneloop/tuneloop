@@ -1,7 +1,7 @@
 [project]
 name = "tuneloop-mining"
 version = "0.1.0"
-description = "What studies run on: session picking, prep, replay, grading and judging (docs/studies.md)."
+description = "What studies run on: session picking, prep, replay, grading and judging (docs/internal/studies.md)."
 license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [

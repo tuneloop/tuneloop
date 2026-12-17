@@ -1,6 +1,6 @@
 /**
  * Migration 008's own test: a configuration compiles to the same document
- * before and after it (`docs/signals.md` §11).
+ * before and after it (`docs/internal/signals.md` §11).
  *
  * The rows are written the way they were before signals -- `match_task_type`
  * and `match_complexity` arrays on the rule -- into a database migrated only
@@ -127,7 +127,7 @@ describe('migration 008', () => {
     await db?.close()
   })
 
-  // And, through 014, to the models its tier held (docs/tierless-routing.md).
+  // And, through 014, to the models its tier held (docs/internal/tierless-routing.md).
   it('compiles every rule to the match the old columns described', async () => {
     const compiled = compile(await readConfigRows(db, ORG)) as any
     expect(compiled.routing.rules).toEqual(

@@ -29,7 +29,7 @@
 #
 # **The `router` binary rides along**, from the gateway's image, as it does in
 # the mining service's: the idle pass labels each session's turns with its
-# organization's classifier through `router labels` (docs/artifacts.md §13),
+# organization's classifier through `router labels` (docs/internal/artifacts.md §13),
 # which is Rust and stays in one place. Built with
 #
 #   docker build --build-arg ROUTER_IMAGE=<the router's image> -t tuneloop-control-plane control-plane/

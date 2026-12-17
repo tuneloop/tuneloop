@@ -1,4 +1,4 @@
-"""The relay's frames (docs/task-replay.md §5.1): what the relay server in a
+"""The relay's frames (docs/internal/task-replay.md §5.1): what the relay server in a
 cell's sandbox and the worker send each other over one exec stream.
 
 A frame is a header and a body, each length-prefixed:

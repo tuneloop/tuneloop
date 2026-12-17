@@ -1,5 +1,5 @@
 /**
- * First-run admin onboarding state and status routes (`docs/onboarding.md` §5).
+ * First-run admin onboarding state and status routes (`docs/internal/onboarding.md` §5).
  *
  * Verifies:
  * - Role gates (`owner` and `admin` allowed; `team-lead` and `member` 403; unauthenticated 401).

@@ -1,4 +1,4 @@
-"""A repo's sandbox recipe (docs/sandbox-images.md, AL-283, AL-289): a Dockerfile for the repo's sandbox image,
+"""A repo's sandbox recipe (docs/internal/sandbox-images.md, AL-283, AL-289): a Dockerfile for the repo's sandbox image,
 built from the organization's base image (`BASE`), and the install script a session snapshot of the repo runs at the
 session's commit in place of `toolchain.installs`. Versioned per repo in `sandbox_recipes` (migration 066): the
 recipe agent writes a version, or a person saves one, and the recipe thread (`recipe_job`) claims it and builds it.

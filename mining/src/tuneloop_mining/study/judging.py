@@ -1,4 +1,4 @@
-"""A study's judging, and what comes of it (docs/session-grading.md, "The pairwise judge"), with a study's configs
+"""A study's judging, and what comes of it (docs/internal/session-grading.md, "The pairwise judge"), with a study's configs
 as the sides and its sessions as the tasks.
 
   queue   when a study's runs have all ended: every two configs' graded runs of each session, the baseline's

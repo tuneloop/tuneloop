@@ -1,5 +1,5 @@
 /**
- * PRs and tickets, and what they cost (docs/artifacts.md §8).
+ * PRs and tickets, and what they cost (docs/internal/artifacts.md §8).
  *
  * Ported from tuneloop-enterprise: `artifactList`, `costPerArtifact` and
  * `shippedPopulation` from packages/store/src/store.ts, the scope fragments
@@ -20,14 +20,14 @@
  *   population is ported, and nor is the complexity filter, which nothing
  *   here sets.
  * - **A PR in a repo the installation doesn't reach is not shown**
- *   (`github_repos`): docs/artifacts.md §2 drops them.
+ *   (`github_repos`): docs/internal/artifacts.md §2 drops them.
  * - **Scopes below the organization are a team's sessions or a person's**
- *   (docs/metrics.md §3): enterprise's team and user axes, both reached
+ *   (docs/internal/metrics.md §3): enterprise's team and user axes, both reached
  *   through the session that spent -- its key's person (`sessions.key_id` ->
  *   `api_keys.user_id`), and that person's team when it started
  *   (`sessionTeamSql`). There are no repo filters. See `MetricScope`.
  * - **The list shows whole costs.** Under a scope, each row also carries the
- *   scope's share, which is what the headline counts (docs/metrics.md §3).
+ *   scope's share, which is what the headline counts (docs/internal/metrics.md §3).
  * - **A cost is flagged estimated** when any usage row in it is an imported
  *   session's (`usage_facts.estimated`).
  */
@@ -50,7 +50,7 @@ export const ORG_SCOPE: MetricScope = { team: null, userId: null }
  * - **the headline's denominator** counts only the artifacts the scope paid
  *   into (`scopeCostPopulation`).
  *
- * One departure from enterprise, on both axes (docs/metrics.md §3): there, a
+ * One departure from enterprise, on both axes (docs/internal/metrics.md §3): there, a
  * PR keeps its full cost under a team, because a PR reaches a team by its
  * repo. Here a PR reaches a team or a person only through their sessions, so
  * by enterprise's own rule -- cost is sliced by the spender exactly when
@@ -284,7 +284,7 @@ export async function artifactInReach(
 /**
  * The PRs the organization's GitHub App reaches. A PR in any other repo
  * (open source, a personal repo, another organization's) is dropped
- * (docs/artifacts.md §2).
+ * (docs/internal/artifacts.md §2).
  */
 function reachableRepo(alias: string): string {
   return `(${alias}.kind <> 'pr' OR EXISTS (
@@ -848,7 +848,7 @@ export async function sessionArtifacts(db: DB, orgId: string, sessionId: string)
 }
 
 // ---------------------------------------------------------------------------
-// The Metrics tab's cost per shipped artifact (docs/metrics.md §4): enterprise's
+// The Metrics tab's cost per shipped artifact (docs/internal/metrics.md §4): enterprise's
 // `costCurves`, `unconvertedDetail` and `ticketItypes` (store.ts), and the
 // helpers they use (`complexityWhere`, `bucketExpr`, `bucketAxis`,
 // `attributedPopulation`, `usageArtifactExists`, itype.ts), ported.
@@ -1588,7 +1588,7 @@ export async function ticketItypes(
 }
 
 // ---------------------------------------------------------------------------
-// Time to ship (docs/metrics.md §5). Enterprise serves a demo mock here
+// Time to ship (docs/internal/metrics.md §5). Enterprise serves a demo mock here
 // (apps/server/src/mock/time-to-ship.ts, its V2), so the response's shape
 // and its aggregation (`median`, the trend, the breakdown, fastest first)
 // are the mock's, and the durations are this port's own: from the first

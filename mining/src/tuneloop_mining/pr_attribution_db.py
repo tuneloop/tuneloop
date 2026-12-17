@@ -1,4 +1,4 @@
-"""Content match's store (docs/artifacts.md §6): which merged PRs are due, the claim on one, the candidate slice of
+"""Content match's store (docs/internal/artifacts.md §6): which merged PRs are due, the claim on one, the candidate slice of
 the sessions' reference lines, and the writes. Ported from enterprise's `packages/store/src/pr-attribution.ts`, with
 `session_reference_lines` (the reference loop's, §5) in place of its `session_authored_lines`, the claim in place of
 its queue, and without its churn reads, outcomes and user overrides, which have nothing here to read or write them.

@@ -1,4 +1,4 @@
--- Local session import (docs/local-session-import.md, pieces 3 and 4).
+-- Local session import (docs/internal/local-session-import.md, pieces 3 and 4).
 --
 -- **An import token is a key of its own kind.** The control plane mints it
 -- into `api_keys` beside the gateway's keys, so a session it uploads belongs

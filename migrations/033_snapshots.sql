@@ -1,4 +1,4 @@
--- Task snapshots (docs/session-analytics.md, E5): how an organization runs its
+-- Task snapshots (docs/internal/session-analytics.md, E5): how an organization runs its
 -- sandboxes, each session's snapshot, and each task's.
 --
 -- Gateway ledger, as `org_github` is: the control plane writes `org_sandbox`

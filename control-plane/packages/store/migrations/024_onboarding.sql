@@ -1,4 +1,4 @@
--- First-run admin onboarding state per organization (docs/onboarding.md §5.1).
+-- First-run admin onboarding state per organization (docs/internal/onboarding.md §5.1).
 CREATE TABLE IF NOT EXISTS org_onboarding (
     org_id      TEXT PRIMARY KEY REFERENCES organizations (id) ON DELETE CASCADE,
     status      TEXT NOT NULL CHECK (status IN ('in_progress', 'completed', 'skipped')),

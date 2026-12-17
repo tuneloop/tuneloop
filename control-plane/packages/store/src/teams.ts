@@ -1,5 +1,5 @@
 /**
- * Teams, and who was on which one when (docs/metrics.md §2).
+ * Teams, and who was on which one when (docs/internal/metrics.md §2).
  *
  * A team is a set of people. Each person is on at most one team at a time, and
  * a session belongs to the team its owner -- the person whose key opened it --
@@ -10,7 +10,7 @@
  *
  * Enterprise (packages/store/src/teams.ts) keeps one `users.team_id` and
  * reads the owner's current team, so a move rewrites both teams' past. It
- * also maps repos to teams, which nothing here reads (docs/metrics.md §3).
+ * also maps repos to teams, which nothing here reads (docs/internal/metrics.md §3).
  */
 import type { DB } from './db'
 import { newTeamId } from './ids'

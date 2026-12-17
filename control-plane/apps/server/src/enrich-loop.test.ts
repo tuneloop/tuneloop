@@ -1,5 +1,5 @@
 /**
- * The idle pass (docs/artifacts.md §13), against a real Postgres: sessions as the
+ * The idle pass (docs/internal/artifacts.md §13), against a real Postgres: sessions as the
  * gateway's capture and rebuild leave them, analysed by the analysis loop, then
  * enriched by `enrichDue` with `router labels`, the analysis model and Jira
  * faked, and read back through the Artifacts tab's own query. Enrichment is on

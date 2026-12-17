@@ -31,7 +31,7 @@ import type { DB } from './db'
 export const KEY_PUBLIC_PREFIX = 'tl_sk_'
 /**
  * What an import token looks like: a key of kind `import`, which uploads a developer's local sessions to the control
- * plane (docs/local-session-import.md, piece 3) and does nothing else. The gateway never loads one
+ * plane (docs/internal/local-session-import.md, piece 3) and does nothing else. The gateway never loads one
  * (`Store::active_keys`), so the format is this module's alone, and differs so a token is told from a gateway key at
  * a glance.
  */

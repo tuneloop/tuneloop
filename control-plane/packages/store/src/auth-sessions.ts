@@ -30,7 +30,7 @@ export interface SessionUser {
   email: string
   name: string | null
   role: OrgRole
-  /** The team they are on now, or null (docs/metrics.md §2). */
+  /** The team they are on now, or null (docs/internal/metrics.md §2). */
   teamId: string | null
 }
 

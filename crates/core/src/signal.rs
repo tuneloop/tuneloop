@@ -1,6 +1,6 @@
 //! The dimensions a routing rule can match on, as data.
 //!
-//! `docs/signals.md` is the design. Before it, every dimension was a Rust enum
+//! `docs/internal/signals.md` is the design. Before it, every dimension was a Rust enum
 //! and each new one cost an enum, a `Vocabulary` field, a `RoutingError`
 //! variant, a migration and a picker. A signal is instead a row: a name, a
 //! method that says where a value comes from, and — for `llm` signals — the
@@ -98,7 +98,7 @@ impl Signal {
 /// pointed at. Asked to choose anyway, the classifier picks from the words and
 /// a 2,400-line review was labelled `routine`. With this it can say it was not
 /// told, a rule may route that, and a re-run once the agent has read the
-/// thing can answer (docs/classifier-not-enough-data.md).
+/// thing can answer (docs/internal/classifier-not-enough-data.md).
 ///
 /// Named for its purpose rather than `unknown`, because the classifier model
 /// reads the name too. Reserved: no organization's value may take it, and it is

@@ -1,5 +1,5 @@
 -- A setup link: how an organization's admin who cannot register a GitHub App
--- asks someone who can (docs/session-analytics.md, E4). The person it is sent
+-- asks someone who can (docs/internal/session-analytics.md, E4). The person it is sent
 -- to opens it with no account in this control plane and registers the App
 -- for the organization, through the same manifest flow Settings runs.
 --

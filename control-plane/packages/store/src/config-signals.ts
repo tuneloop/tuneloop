@@ -1,7 +1,7 @@
 /**
  * Signals: the dimensions an organization's rules match on, as its own rows.
  *
- * `docs/signals.md` §11. `task_type` and `complexity` are the first two rows
+ * `docs/internal/signals.md` §11. `task_type` and `complexity` are the first two rows
  * of this list rather than two columns on every rule, seeded from the platform
  * template when routing is enabled and editable from then on -- values, names
  * and all.

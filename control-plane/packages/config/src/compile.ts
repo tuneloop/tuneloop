@@ -1,7 +1,7 @@
 /**
  * Normalized rows -> the authored `Config` document, as JSON.
  *
- * **The output is what `docs/provider-types-and-catalog.md` calls authored
+ * **The output is what `docs/internal/provider-types-and-catalog.md` calls authored
  * config**: each provider as its type, instance name, credential, region and
  * enabled catalog models, plus any hand-written `aliases:` and the
  * `routing.bare_alias_fallback` policy. It is *not* the snapshot. The gateway's
@@ -40,7 +40,7 @@ const byPosition = <T extends { position: number }>(items: T[]): T[] =>
   [...items].sort((a, b) => a.position - b.position)
 
 /**
- * A custom provider (docs/custom-providers.md): everything a catalog type
+ * A custom provider (docs/internal/custom-providers.md): everything a catalog type
  * would fix is on the row, because its author wrote it. Each model is written
  * as a mapping only when it says more than its id.
  */
@@ -114,7 +114,7 @@ export function compile(rows: ConfigRows): CompiledConfig {
     // returned would change which model serves when the first is down. Rank is
     // not written here at all: it is each model's output price, which the
     // gateway's compiler reads from its price table and writes as
-    // `rank_prices` at publish (docs/tierless-routing.md).
+    // `rank_prices` at publish (docs/internal/tierless-routing.md).
     const lists: Record<string, unknown> = {
       model_id: routing.modelId,
       default: byPosition(rows.defaultModels).map((entry) => entry.model),

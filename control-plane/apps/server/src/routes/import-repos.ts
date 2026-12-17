@@ -1,5 +1,5 @@
 /**
- * Repos sent from a developer's machine (docs/local-session-import.md, piece 6), on the import token, beside the
+ * Repos sent from a developer's machine (docs/internal/local-session-import.md, piece 6), on the import token, beside the
  * sessions that ran in them (`routes/ingest.ts`):
  *
  * - `POST /api/import/repos` names each repo's mirror (`@tuneloop/cp-import/repos`) and the commits the server

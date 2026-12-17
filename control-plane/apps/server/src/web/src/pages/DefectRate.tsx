@@ -1,5 +1,5 @@
 /**
- * Defect rate panels on the Metrics tab (docs/metrics.md §6, docs/metrics-ux.md):
+ * Defect rate panels on the Metrics tab (docs/internal/metrics.md §6, docs/internal/metrics-ux.md):
  *
  * - Setup / analysis status callouts when GitHub, Jira, or LLM origin tracking is off
  * - Plain-language summary strip

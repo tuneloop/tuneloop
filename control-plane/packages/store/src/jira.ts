@@ -1,7 +1,7 @@
 /**
  * An organization's Jira: its connection, the poll's claim, the keys Jira
  * wouldn't show lately, and its tickets' authoritative snapshot
- * (docs/artifacts.md §7).
+ * (docs/internal/artifacts.md §7).
  *
  * The connection is `org_jira` (control-plane ledger, migration 018): one Jira
  * Cloud site, a service account's email, and its API token sealed under the

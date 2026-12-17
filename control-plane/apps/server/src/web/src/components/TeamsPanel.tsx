@@ -1,5 +1,5 @@
 /**
- * Settings → Teams (`docs/metrics.md` §2): dedicated team directory, roster
+ * Settings → Teams (`docs/internal/metrics.md` §2): dedicated team directory, roster
  * management, inline member assignment, and 1-click drill-ins to team Metrics.
  *
  * Readable at every role; creation, renaming, deletion, and team assignment

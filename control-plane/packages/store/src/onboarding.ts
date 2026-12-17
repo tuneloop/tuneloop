@@ -1,5 +1,5 @@
 /**
- * First-run admin onboarding state and step readiness (`docs/onboarding.md` §5).
+ * First-run admin onboarding state and step readiness (`docs/internal/onboarding.md` §5).
  *
  * Kept in `org_onboarding` (control-plane migration 024). An organization with
  * no row yet reads as `in_progress` so a fresh signup enters onboarding with no

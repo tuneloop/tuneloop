@@ -1,5 +1,5 @@
 /**
- * Routing drafts (docs/draft-routing-configs.md): a routing block served
+ * Routing drafts (docs/internal/draft-routing-configs.md): a routing block served
  * beside the published configuration on the organization's Mining key.
  *
  * What is checked is the control plane's half. A draft is validated by the

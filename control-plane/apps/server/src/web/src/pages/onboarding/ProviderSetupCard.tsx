@@ -1,5 +1,5 @@
 /**
- * Inline provider setup for onboarding (`docs/onboarding.md` §3.4, §3.7).
+ * Inline provider setup for onboarding (`docs/internal/onboarding.md` §3.4, §3.7).
  *
  * Used in two places:
  * - Replay onboarding Step 3 (`allowSubscriptions={false}`): shows metered API

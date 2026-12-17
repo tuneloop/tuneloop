@@ -1,4 +1,4 @@
-"""Stand-ins (docs/task-replay.md §5.2): files the task's recorded calls read that the sandbox lacks, made there
+"""Stand-ins (docs/internal/task-replay.md §5.2): files the task's recorded calls read that the sandbox lacks, made there
 empty with the size and date a recorded `ls -l` shows, so the candidate sees they are there; what is in them comes
 from the recordings. Enterprise's `image.placeholders`, with the sandbox, not the draft, saying what is missing."""
 

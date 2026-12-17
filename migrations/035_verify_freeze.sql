@@ -1,4 +1,4 @@
--- Verify, fix and freeze (docs/session-analytics.md, E7): each drafted task is
+-- Verify, fix and freeze (docs/internal/session-analytics.md, E7): each drafted task is
 -- judged, by mechanical checks and then by the organization's mining model in
 -- a sandbox started from the task's snapshot; what the judge asks to change is
 -- fixed; and a task that passed is frozen into an immutable row that replays,

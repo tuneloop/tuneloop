@@ -1,5 +1,5 @@
 /**
- * The defects store (docs/metrics.md §6): enterprise's
+ * The defects store (docs/internal/metrics.md §6): enterprise's
  * packages/store/src/defects.ts, with an organization on every query. One
  * table, `defects`, a chain per closed Jira Bug: the fix PR that closed it,
  * the origin whose lines the fix removed, and the sessions behind both.
@@ -10,7 +10,7 @@
  * writes), as enterprise's does. Finding an origin is the blame ladder's
  * (apps/server/src/defect-blame.ts). Two additions of this port's own: the
  * queue of tickets to trace and each organization's sweep claim, since bugs
- * are found by polling Jira rather than by its webhook (docs/artifacts.md §2).
+ * are found by polling Jira rather than by its webhook (docs/internal/artifacts.md §2).
  */
 import type { DB } from './db'
 

@@ -1110,7 +1110,7 @@ mod tests {
 
     /// What the cluster declares for the tier-1 model, which is the only
     /// annotated model in the corpus below. Measured from captured 400s: see
-    /// `docs/tier-fallback.md`.
+    /// `docs/internal/tier-fallback.md`.
     fn haiku() -> Capabilities {
         Capabilities {
             supports_adaptive_thinking: Some(false),

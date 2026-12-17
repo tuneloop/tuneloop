@@ -1,5 +1,5 @@
 /**
- * Teams and their dated memberships (docs/metrics.md §2): a session belongs to
+ * Teams and their dated memberships (docs/internal/metrics.md §2): a session belongs to
  * the team its owner was on when it started.
  */
 import { gzipSync } from 'node:zlib'

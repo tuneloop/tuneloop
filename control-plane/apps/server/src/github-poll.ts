@@ -1,5 +1,5 @@
 /**
- * The GitHub poll: each organization's PRs into the PR record (docs/artifacts.md
+ * The GitHub poll: each organization's PRs into the PR record (docs/internal/artifacts.md
  * §4), beside the import loop. Polled rather than sent by webhook, since a
  * deployment may sit where GitHub can't reach it (§2); the cost is one interval's
  * lag on a PR's state.
@@ -68,7 +68,7 @@ export interface GithubPollOptions {
 
 const DEFAULTS = { intervalMs: 10 * 60_000, tickMs: 60_000, detailsPerPass: 200, maxPages: 50 }
 
-/** How far back the first pass over a repo reads (docs/artifacts.md §4). */
+/** How far back the first pass over a repo reads (docs/internal/artifacts.md §4). */
 export const FIRST_POLL_DAYS = 30
 const DAY_MS = 24 * 60 * 60 * 1000
 /** GitHub lists at most 250 of a PR's commits. */

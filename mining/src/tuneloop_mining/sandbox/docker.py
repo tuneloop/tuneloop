@@ -1,5 +1,5 @@
 """The Docker provider: for development and single-host installs
-(docs/session-analytics.md, E5).
+(docs/internal/session-analytics.md, E5).
 
 A sandbox is a container idling in `sleep`, with no network unless asked
 (`network_mode="none"`), and the limits' CPU and memory. Its whole life is

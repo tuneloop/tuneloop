@@ -1,5 +1,5 @@
 """
-Reads of one file outside the checkouts (docs/task-replay.md §5.3): what the recordings show of a file, line by line,
+Reads of one file outside the checkouts (docs/internal/task-replay.md §5.3): what the recordings show of a file, line by line,
 and what a read of it gets back.
 
 A recorded read places lines when they can be known by number: a Read (its result numbers them: Claude Code's and

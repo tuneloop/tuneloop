@@ -1,6 +1,6 @@
 /**
  * Jira Cloud's REST API: the client the Jira poll and Settings' check use
- * (docs/artifacts.md §7).
+ * (docs/internal/artifacts.md §7).
  *
  * Ported from enterprise's `packages/core/src/jira/gateway.ts`: Basic auth with
  * a service account's email and API token, `GET /rest/api/3/issue/<key>`, and

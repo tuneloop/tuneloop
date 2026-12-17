@@ -1,4 +1,4 @@
-"""The grader phase of a replay cell (docs/task-replay.md §5.7): after the candidate is done and the verifier
+"""The grader phase of a replay cell (docs/internal/task-replay.md §5.7): after the candidate is done and the verifier
 phase has captured its patch and run the tests, one Claude Code run grades it in the same sandbox, with the
 repo, the candidate's tree and the toolchain at hand, on the run's grader model. Enterprise's
 `eval/taskreplay/replay/grader.py`, ported.

@@ -2,7 +2,7 @@
  * Two migration runners, one database.
  *
  * This was a known hazard once R2 put `organizations` in the gateway's ledger
- * while `docs/control-plane.md` also listed it under C0.
+ * while `docs/internal/control-plane.md` also listed it under C0.
  * The rule taken was ownership by reader, and the two constraints it implies
  * are asserted here rather than left to a deployment to discover: **the
  * control plane must not create `organizations`**, and **its ledger must not

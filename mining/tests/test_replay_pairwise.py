@@ -1,4 +1,4 @@
-"""Pairwise draws and ratings (docs/task-replay.md §6), ported with enterprise's tests for them
+"""Pairwise draws and ratings (docs/internal/task-replay.md §6), ported with enterprise's tests for them
 (`eval/taskreplay/replay/test_replay.py`: Pairwise)."""
 
 from __future__ import annotations

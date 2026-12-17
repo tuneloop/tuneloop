@@ -18,7 +18,7 @@ nothing on the request path reads the column.
 the configuration file names, seals them with the master key, validates the
 result with the same functions the gateway runs when it loads a snapshot, and
 writes it. A Python implementation of AES-256-GCM would be a third spelling of
-the contract `docs/control-plane.md` calls the highest-risk detail in the
+the contract `docs/internal/control-plane.md` calls the highest-risk detail in the
 project -- and the first one nobody would notice going wrong, because these
 checks only ever seal material they also supply.
 
@@ -213,7 +213,7 @@ def require_binaries():
     """Fail with the fix rather than with `No such file or directory`.
 
     `cargo test` does not refresh these, so a stale binary looks like a real
-    regression -- see `docs/control-plane.md`'s verification section.
+    regression -- see `docs/internal/control-plane.md`'s verification section.
     """
     missing = [path for path in (ROUTER, GATEWAY) if not os.path.exists(path)]
     if missing:

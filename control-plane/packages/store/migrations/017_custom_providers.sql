@@ -1,5 +1,5 @@
 -- Custom providers: a gateway of the customer's own, a LiteLLM proxy or an
--- OpenRouter account (docs/custom-providers.md).
+-- OpenRouter account (docs/internal/custom-providers.md).
 --
 -- A catalog type fixes its address, wires and models, so 007 dropped the
 -- columns that held them. A custom provider is the one type whose author

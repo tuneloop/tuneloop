@@ -17,7 +17,7 @@ export interface PrRow {
   linkedSessions?: number
   costUsd: number
   costMeasured: boolean
-  /** Under a scope, its sessions' part of the cost (docs/metrics.md §3). */
+  /** Under a scope, its sessions' part of the cost (docs/internal/metrics.md §3). */
   shareUsd?: number | null
   shareMeasured?: boolean
   complexity?: number | null
@@ -68,7 +68,7 @@ export function shareVal(r: { shareUsd?: number | null; shareMeasured?: boolean 
 
 /**
  * The columns with the scope's share after Cost, for a list under a team or a
- * member's own (docs/metrics.md §3). `label` names whose share it is.
+ * member's own (docs/internal/metrics.md §3). `label` names whose share it is.
  */
 export function withShareColumn(
   cols: Array<[string, string, number]>,

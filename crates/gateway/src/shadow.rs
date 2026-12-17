@@ -193,7 +193,7 @@ impl RoutingShadow {
         // continuations instead of leaving every one of them to the default.
         //
         // And a continuation that decided again on labels a re-run resolved
-        // (docs/classifier-not-enough-data.md §4): a decision like theirs, on
+        // (docs/internal/classifier-not-enough-data.md §4): a decision like theirs, on
         // the lineage's own key, so it writes like one -- the model it chose
         // and the labels it chose on, with nothing left to settle.
         let redecided = matches!(in_flight.recheck, Some(PinRecheck::Redecided { .. }));
@@ -779,7 +779,7 @@ mod tests {
     }
 
     /// Draft traffic's prefix entries are its session's alone
-    /// (docs/draft-routing-configs.md): a study's runs of one session share
+    /// (docs/internal/draft-routing-configs.md): a study's runs of one session share
     /// an opening, and one run's warmth must not make a move look cheaper in
     /// the next. Developers' traffic does not see them either.
     #[tokio::test]
@@ -981,7 +981,7 @@ mod tests {
         );
     }
 
-    // --- re-runs (docs/classifier-not-enough-data.md §3) --------------------
+    // --- re-runs (docs/internal/classifier-not-enough-data.md §3) --------------------
 
     fn labels(pairs: &[(&str, &str)]) -> tuneloop_core::signal::Labels {
         pairs

@@ -1,4 +1,4 @@
-"""Stand-ins (docs/task-replay.md §5.2): files the task's recorded calls read that the sandbox lacks (a database in
+"""Stand-ins (docs/internal/task-replay.md §5.2): files the task's recorded calls read that the sandbox lacks (a database in
 the home folder, one a checkout ignores), made in the sandbox empty, with the size and date a recorded `ls -l`
 shows, so the candidate sees they are there. What is in them comes only from the recordings: `hook.py` reports a
 command that names one (/tr/placeholders.json), and the environment agent answers it. Each is listed with the

@@ -4,7 +4,7 @@
 //! signal some rule reads comes back [`crate::signal::NOT_ENOUGH_DATA`], the
 //! labels are settled later: on every `every`th continuation of the turn, at
 //! most `max` times, the classifier is asked again with the open turn's tool
-//! results in view (docs/classifier-not-enough-data.md §3).
+//! results in view (docs/internal/classifier-not-enough-data.md §3).
 //!
 //! **No size or content gating.** The schedule is a count and nothing else.
 //! Deciding that a result "looks like" the PR arrived is a heuristic the design

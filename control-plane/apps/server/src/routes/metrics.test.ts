@@ -1,5 +1,5 @@
 /**
- * The Metrics tab's cost per shipped artifact (docs/metrics.md §4), through
+ * The Metrics tab's cost per shipped artifact (docs/internal/metrics.md §4), through
  * its routes: the window and the period before it, whose numbers each viewer
  * gets, and the filters.
  */

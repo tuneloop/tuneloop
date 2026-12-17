@@ -1,5 +1,5 @@
 //! An imported session's turns, as its document declares them
-//! (docs/local-session-import.md, "Turns are named, not requests").
+//! (docs/internal/local-session-import.md, "Turns are named, not requests").
 //!
 //! A session the control plane imported from a transcript has no request rows,
 //! so only its document says where its turns open: each message the developer

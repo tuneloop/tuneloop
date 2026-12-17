@@ -1,5 +1,5 @@
 /**
- * A custom provider: a gateway of the customer's own (`docs/custom-providers.md`).
+ * A custom provider: a gateway of the customer's own (`docs/internal/custom-providers.md`).
  *
  * Three steps: connect (address and key), fetch & select models from the
  * gateway's own list (or add by name), and review upstream IDs and token prices.

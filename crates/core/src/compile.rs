@@ -1,6 +1,6 @@
 //! Authored configuration -> the snapshot the gateway serves.
 //!
-//! `docs/provider-types-and-catalog.md`. A person writes providers by
+//! `docs/internal/provider-types-and-catalog.md`. A person writes providers by
 //! [`ProviderType`]: an instance name, a credential, a region for Bedrock, and
 //! which of the type's models to enable. This expands each into the full
 //! [`crate::config::Provider`] the gateway has always read, and derives the
@@ -11,7 +11,7 @@
 //! `providers.json` therefore changes nothing about an organization until it
 //! republishes -- the type is an input to publishing, not a runtime decision.
 //!
-//! **So does ranking** (docs/tierless-routing.md). Every listed model's output
+//! **So does ranking** (docs/internal/tierless-routing.md). Every listed model's output
 //! price is read from the price table here and written as
 //! `routing.rank_prices`, and the gateway ranks by those numbers alone: a
 //! release that changes a price reorders nothing until a republish, and the
@@ -890,7 +890,7 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
     })
 }
 
-/// The fields a custom provider takes (docs/custom-providers.md).
+/// The fields a custom provider takes (docs/internal/custom-providers.md).
 const CUSTOM_FIELDS: [&str; 8] = [
     "id",
     "type",
@@ -1928,7 +1928,7 @@ mod tests {
         )
     }
 
-    /// docs/tierless-routing.md: a model's rank is its output price, from the
+    /// docs/internal/tierless-routing.md: a model's rank is its output price, from the
     /// price list its provider uses -- the lookup `Config::check_prices`
     /// makes -- frozen into the snapshot so the gateway never ranks by the
     /// table in its own binary.
@@ -2391,7 +2391,7 @@ providers:
         wires: [openai_chat_completions]
 ";
 
-    /// docs/custom-providers.md: the author's address, wires and names, a
+    /// docs/internal/custom-providers.md: the author's address, wires and names, a
     /// bearer key, and nothing the catalog would have declared.
     #[test]
     fn a_custom_provider_compiles_to_what_its_author_wrote() {

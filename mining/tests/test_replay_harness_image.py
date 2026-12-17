@@ -1,4 +1,4 @@
-"""The harness image (docs/sandbox-images.md, AL-284): the four harnesses at their pinned versions, built once per
+"""The harness image (docs/internal/sandbox-images.md, AL-284): the four harnesses at their pinned versions, built once per
 organization, provider and bundle of versions from `replay/harness.Dockerfile`, and mounted read-only into every
 sandbox that runs one. The claims against a real Postgres: TUNELOOP_TEST_DATABASE_URL, a throwaway schema per
 test with the gateway's migrations applied."""

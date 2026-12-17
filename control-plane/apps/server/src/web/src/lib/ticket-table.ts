@@ -18,7 +18,7 @@ export interface TicketRow {
   costUsd: number
   /** False when no block carries this ticket's cost; `costUsd` is then 0. */
   costMeasured: boolean
-  /** Under a scope, its sessions' part of the cost (docs/metrics.md §3). */
+  /** Under a scope, its sessions' part of the cost (docs/internal/metrics.md §3). */
   shareUsd?: number | null
   shareMeasured?: boolean
   storyPoints: number | null

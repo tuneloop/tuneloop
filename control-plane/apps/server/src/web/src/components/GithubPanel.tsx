@@ -1,6 +1,6 @@
 /**
  * Settings → Integrations → GitHub: the organization's private, read-only
- * GitHub App used to sync pull requests and repository history (`docs/artifacts.md` §4).
+ * GitHub App used to sync pull requests and repository history (`docs/internal/artifacts.md` §4).
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'

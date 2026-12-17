@@ -1,4 +1,4 @@
--- Routing without tiers (docs/tierless-routing.md).
+-- Routing without tiers (docs/internal/tierless-routing.md).
 --
 -- Each rule names an ordered list of models, and `default` -- an ordered list
 -- too -- replaces `default_tier`. A model's rank is its output price, which

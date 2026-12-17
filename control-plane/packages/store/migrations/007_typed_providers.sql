@@ -1,4 +1,4 @@
--- Providers are authored by type: `docs/provider-types-and-catalog.md`.
+-- Providers are authored by type: `docs/internal/provider-types-and-catalog.md`.
 --
 -- A provider row is now a type, an instance name, a credential, a region for
 -- Bedrock and which of the type's catalog models to enable. Everything else a

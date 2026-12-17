@@ -1,4 +1,4 @@
-"""Content match's store (docs/artifacts.md §6): which merged PRs are due and the claim on one, the candidate slice of
+"""Content match's store (docs/internal/artifacts.md §6): which merged PRs are due and the claim on one, the candidate slice of
 the sessions' reference lines, and the ledger, rollup and link writes. Ported from enterprise's
 `packages/store/src/pr-attribution.test.ts`, less its churn reads, and with the claim in place of its queue.
 
@@ -254,7 +254,7 @@ def test_a_newer_reference_makes_no_pr_due_that_it_could_not_be_a_candidate_for(
 
 def test_a_newer_reference_makes_a_pr_due_at_any_merge_age_only_if_its_session_started_before_the_merge(ledger):
     """A session that started after the merge has no line that can claim the PR's (the timeline gate); one that
-    started before may, however long ago that was: an old session's reference can come late (docs/artifacts.md §5)."""
+    started before may, however long ago that was: an old session's reference can come late (docs/internal/artifacts.md §5)."""
     user(ledger, "u1", "octo@acme.com")
     long_ago = NOW - timedelta(days=90)
     session(ledger, "s-after", "u1", started=long_ago + timedelta(days=1))
@@ -407,7 +407,7 @@ def test_reference_lines_are_scoped_to_the_given_users_paths_and_repo(ledger):
 
 def test_a_line_none_of_the_sessions_own_steps_wrote_is_no_candidate(ledger):
     """A line git brought in (a pull, a merge, a checkout of someone's branch) is in the session's patch, but the
-    session didn't write it: its start time would beat the real author's edit (docs/artifacts.md §6)."""
+    session didn't write it: its start time would beat the real author's edit (docs/internal/artifacts.md §6)."""
     user(ledger, "u1", "octo@acme.com")
     session(ledger, "s1", "u1")
     reference(ledger, "s1", ["const a = 1"], ts=None, step=None)

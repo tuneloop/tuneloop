@@ -510,7 +510,7 @@ impl<B: BlobStore> Worker<B> {
 
     /// Classify the turns of these sessions that came back short of data
     /// again, on their continuations, with live routing's procedure
-    /// (docs/classifier-not-enough-data.md §5).
+    /// (docs/internal/classifier-not-enough-data.md §5).
     ///
     /// A turn with any of `signals` at `not-enough-data` is asked again on
     /// every `every`th continuation, counted from each body's rounds, at most
@@ -674,7 +674,7 @@ impl<B: BlobStore> Worker<B> {
     }
 
     /// Classify the turns of whichever of these sessions were imported from
-    /// a transcript (docs/local-session-import.md), which have no requests to
+    /// a transcript (docs/internal/local-session-import.md), which have no requests to
     /// claim: each turn its document declares, read as a captured opener is
     /// ([`imported::conversation`], then [`classify::extract`]), asked with
     /// this worker's question, model and credential, and recorded as

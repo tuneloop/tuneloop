@@ -112,7 +112,7 @@ pub struct Pin {
     /// the size is free to fall.
     pub context_tokens: Option<u64>,
     /// The turn this decision was taken for is short of data, and is being
-    /// classified again on its continuations (docs/classifier-not-enough-data.md
+    /// classified again on its continuations (docs/internal/classifier-not-enough-data.md
     /// §3). `None` on every other pin, which is nearly all of them.
     ///
     /// On the pin because the pin is per lineage and shared across replicas:
@@ -209,7 +209,7 @@ pub trait PinTable: Send + Sync {
     ///
     /// For a write that changes a decision someone else may be changing at the
     /// same moment: a continuation's refresh, and the labels a re-run brings
-    /// back (docs/classifier-not-enough-data.md §3). Two gateways' writers can
+    /// back (docs/internal/classifier-not-enough-data.md §3). Two gateways' writers can
     /// each read a pin and write it back; with a plain [`Self::write`], the
     /// second undoes the first, whether that first was a sibling's refresh, a
     /// re-run's labels, or the developer's next decision. A decision itself is

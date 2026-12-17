@@ -1,4 +1,4 @@
-"""A session's decision list (docs/session-grading.md, "The decision list"): what the developer chose in the prod
+"""A session's decision list (docs/internal/session-grading.md, "The decision list"): what the developer chose in the prod
 session that its outcome should reflect, extracted once when the session is prepped, by the organization's mining
 model over the session's conversation, and kept on the prep beside its reference. Every run of the session is graded
 against the same list.

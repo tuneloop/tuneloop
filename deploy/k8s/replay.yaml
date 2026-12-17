@@ -1,4 +1,4 @@
-# The replay worker (`python -m tuneloop_mining replay`, docs/studies.md): a
+# The replay worker (`python -m tuneloop_mining replay`, docs/internal/studies.md): a
 # study's session runs, each a kept session replayed under one config in its
 # own harness, in a sandbox with no network; then their grading, the pairwise
 # judging and the ratings. The mining service's image, in a Deployment of its

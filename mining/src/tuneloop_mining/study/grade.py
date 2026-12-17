@@ -1,4 +1,4 @@
-"""The session grader (docs/session-grading.md, "The session grader"): a study run graded at its end, in its own
+"""The session grader (docs/internal/session-grading.md, "The session grader"): a study run graded at its end, in its own
 sandbox, after the verifier phase, as a cell's grader phase does (`replay/cell.py`): Claude Code on the study's grader
 model, its calls through the relay as the run's `grader` part (`replay/grader.py`'s command), then the score, the
 answer composed with the verifier's gates (`score.py`).
@@ -20,7 +20,7 @@ A run that diverged is still graded against the whole reference: what it was not
   written.txt       the files it wrote outside the checkouts
 
 What the grader is told and asked by is its study's grading, fixed when the study was created: the rules, the
-environment question and the two rubrics, as `defaults` gives them or as the user edited them (docs/studies.md,
+environment question and the two rubrics, as `defaults` gives them or as the user edited them (docs/internal/studies.md,
 "Grading").
 """
 

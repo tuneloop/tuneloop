@@ -1,4 +1,4 @@
--- AI defect rate (docs/metrics.md §6): enterprise's `defects` (019, 022, 023),
+-- AI defect rate (docs/internal/metrics.md §6): enterprise's `defects` (019, 022, 023),
 -- one row per closed Jira Bug, carrying the chain the metric reads: the fix
 -- PR that closed it and the origin, the PR (or bare commit) that last wrote
 -- the lines the fix removed, found by blaming the fix. With an organization
@@ -48,7 +48,7 @@ create table if not exists defects (
     origin_session_id  text,
     origin_user_id     text,
     -- traced: the blame cleared the concentration gate; inferred: an LLM
-    -- picked it (not written here yet: docs/metrics.md §6).
+    -- picked it (not written here yet: docs/internal/metrics.md §6).
     origin_source      text        check (origin_source in ('traced', 'inferred')),
     -- Which arm decided it: gate | agent | none | no-blame.
     origin_resolver    text        check (origin_resolver in ('gate', 'agent', 'none', 'no-blame')),

@@ -2,7 +2,7 @@
  * Ported from enterprise's `packages/core/src/processors/jira-ticket.test.ts`: the
  * `normalizeJiraState` and `parseJiraIssue` suites, which are the half of that
  * file the REST client reads through. The tool-call parsers' suites stay behind
- * with the parsers (docs/artifacts.md §11).
+ * with the parsers (docs/internal/artifacts.md §11).
  */
 import { describe, expect, it } from 'vitest'
 import { normalizeJiraState, parseJiraIssue } from './jira-issue'

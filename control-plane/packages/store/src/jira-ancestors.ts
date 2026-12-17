@@ -1,5 +1,5 @@
 /**
- * Walk a Jira hierarchy UPWARD, one batched request per rung (docs/artifacts.md
+ * Walk a Jira hierarchy UPWARD, one batched request per rung (docs/internal/artifacts.md
  * §7). Ported from enterprise's `packages/core/src/jira/ancestors.ts`.
  *
  * The Jira poll climbs from every ticket it read, so a subtask's story and its

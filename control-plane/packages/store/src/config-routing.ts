@@ -1,10 +1,10 @@
 /**
  * Routing: the default list, the rules and their lists, and the platform
- * template (docs/tierless-routing.md -- there is no tier ladder).
+ * template (docs/internal/tierless-routing.md -- there is no tier ladder).
  *
  * ## How "tracking the template" works here
  *
- * `docs/control-plane.md` says an organization tracks a platform-managed
+ * `docs/internal/control-plane.md` says an organization tracks a platform-managed
  * template until it edits something, at which point it forks its own copy. This
  * implements that as an **eager copy**: enabling routing writes the template's
  * lists and rules into the organization's own rows straight away, and
@@ -77,7 +77,7 @@ export interface RoutingInputRow {
  * one, because a list is already a fallback chain and may not nest an alias's.
  * So the names are resolved here, once, when the lists are copied into the
  * organization's rows. The rule is the compiler's owner rule for a generated
- * alias (`docs/provider-types-and-catalog.md` §4), so a list lands on the
+ * alias (`docs/internal/provider-types-and-catalog.md` §4), so a list lands on the
  * provider the bare name would have reached.
  *
  * A model no provider enables stays bare, and the validator refuses it at

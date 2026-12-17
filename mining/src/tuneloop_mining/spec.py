@@ -1,4 +1,4 @@
-"""A task spec: the one shape `draft.draft` writes (docs/session-analytics.md,
+"""A task spec: the one shape `draft.draft` writes (docs/internal/session-analytics.md,
 E7), which a study's prep builds its session's halves from (`freeze.halves`).
 Enterprise's `mine/spec.py`, ported.
 

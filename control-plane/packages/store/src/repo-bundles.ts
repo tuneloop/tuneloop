@@ -1,5 +1,5 @@
 /**
- * Repos imported from a developer's machine (docs/local-session-import.md, piece 6): one `repo_bundles` row (gateway
+ * Repos imported from a developer's machine (docs/internal/local-session-import.md, piece 6): one `repo_bundles` row (gateway
  * migration 061) for each repo an import sends, the bundle itself in the blob store. The mining worker takes each
  * into the organization's mirror, beside the GitHub App's repos or in place of them, and marks it `taken_at`.
  */

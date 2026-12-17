@@ -1,4 +1,4 @@
-"""When the recipe agent runs, and what comes of a run (docs/sandbox-images.md, AL-283, AL-289): a study's first
+"""When the recipe agent runs, and what comes of a run (docs/internal/sandbox-images.md, AL-283, AL-289): a study's first
 step. Once a study's sessions are picked, the repos they start in that have no recipe yet are asked for together,
 and their sessions' preps wait until each repo's version is built, or its rounds are spent (`recipe.BUSY`). Writing
 and building both run on the mining worker's thread of its own (`keep_writing`), so neither holds a prep's thread.

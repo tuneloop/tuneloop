@@ -1,4 +1,4 @@
--- Task replay's runs and cells (docs/task-replay.md §4, §10): a dataset's
+-- Task replay's runs and cells (docs/internal/task-replay.md §4, §10): a dataset's
 -- frozen tasks run against models, in a harness, by the mining service.
 --
 -- Gateway ledger, as the other mining tables are: the control plane creates a
@@ -93,7 +93,7 @@ create table if not exists replay_cells (
 create index if not exists replay_cells_latest on replay_cells (org_id, task_id, model, harness, created_at desc);
 create index if not exists replay_cells_live on replay_cells (org_id, run_id) where status in ('queued', 'running');
 
--- A task's harness layer (docs/task-replay.md §5.2): its snapshot with the
+-- A task's harness layer (docs/internal/task-replay.md §5.2): its snapshot with the
 -- pinned harnesses installed, made once per bundle of harness versions and
 -- started by every cell of the task. The row is its own claim, as a snapshot's
 -- is: a cell that finds another making it waits its turn.
@@ -113,7 +113,7 @@ create table if not exists replay_images (
     primary key (org_id, snapshot_key, bundle)
 );
 
--- What a task's cells share, made by its first (docs/task-replay.md §5, §9):
+-- What a task's cells share, made by its first (docs/internal/task-replay.md §5, §9):
 -- its test command and the test baseline at `start`. `version` is the prep
 -- code's: a new one makes it again.
 create table if not exists replay_task_prep (
@@ -137,7 +137,7 @@ create table if not exists replay_env_cache (
     primary key (org_id, task_id, key)
 );
 
--- One judge's verdict on two cells of a task (docs/task-replay.md §6): which
+-- One judge's verdict on two cells of a task (docs/internal/task-replay.md §6): which
 -- side did the task better, per criterion and overall. A side is a model in a
 -- harness (`<harness>/<model>`). Queued when a run's cells have all ended,
 -- between the latest graded cells on its dataset's tasks, whichever run made

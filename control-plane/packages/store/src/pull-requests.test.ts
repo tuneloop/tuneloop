@@ -1,5 +1,5 @@
 /**
- * The PR record the GitHub poll keeps (docs/artifacts.md §4): enterprise's
+ * The PR record the GitHub poll keeps (docs/internal/artifacts.md §4): enterprise's
  * monotone upsert, the artifacts row kept current from it, and a PR's ticket.
  */
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'

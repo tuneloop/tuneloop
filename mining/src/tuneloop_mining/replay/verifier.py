@@ -1,4 +1,4 @@
-"""The verifier phase (docs/task-replay.md §5.5): after a cell's last agent
+"""The verifier phase (docs/internal/task-replay.md §5.5): after a cell's last agent
 run, in its sandbox, the candidate's own patch (`changes.py`: what is new or
 moved since the cell started, from where it stood then), the repo's tests, and
 fail-on-base, which puts the candidate's tree back afterwards for the grader.

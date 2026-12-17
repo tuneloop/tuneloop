@@ -1,4 +1,4 @@
-/** The analysis model through the gateway, as the idle pass's ticket call asks it (docs/artifacts.md §13). */
+/** The analysis model through the gateway, as the idle pass's ticket call asks it (docs/internal/artifacts.md §13). */
 import { describe, expect, it } from 'vitest'
 import { gatewayModel, ModelError } from './gateway-model'
 

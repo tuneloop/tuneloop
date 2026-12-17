@@ -34,7 +34,7 @@ type Pool = hyper_util::client::legacy::Client<
 
 /// Two pools: one for every catalog provider and for GitHub, and one for a
 /// custom provider's classifier, held to [`CustomReach`] as the gateway holds
-/// that provider's requests (docs/custom-providers.md, "Network reach").
+/// that provider's requests (docs/internal/custom-providers.md, "Network reach").
 pub struct Client {
     inner: Pool,
     custom: Pool,

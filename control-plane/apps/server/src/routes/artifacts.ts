@@ -1,9 +1,9 @@
 /**
- * The Artifacts tab (docs/artifacts.md §8): an organization's PRs and
+ * The Artifacts tab (docs/internal/artifacts.md §8): an organization's PRs and
  * tickets, what each cost, and the headline cost per merged PR and per done
  * ticket.
  *
- * Whose artifacts is the metric scope (docs/metrics.md §3,
+ * Whose artifacts is the metric scope (docs/internal/metrics.md §3,
  * `resolveMetricScope`): owners and admins the organization's, or a team's
  * (`team`, an id or `none`); a team lead their team's; a member their own.
  * Under a scope the list is what its sessions touched, each row at its whole

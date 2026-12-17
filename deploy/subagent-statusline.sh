@@ -40,7 +40,7 @@ AUTO_MODEL_ID="${TUNELOOP_AUTO_MODEL_ID:-tuneloop-auto}"
 
 # Independent of the main line's interval. One tick here can mean one
 # `/v1/route` call per *visible task* — there is no batch form yet (open
-# question, not blocking: see docs/statusline.md §3.10) — so a busy agent
+# question, not blocking: see docs/internal/statusline.md §3.10) — so a busy agent
 # panel is more calls per tick than the main line ever makes. Worth being able
 # to tune separately from `TUNELOOP_STATUSLINE_REFRESH_SECONDS`.
 REFRESH_AFTER_SECONDS="${TUNELOOP_SUBAGENT_STATUSLINE_REFRESH_SECONDS:-10}"

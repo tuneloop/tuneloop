@@ -1,5 +1,5 @@
 """
-The user simulator (docs/task-replay.md §5.4): after each stop of the agent under test (the candidate), decides
+The user simulator (docs/internal/task-replay.md §5.4): after each stop of the agent under test (the candidate), decides
 what the user says next, one of the user's own later messages at a time. Enterprise's
 `eval/taskreplay/replay/simulator.py`, ported; its prompt, tools and decisions are unchanged but for what's
 below. What changed:

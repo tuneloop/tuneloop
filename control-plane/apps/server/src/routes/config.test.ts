@@ -302,7 +302,7 @@ describe('routing and the platform template', () => {
     expect((await draft(ladderOrg)).routingSource).toBe('forked')
   })
 
-  /** docs/tierless-routing.md: there are no tiers to edit, so `/api/tiers`
+  /** docs/internal/tierless-routing.md: there are no tiers to edit, so `/api/tiers`
    * is gone rather than kept answering for a shape nothing reads. */
   it('has no tier routes', async () => {
     const res = await as(h.app, ladderOrg, { method: 'POST', url: '/api/tiers', payload: {} })
@@ -368,7 +368,7 @@ describe('routing and the platform template', () => {
     expect((res.json() as { error: string }).error).toMatch(/signal this document does not define/)
   })
 
-  // ---- signals (docs/signals.md §11) -----------------------------------
+  // ---- signals (docs/internal/signals.md §11) -----------------------------------
 
   it('seeds the two default signals when routing is enabled', async () => {
     const state = await draft(ladderOrg)
@@ -514,7 +514,7 @@ describe('routing and the platform template', () => {
     expect(state.rows.routing.useSubscriptionModelsFirst).toBeNull()
   })
 
-  // docs/classifier-not-enough-data.md §3: re-runs are always on, and an
+  // docs/internal/classifier-not-enough-data.md §3: re-runs are always on, and an
   // organization only moves the numbers -- either one, or both.
   it('stores the re-run schedule, and compiles what was changed onto the classifier', async () => {
     const saved = settingsOf(await draft(ladderOrg))

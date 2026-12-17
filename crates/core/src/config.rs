@@ -385,7 +385,7 @@ pub enum ModelSpec {
         /// Top-level fields set on every request to this model, over the
         /// client's own -- on the body as sent, translated or not.
         ///
-        /// A custom provider's (docs/custom-providers.md): how a customer's
+        /// A custom provider's (docs/internal/custom-providers.md): how a customer's
         /// gateway is asked to pin a host or skip its own fallbacks, which no
         /// client sends. OpenRouter's `provider: {order: [anthropic],
         /// allow_fallbacks: false}`, LiteLLM's `disable_fallbacks: true`.
@@ -718,7 +718,7 @@ pub struct Config {
     #[serde(default)]
     pub routing: Option<crate::routing::Routing>,
     /// Bare names, each an ordered list of the `provider/model` ids that may
-    /// serve it. See `docs/provider-types-and-catalog.md` §4.
+    /// serve it. See `docs/internal/provider-types-and-catalog.md` §4.
     ///
     /// **Its presence is what makes a snapshot namespaced**, even as an empty
     /// list: the compiler always writes one, and a snapshot without one was
@@ -727,7 +727,7 @@ pub struct Config {
     #[serde(default)]
     pub aliases: Option<Vec<Alias>>,
     /// The dimensions rules match on and the classifier answers. See
-    /// `docs/signals.md`.
+    /// `docs/internal/signals.md`.
     ///
     /// Top-level rather than under `classifier:`, because a `header` signal has
     /// nothing to do with a classifier. **Absent means the seed** --
@@ -941,7 +941,7 @@ pub type Opener<'a> = &'a dyn Fn(&Sealed) -> Result<String, OpenError>;
 /// Every sealed blob resolves to the same placeholder. That is what makes
 /// [`crate::validate::validate`] a pure function of the document: it needs no
 /// master key and no organization id, so the endpoint in front of it is
-/// stateless in the way `docs/control-plane.md` claims.
+/// stateless in the way `docs/internal/control-plane.md` claims.
 ///
 /// It is not a way around the check it looks like it skips. Whether a blob
 /// decrypts is a property of a key, not of a document, and the only party that

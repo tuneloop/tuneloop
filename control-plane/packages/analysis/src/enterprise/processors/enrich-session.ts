@@ -1,6 +1,6 @@
 /**
  * Enterprise's `enrich-session` (`packages/core/src/processors/enrich-session.ts`),
- * three of its layers ported (docs/artifacts.md §13):
+ * three of its layers ported (docs/internal/artifacts.md §13):
  *
  * - **ticket runs** (AL-118): the model charges each candidate ticket the blocks
  *   that advanced it;

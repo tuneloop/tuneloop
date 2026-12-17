@@ -100,7 +100,7 @@ async function capture(input: {
       input.costAbsent ?? null,
       input.classifierCostUsd ?? null,
       input.routeModel ?? null,
-      // `route_tier`: the gateway no longer writes it (docs/tierless-routing.md).
+      // `route_tier`: the gateway no longer writes it (docs/internal/tierless-routing.md).
       null,
       input.orgId,
       input.stream ?? false,
@@ -568,7 +568,7 @@ describe('where auto sent traffic, and how it decided', () => {
     expect(auto.costUsd).toBeCloseTo(2.5, 9)
   })
 
-  // docs/tierless-routing.md: the per-tier breakdown went with the tiers.
+  // docs/internal/tierless-routing.md: the per-tier breakdown went with the tiers.
   it('shares it out by model, most requests first', async () => {
     const { auto } = (await usage(owner, AUTO)).json()
     expect(auto).not.toHaveProperty('byTier')
@@ -770,7 +770,7 @@ describe('what auto saved against the default model', () => {
   })
 
   /**
-   * docs/tierless-routing.md: with no tier on the row, "held at what it cost"
+   * docs/internal/tierless-routing.md: with no tier on the row, "held at what it cost"
    * is a question about the model -- the default model in force, whichever
    * provider served it. Repricing a Bedrock Opus row at Opus would credit
    * routing with nothing, but would do it from the row's tokens rather than

@@ -1,5 +1,5 @@
 # What changed on a sandbox's root filesystem since it started, for a
-# Kubernetes snapshot (docs/session-analytics.md, E5). It runs in the pod,
+# Kubernetes snapshot (docs/internal/session-analytics.md, E5). It runs in the pod,
 # passed inline: bash -c "<this>" capture SCRATCH MODE
 #
 #   baseline  at start: SCRATCH/marker, then SCRATCH/baseline, every path

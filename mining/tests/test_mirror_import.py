@@ -1,4 +1,4 @@
-"""Repos imported from a developer's machine (docs/local-session-import.md, piece 6): git bundles the client cut from
+"""Repos imported from a developer's machine (docs/internal/local-session-import.md, piece 6): git bundles the client cut from
 the developer's own clone, fetched into the organization's mirrors beside, or in place of, the GitHub App's."""
 
 import json

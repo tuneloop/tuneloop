@@ -187,7 +187,7 @@ describe('routing', () => {
     expect(compiled.routing).toMatchObject({ model_id: 'tuneloop-auto', bare_alias_fallback: 'any' })
   })
 
-  // docs/tierless-routing.md: a list's order is its fallback order, so
+  // docs/internal/tierless-routing.md: a list's order is its fallback order, so
   // emitting one in query order would change which model serves when the
   // first is down. Rank is the gateway's to write, never this compiler's.
   it("orders the default, each rule and each rule's models by position, and writes no rank", () => {
@@ -347,7 +347,7 @@ describe('routing', () => {
     }
   })
 
-  // docs/classifier-not-enough-data.md §3. Re-runs are always on; a null
+  // docs/internal/classifier-not-enough-data.md §3. Re-runs are always on; a null
   // column is the gateway's own number, so only what was changed is written.
   it('writes only the parts of `recheck` the organization changed', () => {
     const named = { ...routing, classifierModel: 'bedrock/claude-haiku-4-5' }
@@ -386,7 +386,7 @@ describe('routing', () => {
   })
 })
 
-describe('a custom provider (docs/custom-providers.md)', () => {
+describe('a custom provider (docs/internal/custom-providers.md)', () => {
   const custom = provider({
     providerKey: 'litellm',
     providerType: 'custom',

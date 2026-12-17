@@ -1,4 +1,4 @@
-"""A study's work in Postgres (docs/studies.md), against a real one
+"""A study's work in Postgres (docs/internal/studies.md), against a real one
 (TUNELOOP_TEST_DATABASE_URL): picking its sessions, the per-session prep the
 mining worker makes, and the runs the replay loop claims."""
 

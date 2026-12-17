@@ -1,4 +1,4 @@
-"""Studies (docs/studies.md): a routing rule's candidates, run over whole
+"""Studies (docs/internal/studies.md): a routing rule's candidates, run over whole
 sessions the rule touches.
 
 The control plane makes a study, its configs and their routing drafts. Then:

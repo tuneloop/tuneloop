@@ -1,6 +1,6 @@
 /**
  * The Jira poll: each connected organization's tickets kept as Jira has them
- * (docs/artifacts.md §7), beside the import loop. Polled rather than sent by
+ * (docs/internal/artifacts.md §7), beside the import loop. Polled rather than sent by
  * webhook (§2); enterprise's webhook only ever refreshed tickets it already held,
  * so polling those is all it did.
  *

@@ -615,7 +615,7 @@ def test_pull_copies_a_published_image_in_and_pins_it(cluster, ours):
 
 
 def test_builds_are_refused(cluster, ours):
-    """No image builder in the cluster (docs/sandbox-images.md): a harness image is pulled, and an organization
+    """No image builder in the cluster (docs/internal/sandbox-images.md): a harness image is pulled, and an organization
     on Kubernetes has no repo images written for it (`recipe_job.writes`)."""
     with pytest.raises(SandboxError, match="not built for Kubernetes"):
         make(cluster, ours).build("FROM scratch\n", args={})

@@ -1,5 +1,5 @@
 /**
- * Onboarding Step 2: Choose sessions to replay (`docs/onboarding.md` §3.3).
+ * Onboarding Step 2: Choose sessions to replay (`docs/internal/onboarding.md` §3.3).
  *
  * Offers presets tuned for single-machine Docker capacity (`1 recent session`
  * recommended, `3 recent sessions`, and `Choose sessions`), while always

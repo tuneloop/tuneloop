@@ -1,5 +1,5 @@
 /**
- * A study's grading and judging (docs/studies.md, "Grading"): the mining service's defaults, the criteria the
+ * A study's grading and judging (docs/internal/studies.md, "Grading"): the mining service's defaults, the criteria the
  * user edits checked before the study is made, and the copy it keeps, its rules always the defaults'.
  */
 import { describe, expect, it } from 'vitest'

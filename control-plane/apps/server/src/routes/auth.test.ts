@@ -5,7 +5,7 @@
  * and the first signup is notable only for being first. These tests assert
  * that shape directly, because the alternative reading -- a bootstrap mode
  * where the first signup is special -- is exactly the single-tenant special
- * case `docs/control-plane.md` deletes, and it would pass any test that only
+ * case `docs/internal/control-plane.md` deletes, and it would pass any test that only
  * ever signed one person up.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'

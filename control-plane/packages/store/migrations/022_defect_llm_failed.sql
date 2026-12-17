@@ -1,7 +1,7 @@
 -- Whether the defect trace had the organization's analysis model and it gave
 -- no answer the trace needed (a failed call, a reply with no verdict, a
 -- dispute whose agent failed): `llm_model` is null either way, and this tells
--- a failed model step from a trace with blame alone (docs/metrics.md §6).
+-- a failed model step from a trace with blame alone (docs/internal/metrics.md §6).
 --
 -- While defect origin tracking is on, the sweep traces again any row blame
 -- alone traced, whenever it was written: one a pass wrote after the switch
