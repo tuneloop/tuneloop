@@ -322,6 +322,51 @@ def test_a_failed_build_says_its_error_first(builder, buildx):
     assert str(e.value).count("ERROR: failed to build") == 1
 
 
+# The end of BuildKit's plain progress for a RUN that failed (Docker Desktop 29), its Dockerfile's excerpt longer than
+# the lines an error keeps of the log's end.
+STEP = " ".join(f"&& pnpm --dir /tmp/{n} fetch --store-dir /usr/local/share/pnpm/store" for n in range(40))
+FAILED_STEP = f"""\
+#12 [stage-0 7/8] RUN cargo fetch --locked
+#12 CACHED
+
+#13 [stage-0 8/8] RUN cd /w && cp control-plane/pnpm-lock.yaml /tmp {STEP}
+#13 0.108 cp: cannot stat 'control-plane/pnpm-lock.yaml': No such file or directory
+#13 ERROR: process "/bin/sh -c cd /w && cp control-plane/pnpm-lock.yaml /tmp {STEP}" did not complete successfully: exit code: 1
+------
+ > [stage-0 8/8] RUN cd /w && cp control-plane/pnpm-lock.yaml /tmp {STEP}:
+0.108 cp: cannot stat 'control-plane/pnpm-lock.yaml': No such file or directory
+------
+Dockerfile:39
+--------------------
+  38 |     # control-plane/pnpm-lock.yaml: warm the pnpm store
+  39 | >>> RUN cd /w \\
+  40 | >>>     && cp control-plane/pnpm-lock.yaml /tmp \\
+  41 | >>>     && pnpm --dir /tmp/0 fetch --store-dir /usr/local/share/pnpm/store \\
+  42 | >>>     && pnpm --dir /tmp/1 fetch --store-dir /usr/local/share/pnpm/store \\
+  43 | >>>     && pnpm --dir /tmp/2 fetch --store-dir /usr/local/share/pnpm/store \\
+  44 | >>>     && pnpm --dir /tmp/3 fetch --store-dir /usr/local/share/pnpm/store
+  45 |
+--------------------
+ERROR: failed to build: failed to solve: process "/bin/sh -c cd /w && cp control-plane/pnpm-lock.yaml /tmp {STEP}" did not complete successfully: exit code: 1
+
+View build details: docker-desktop://dashboard/build/desktop-linux/desktop-linux/zcgrnrjmk7vu638uxmjle515o
+"""
+
+
+def test_a_failed_step_says_what_it_printed_however_long_its_command(builder, buildx):
+    """What the recipe agent is given to fix its recipe by. The log's last lines are the Dockerfile's, and the step's
+    command is in BuildKit's error whole: between them they left out, or pushed past what is kept, why it failed."""
+    buildx.code, buildx.log = 1, FAILED_STEP
+    with pytest.raises(SandboxError) as e:
+        builder.build("FROM scratch\n", args={})
+    kept = str(e.value)[:500]
+    assert kept.startswith(
+        'docker could not build the image: ERROR: failed to build: failed to solve: process "/bin/sh'
+    )
+    assert "did not complete successfully: exit code: 1" in kept
+    assert "cp: cannot stat 'control-plane/pnpm-lock.yaml': No such file or directory" in kept
+
+
 def test_a_build_past_its_time_is_a_sandbox_error(builder, buildx):
     buildx.slow = True
     with pytest.raises(SandboxError, match="ran past 60 s"):

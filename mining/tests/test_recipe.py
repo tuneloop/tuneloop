@@ -7,7 +7,7 @@ applied."""
 import pytest
 
 from test_db import URL, conn  # noqa: F401  (the schema fixture)
-from test_image import mirror
+from test_image import DAY, git, mirror
 from tuneloop_mining import recipe
 from tuneloop_mining.sandbox.base import KIND, Built, SandboxError, SandboxUnavailable
 
@@ -59,6 +59,24 @@ def test_a_repos_version_is_built_with_its_files_at_the_commit_it_was_written_fr
         "the repo's files at the commit the recipe was written from, by its context's name; no .git"
     )
     assert b["cache"], "a version builds on the steps an earlier one of the repo's already built"
+
+
+def test_a_repos_own_dockerignore_hides_nothing_from_its_recipe(tmp_path):
+    """BuildKit applies the `.dockerignore` at the root of any context it reads, a named one's too. A repo's is written
+    for the image its own Dockerfile builds, and hid the lockfiles a recipe installs from."""
+    m, c = mirror(tmp_path)
+    work = tmp_path / "work"
+    git(work, "checkout", "-q", "main")
+    (work / ".dockerignore").write_text("web\n")
+    (work / "web").mkdir()
+    (work / "web" / "pnpm-lock.yaml").write_text("")
+    (work / "web" / ".dockerignore").write_text("dist\n")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "web", when=DAY(7))
+    git(work, "push", "-q", str(m.path), "main")
+    p = Provider()
+    recipe.build(p, version(c, read_at=git(work, "rev-parse", "HEAD")), m)
+    assert p.builds[0]["contexts"] == {"acme-r": ["m1.txt", "m5.txt", "package-lock.json", "web"]}
 
 
 def test_a_version_that_reads_no_context_is_sent_none(tmp_path):

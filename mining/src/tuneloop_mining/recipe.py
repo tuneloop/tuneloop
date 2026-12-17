@@ -93,7 +93,10 @@ def build(provider: Provider, r: Recipe, mirror: Mirror) -> Outcome:
         contexts = {}
         if f"from={name}" in r.dockerfile:  # a context the Dockerfile doesn't read is never sent
             fill_mirror(mirror, [r.read_at])
-            contexts[name] = _files_at(mirror.path, r.read_at, Path(tmp) / name)
+            files = _files_at(mirror.path, r.read_at, Path(tmp) / name)
+            # BuildKit applies it to a named context too, and it is for the repo's own image, not a sandbox's.
+            (files / ".dockerignore").unlink(missing_ok=True)
+            contexts[name] = files
         try:
             built = provider.build(
                 r.dockerfile,
