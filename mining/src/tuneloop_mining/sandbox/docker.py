@@ -68,6 +68,7 @@ from __future__ import annotations
 import contextlib
 import io
 import posixpath
+import re
 import secrets
 import shlex
 import socket
@@ -431,13 +432,22 @@ def demux(parts: Iterator[bytes]) -> Iterator[bytes]:
                 yield data
 
 
+# A failed RUN in BuildKit's error: its command, whole.
+_COMMAND = re.compile(r'process "(.{60}).*" did not complete')
+
+
 def _log_tail(log: str) -> list[str]:
-    """A failed build's error, then the last BUILD_LOG lines of its log (its step, the Dockerfile's lines around it).
-    BuildKit says its error after an excerpt of the Dockerfile, and a session snapshot's long RUN lines in it filled
-    what a prep keeps of the error before the cause (AL-294)."""
+    """A failed build's error, what its failed step printed, then the last BUILD_LOG lines of its log (the Dockerfile's
+    lines around the step). BuildKit says its error after an excerpt of the Dockerfile, and a session snapshot's long
+    RUN lines in it filled what a prep keeps of the error before the cause (AL-294); the step's command, whole in the
+    error, is cut short for the same reason."""
     lines = [line.strip() for line in log.splitlines() if line.strip()]
     error = [line for line in lines if line.startswith("ERROR:")]
-    return error + [line for line in lines[-BUILD_LOG:] if line not in error]
+    # BuildKit says the step's last output again between two rules, under the step's name.
+    rules = [i for i, line in enumerate(lines) if line == "------"]
+    printed = lines[rules[0] + 2 : rules[1]] if len(rules) > 1 else []
+    tail = [line for line in lines[-BUILD_LOG:] if line not in error and line not in printed]
+    return [_COMMAND.sub(r'process "\1…" did not complete', line) for line in error] + printed + tail
 
 
 def _text(data: bytes | None) -> str:

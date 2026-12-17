@@ -111,6 +111,9 @@ RUN --mount=type=bind,from=acme-engine,target=/w cd /w && cargo fetch --locked
   Modal, whose builder can't mount, the build reads none of the repo (below).
   What a warming step writes does stay (a registry warmed from the default
   branch's lockfile holds the crates it names).
+- The context holds every file of the repo but its root `.dockerignore`, which
+  BuildKit would apply to it: that file is for the repo's own image, and may
+  hide a lockfile the recipe installs from.
 - A build reuses the steps an earlier version of the repo already built.
 - `CMD` and `ENTRYPOINT` mean nothing (a sandbox runs `sleep`). `USER` other
   than root is refused on save: sandboxes run as root. `COPY` has only the
