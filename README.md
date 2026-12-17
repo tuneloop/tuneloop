@@ -94,4 +94,4 @@ Tuneloop runs on your machine or in your cloud. It stores every request and resp
 * [Documentation](https://tuneloop.io/docs/)
 * [Website (tuneloop.io)](https://tuneloop.io)
 * [Contributing](CONTRIBUTING.md) · [License (Apache 2.0)](LICENSE)
-* Follow [@bharathbhat](https://x.com/bharathbhat) on X
+* Follow [@bharathpbhat](https://x.com/bharathpbhat) on X
