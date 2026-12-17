@@ -5,7 +5,7 @@
 > not covered here. The code is authoritative.
 
 Sources: [auto-routing.md](auto-routing.md) §3, §4, §7, §8, §13,
-[tier-fallback.md](tier-fallback.md) §3.1, §3.11, [CONNECT.md](../../deploy/CONNECT.md),
+[tier-fallback.md](tier-fallback.md) §3.1, §3.11, [the client setup docs](../user/integrations/overview.md),
 Claude Code's `statusLine` setting, and `~/projects/router` — an OSS router whose
 statusline is the closest prior art and answers a narrower question than this one.
 **S1, S2 and S3 are built** — see §5 for what each one landed and where the
@@ -189,7 +189,7 @@ showing the last model we happened to remember is not.
 The `statusLine` contract is unforgiving in a specific way: 300ms debounce, a new
 trigger **cancels the script already running**, and a non-zero exit or empty
 stdout yields a **blank** statusline. A script that blocks on a call to
-`gateway-int.tuneloop.io` will, on a slow link, be killed mid-flight by the next
+the gateway will, on a slow link, be killed mid-flight by the next
 keystroke-driven trigger and render nothing.
 
 So the structure the prior art arrived at is the right one, and is worth copying

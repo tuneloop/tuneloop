@@ -52,7 +52,7 @@ cp deploy/k8s/secrets.example.yaml deploy/clusters/prod/secrets.yaml
 Edit three files in your overlay:
 
 1. **`kustomization.yaml`:** Set your container registry, gateway and control-plane Ingress hostnames, TLS certificate annotations, `CONTROL_PLANE_ORIGIN`, `PUBLIC_GATEWAY_URL`, `BLOB_S3_BUCKET`, and IAM/IRSA ServiceAccount annotations. Uncomment the `../../k8s/sandboxes` component if running in-cluster gVisor sandboxes.
-2. **`cluster.env`:** Set `CLUSTER`, `AWS_REGION`, and `REGISTRY` for `deploy/deploy.sh`.
+2. **`cluster.env`:** Set `CLUSTER_NAME`, `REGION`, and `REGISTRY` for `deploy/deploy.sh`.
 3. **`secrets.yaml`:** Generate a 64-hex-character `TUNELOOP_CONFIG_KEY` (`openssl rand -hex 32`) and set `DATABASE_URL` (plus Postgres credentials if using the in-cluster `postgres` StatefulSet).
 
 ::: danger Match `TUNELOOP_CONFIG_KEY` everywhere

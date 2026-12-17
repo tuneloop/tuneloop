@@ -70,7 +70,7 @@ Two optional model settings power background evaluation and enrichment:
 | `CONTROL_PLANE_ORIGIN` | *unset* | External origin (e.g., `https://control.example.com`) used for invite links and CSRF checks behind reverse proxies. |
 | `CONTROL_PLANE_COOKIE_INSECURE` | *unset* | Set to `1` **only** when serving the Control Plane over plain `http://localhost` so session cookies are not marked `Secure`. |
 | `SANDBOX_PROVIDERS` | *unset* | Comma-separated deployment-managed sandbox backends (`docker`, `kubernetes`). Modal is always available via each organization's own Modal token. |
-| `SANDBOX_BASE_IMAGE` | `ghcr.io/tuneloop/sandbox-base` | Default base container image for replay sandboxes when an organization does not specify a custom image. |
+| `SANDBOX_BASE_IMAGE` | `ghcr.io/tuneloop/sandbox:2` | Default base container image for replay sandboxes when an organization does not specify a custom image. |
 
 ### Configuration via CLI (`router publish`)
 
