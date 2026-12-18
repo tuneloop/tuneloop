@@ -355,21 +355,27 @@ impl<B: BlobStore> Worker<B> {
         // provider's list and the upstream id -- or the `decisions` list for a
         // decision call -- so the classifier's own spend is measured the way
         // everything else is.
-        let (price_list, price_model) = self.endpoint.price_key(&self.resolved);
-        let cost = cost_of(
-            &price_list,
-            &price_model,
-            Tokens {
-                input: usage.input_tokens,
-                output: usage.output_tokens,
-                ..Default::default()
-            },
-            // The provider reported usage, this is our own credential, and the
-            // charge is metered rather than a subscription.
-            true,
-            false,
-            false,
-        );
+        let tokens = Tokens {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            ..Default::default()
+        };
+        let cost = match self.endpoint.rates(&self.resolved) {
+            Some(rates) => tuneloop_core::pricing::cost_at_rates(&rates, tokens, true),
+            None => {
+                let (price_list, price_model) = self.endpoint.price_key(&self.resolved);
+                cost_of(
+                    &price_list,
+                    &price_model,
+                    tokens,
+                    // The provider reported usage, this is our own credential, and the
+                    // charge is metered rather than a subscription.
+                    true,
+                    false,
+                    false,
+                )
+            }
+        };
 
         Outcome::Ok {
             labels,

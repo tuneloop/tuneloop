@@ -7,7 +7,7 @@
  * order determines priority when a client sends an unprefixed model ID.
  */
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Pencil, Plus, Trash2, X } from 'lucide-react'
 import {
   config,
   type AliasReport,
@@ -16,10 +16,22 @@ import {
   type CredentialKind,
   type CustomPreset,
   type Draft,
+  type ModelRow,
   type ProviderRow,
   type ProviderType,
   type Vocabulary,
+  type Wire,
 } from '@/lib/api'
+import {
+  addedDraftFromRow,
+  isAddedModel,
+  matchBuiltInModel,
+  newAddedModelDraft,
+  parseAddedModelDrafts,
+  splitProviderModels,
+  type AddedModelDraft,
+} from '@/lib/added-models'
+import type { RateField } from '@/lib/custom-rates'
 import { Button } from '@/components/ui/button'
 import { Chip } from '@/components/ui/chip'
 import { Card, CardBody, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -136,6 +148,38 @@ export function Providers() {
             onMoveUp={() => moveProvider(index, -1)}
             onMoveDown={() => moveProvider(index, 1)}
             onDelete={() => void run(() => config.deleteProvider(provider.id))}
+            onSwitchToBuiltIn={(row, builtInId) => {
+              const providerType = vocabulary ? typeOf(vocabulary, provider.providerType) : undefined
+              const split = splitProviderModels(provider)
+              const nextCatalog = split.catalogModels.includes(builtInId)
+                ? split.catalogModels
+                : [...split.catalogModels, builtInId]
+              const nextUpstreamIds = { ...split.catalogUpstreamIds }
+              if (providerType?.custom_upstream_ids && row.upstreamId && !nextUpstreamIds[builtInId]) {
+                nextUpstreamIds[builtInId] = row.upstreamId
+              }
+              const nextAdded = split.addedModels
+                .filter((m) => m.id !== row.id)
+                .map((m) => ({
+                  id: m.modelId,
+                  upstreamId: m.upstreamId,
+                  wire: m.wires?.[0] ?? null,
+                  context1m: Boolean(m.context1m),
+                  rates: m.rates!,
+                }))
+              void run(() =>
+                config.updateProvider(provider.id, {
+                  providerType: provider.providerType,
+                  providerKey: provider.providerKey,
+                  region: provider.region,
+                  endpoint: provider.endpoint,
+                  models: nextCatalog,
+                  upstreamIds: nextUpstreamIds,
+                  addedModels: nextAdded,
+                  renamedModels: row.modelId !== builtInId ? { [row.modelId]: builtInId } : {},
+                }),
+              )
+            }}
           />
         ))}
       </section>
@@ -293,6 +337,257 @@ function namesFor(models: string[], names: Record<string, string>): Record<strin
   return Object.fromEntries(models.flatMap((m) => (names[m]?.trim() ? [[m, names[m]!.trim()]] : [])))
 }
 
+const WIRE_LABEL: Record<Wire, string> = {
+  anthropic_messages: 'Anthropic Messages',
+  openai_responses: 'OpenAI Responses',
+  openai_chat_completions: 'OpenAI Chat Completions',
+}
+
+const ADDED_CACHE_RATE_FIELDS: ReadonlyArray<{ field: RateField; label: string }> = [
+  { field: 'cache_read', label: 'Cache read ($/M)' },
+  { field: 'cache_write_5m', label: '5m cache write ($/M)' },
+  { field: 'cache_write_1h', label: '1h cache write ($/M)' },
+]
+
+function AddedModelsEditor({
+  type,
+  rows,
+  disabled,
+  onChange,
+  onUseBuiltIn,
+}: {
+  type: ProviderType
+  rows: AddedModelDraft[]
+  disabled?: boolean
+  onChange: (rows: AddedModelDraft[]) => void
+  onUseBuiltIn?: (row: AddedModelDraft, builtInId: string) => void
+}) {
+  if (type.allows_added_models === false) return null
+  const selectableWires = type.selectable_wires ?? []
+  const remoteLabel = type.custom_upstream_ids ? 'Deployment name (optional)' : 'Provider model ID (optional)'
+
+  function updateRow(key: string, patch: Partial<AddedModelDraft>) {
+    onChange(rows.map((r) => (r.key === key ? { ...r, ...patch } : r)))
+  }
+
+  return (
+    <div className="flex flex-col gap-2.5">
+      {rows.length > 0 && (
+        <div className="flex flex-col gap-1.5">
+          <div className="text-[13px] font-medium text-fg">Added models</div>
+          <div className="overflow-x-auto rounded-control border border-border">
+            <table className="w-full border-collapse text-left text-[12.5px]">
+              <thead>
+                <tr className="border-b border-border bg-bg/60 text-[11.5px] font-medium text-muted-fg">
+                  <th className="px-2.5 py-1.5">Model ID</th>
+                  <th className="px-2.5 py-1.5">{remoteLabel}</th>
+                  <th className="px-2.5 py-1.5">Input ($/M)</th>
+                  <th className="px-2.5 py-1.5">Output ($/M)</th>
+                  <th className="px-2.5 py-1.5 text-right" />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((row) => {
+                  const builtInId = matchBuiltInModel(type, row.id, row.upstreamId)
+                  return (
+                    <AddedModelRowView
+                      key={row.key}
+                      row={row}
+                      type={type}
+                      builtInId={builtInId}
+                      selectableWires={selectableWires}
+                      disabled={disabled}
+                      onChange={(patch) => updateRow(row.key, patch)}
+                      onRemove={() => onChange(rows.filter((r) => r.key !== row.key))}
+                      onUseBuiltIn={builtInId && onUseBuiltIn ? () => onUseBuiltIn(row, builtInId) : undefined}
+                    />
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+      <div>
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          disabled={disabled}
+          onClick={() => onChange([...rows, newAddedModelDraft(type)])}
+        >
+          <Plus size={14} aria-hidden />
+          Add another model
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function AddedModelRowView({
+  row,
+  type,
+  builtInId,
+  selectableWires,
+  disabled,
+  onChange,
+  onRemove,
+  onUseBuiltIn,
+}: {
+  row: AddedModelDraft
+  type: ProviderType
+  builtInId: string | null
+  selectableWires: Wire[]
+  disabled?: boolean
+  onChange: (patch: Partial<AddedModelDraft>) => void
+  onRemove: () => void
+  onUseBuiltIn?: () => void
+}) {
+  return (
+    <>
+      <tr className="border-b border-border align-middle last:border-b-0">
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="font-mono text-[13px]"
+            placeholder="e.g. claude-opus-5-6"
+            aria-label="Model ID"
+            disabled={disabled}
+            value={row.id}
+            onChange={(e) => onChange({ id: e.target.value })}
+          />
+        </td>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="font-mono text-[13px]"
+            placeholder={row.id.trim() || (type.custom_upstream_ids ? 'Deployment name' : 'Same as model ID')}
+            aria-label={type.custom_upstream_ids ? 'Deployment name' : 'Provider model ID'}
+            disabled={disabled}
+            value={row.upstreamId}
+            onChange={(e) => onChange({ upstreamId: e.target.value })}
+          />
+        </td>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="w-24 font-mono text-[13px]"
+            inputMode="decimal"
+            placeholder="0.00"
+            aria-label="Input ($/M)"
+            disabled={disabled}
+            value={row.rates.input}
+            onChange={(e) => onChange({ rates: { ...row.rates, input: e.target.value } })}
+          />
+        </td>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="w-24 font-mono text-[13px]"
+            inputMode="decimal"
+            placeholder="0.00"
+            aria-label="Output ($/M)"
+            disabled={disabled}
+            value={row.rates.output}
+            onChange={(e) => onChange({ rates: { ...row.rates, output: e.target.value } })}
+          />
+        </td>
+        <td className="whitespace-nowrap px-2.5 py-1.5 text-right">
+          {builtInId && (
+            <span className="mr-1.5 inline-flex items-center gap-1 align-middle">
+              <Badge className="bg-tint-warn text-warn">Now built in</Badge>
+              {onUseBuiltIn && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  title="Switch to the built-in entry for verified model settings and automatic price updates"
+                  onClick={onUseBuiltIn}
+                  className="rounded-tag border border-border bg-surface px-1.5 py-0.5 text-[11px] font-medium text-fg transition-colors hover:border-primary/50 hover:text-primary disabled:opacity-50"
+                >
+                  Use built-in
+                </button>
+              )}
+            </span>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            onClick={() => onChange({ open: !row.open })}
+          >
+            {row.open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
+            More
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={disabled}
+            aria-label={`Remove ${row.id || 'added model'}`}
+            onClick={onRemove}
+          >
+            <X size={14} aria-hidden />
+          </Button>
+        </td>
+      </tr>
+      {row.open && (
+        <tr className="border-b border-border bg-muted/20 last:border-b-0">
+          <td colSpan={5} className="px-3.5 py-3">
+            <div className="flex flex-col gap-3.5">
+              <div className="grid gap-3 sm:grid-cols-3">
+                {ADDED_CACHE_RATE_FIELDS.map(({ field, label }) => (
+                  <Field key={field} label={label}>
+                    <Input
+                      {...NO_AUTOFILL_PROPS}
+                      className="font-mono text-[13px]"
+                      inputMode="decimal"
+                      placeholder="Optional"
+                      aria-label={label}
+                      disabled={disabled}
+                      value={row.rates[field]}
+                      onChange={(e) => onChange({ rates: { ...row.rates, [field]: e.target.value } })}
+                    />
+                  </Field>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-5">
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input
+                    type="checkbox"
+                    checked={row.context1m}
+                    disabled={disabled}
+                    onChange={(e) => onChange({ context1m: e.target.checked })}
+                  />
+                  1M context
+                </label>
+                {selectableWires.length > 0 && (
+                  <div className="flex items-center gap-2 text-[13px]">
+                    <span className="text-muted-fg">API format</span>
+                    <Select
+                      className="h-8 w-auto text-[13px]"
+                      aria-label="API format"
+                      disabled={disabled}
+                      value={row.wire ?? selectableWires[0]}
+                      onChange={(e) => onChange({ wire: e.target.value as Wire })}
+                    >
+                      {selectableWires.map((wire) => (
+                        <option key={wire} value={wire}>
+                          {WIRE_LABEL[wire]}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                )}
+              </div>
+            </div>
+          </td>
+        </tr>
+      )}
+    </>
+  )
+}
+
 /** Credential inputs using `<SecretInput>` so browsers never autofill sign-in emails or prompt to save passwords. */
 function CredentialInputs({ kind, required }: { kind: CredentialKind; required: boolean }) {
   if (kind === 'api_key') {
@@ -375,6 +670,8 @@ function NewProvider({
   const type = typeId ? typeOf(vocabulary, typeId) : undefined
   const [models, setModels] = useState<string[]>([])
   const [names, setNames] = useState<Record<string, string>>({})
+  const [addedRows, setAddedRows] = useState<AddedModelDraft[]>([])
+  const [localError, setLocalError] = useState<string | null>(null)
   const kinds = kindsFor(type?.transport ?? 'http')
   const [kind, setKind] = useState<CredentialKind>(kinds[0]!)
   const defaultKey = typeId ? defaultProviderKey(typeId) : ''
@@ -385,11 +682,20 @@ function NewProvider({
     setTypeId(id)
     setModels(next && !next.custom_upstream_ids ? next.models : [])
     setNames({})
+    setAddedRows([])
+    setLocalError(null)
     setKind(kindsFor(next?.transport ?? 'http')[0]!)
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!type) return
+    const parsedAdded = parseAddedModelDrafts(addedRows, models, type)
+    if (parsedAdded.problem || !parsedAdded.addedModels) {
+      setLocalError(parsedAdded.problem)
+      return
+    }
+    setLocalError(null)
     const form = new FormData(event.currentTarget)
     const str = (k: string) => String(form.get(k) ?? '').trim() || null
     const credential = credentialFrom(kind, form)
@@ -402,6 +708,7 @@ function NewProvider({
         endpoint: str('endpoint'),
         models,
         upstreamIds: namesFor(models, names),
+        addedModels: parsedAdded.addedModels,
       })
       if (credential) {
         try {
@@ -476,6 +783,23 @@ function NewProvider({
               <ModelPicker type={type} selected={models} onChange={setModels} />
             </Field>
             {type.custom_upstream_ids && <DeploymentNames models={models} names={names} onChange={setNames} />}
+            <AddedModelsEditor
+              type={type}
+              rows={addedRows}
+              disabled={busy}
+              onChange={(next) => {
+                setLocalError(null)
+                setAddedRows(next)
+              }}
+              onUseBuiltIn={(row, builtInId) => {
+                setLocalError(null)
+                setAddedRows((prev) => prev.filter((r) => r.key !== row.key))
+                setModels((prev) => (prev.includes(builtInId) ? prev : [...prev, builtInId]))
+                if (type.custom_upstream_ids && row.upstreamId.trim()) {
+                  setNames((prev) => ({ ...prev, [builtInId]: prev[builtInId] || row.upstreamId.trim() }))
+                }
+              }}
+            />
 
             <div className="flex flex-col gap-3 rounded-control border border-border px-3.5 py-3">
               <div className="text-sm font-medium">
@@ -490,7 +814,7 @@ function NewProvider({
               <CredentialInputs kind={kind} required={false} />
             </div>
 
-            {error && <Alert>{error.message}</Alert>}
+            {(localError || error) && <Alert>{localError ?? error?.message}</Alert>}
             <div>
               <Button type="submit" disabled={busy}>
                 Add provider
@@ -695,6 +1019,7 @@ function ProviderCard({
   onMoveUp,
   onMoveDown,
   onDelete,
+  onSwitchToBuiltIn,
 }: {
   provider: ProviderRow
   index: number
@@ -706,6 +1031,7 @@ function ProviderCard({
   onMoveUp: () => void
   onMoveDown: () => void
   onDelete: () => void
+  onSwitchToBuiltIn: (row: ModelRow, builtInId: string) => void
 }) {
   const [editing, setEditing] = useState<null | 'all' | 'credential'>(null)
   const ready = isReady(provider, type)
@@ -804,7 +1130,14 @@ function ProviderCard({
         />
       ) : (
         <>
-          <ModelFamilies provider={provider} type={type} usage={usage} />
+          <ModelFamilies
+            provider={provider}
+            type={type}
+            usage={usage}
+            canEdit={canEdit}
+            busy={busy}
+            onSwitchToBuiltIn={onSwitchToBuiltIn}
+          />
           {type && !ready && (
             <div className="mx-5 mb-4 flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-control border border-warn/30 bg-tint-warn/50 px-3 py-2.5 text-[13px]">
               <span className="font-semibold text-warn">Credential required.</span>
@@ -826,10 +1159,16 @@ function ModelFamilies({
   provider,
   type,
   usage,
+  canEdit,
+  busy,
+  onSwitchToBuiltIn,
 }: {
   provider: ProviderRow
   type: ProviderType | undefined
   usage: RoutingUsage
+  canEdit: boolean
+  busy: boolean
+  onSwitchToBuiltIn: (row: ModelRow, builtInId: string) => void
 }) {
   if (provider.models.length === 0) {
     return (
@@ -838,6 +1177,8 @@ function ModelFamilies({
       </p>
     )
   }
+  const byId = new Map(provider.models.map((m) => [m.modelId, m]))
+  const isCatalogProvider = provider.providerType !== CUSTOM_TYPE.id
   const rank = (id: string) => {
     const i = type?.models.indexOf(id) ?? -1
     return i === -1 ? Number.MAX_SAFE_INTEGER : i
@@ -854,6 +1195,11 @@ function ModelFamilies({
           <dd className="flex flex-wrap items-center gap-x-1.5 gap-y-1 font-mono text-[12.5px]">
             {family.versions.map((version, j) => {
               const tags = usage.get(`${provider.providerKey}/${version.id}`)
+              const row = byId.get(version.id)
+              const builtInId =
+                isCatalogProvider && row && isAddedModel(row)
+                  ? matchBuiltInModel(type, row.modelId, row.upstreamId)
+                  : null
               return (
                 <span key={version.id} className="inline-flex items-center gap-1.5">
                   {j > 0 && (
@@ -864,6 +1210,22 @@ function ModelFamilies({
                   <span title={version.id} className={cn(tags && 'font-semibold text-primary')}>
                     {version.label}
                   </span>
+                  {builtInId && row && (
+                    <span className="inline-flex items-center gap-1 font-sans">
+                      <Badge className="bg-tint-warn text-warn">Now built in</Badge>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          title="Switch to the built-in entry for verified model settings and automatic price updates"
+                          onClick={() => onSwitchToBuiltIn(row, builtInId)}
+                          className="rounded-tag border border-border bg-surface px-1.5 py-0.5 text-[10.5px] font-medium text-fg transition-colors hover:border-primary/50 hover:text-primary disabled:opacity-50"
+                        >
+                          Use built-in
+                        </button>
+                      )}
+                    </span>
+                  )}
                   {tags?.map((tag) => (
                     <span
                       key={tag}
@@ -903,10 +1265,14 @@ function EditProvider({
   onDelete: () => void
 }) {
   const { run, busy, error } = useMutate()
-  const [models, setModels] = useState(provider.models.map((m) => m.modelId))
-  const [names, setNames] = useState<Record<string, string>>(
-    Object.fromEntries(provider.models.flatMap((m) => (m.upstreamId ? [[m.modelId, m.upstreamId]] : []))),
+  const initial = useMemo(() => splitProviderModels(provider), [provider])
+  const [models, setModels] = useState(initial.catalogModels)
+  const [names, setNames] = useState<Record<string, string>>(initial.catalogUpstreamIds)
+  const [addedRows, setAddedRows] = useState<AddedModelDraft[]>(() =>
+    initial.addedModels.map((row) => addedDraftFromRow(row, type)),
   )
+  const [renamedModels, setRenamedModels] = useState<Record<string, string>>({})
+  const [localError, setLocalError] = useState<string | null>(null)
   const kinds = kindsFor(type.transport)
   const [kind, setKind] = useState<CredentialKind>(
     provider.credentialKind && kinds.includes(provider.credentialKind) ? provider.credentialKind : kinds[0]!,
@@ -924,6 +1290,12 @@ function EditProvider({
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    const parsedAdded = parseAddedModelDrafts(addedRows, models, type)
+    if (parsedAdded.problem || !parsedAdded.addedModels) {
+      setLocalError(parsedAdded.problem)
+      return
+    }
+    setLocalError(null)
     const form = new FormData(event.currentTarget)
     const credential = showInputs ? credentialFrom(kind, form) : null
     const saved = await run(async () => {
@@ -934,6 +1306,8 @@ function EditProvider({
         endpoint: String(form.get('endpoint') ?? '').trim() || null,
         models,
         upstreamIds: namesFor(models, names),
+        addedModels: parsedAdded.addedModels,
+        renamedModels,
       })
       if (!credential) return
       try {
@@ -988,6 +1362,27 @@ function EditProvider({
         {type.custom_upstream_ids && (
           <DeploymentNames models={models} names={names} onChange={setNames} disabled={busy} />
         )}
+        <AddedModelsEditor
+          type={type}
+          rows={addedRows}
+          disabled={busy}
+          onChange={(next) => {
+            setLocalError(null)
+            setAddedRows(next)
+          }}
+          onUseBuiltIn={(row, builtInId) => {
+            const oldId = row.id.trim()
+            setLocalError(null)
+            setAddedRows((prev) => prev.filter((r) => r.key !== row.key))
+            setModels((prev) => (prev.includes(builtInId) ? prev : [...prev, builtInId]))
+            if (type.custom_upstream_ids && row.upstreamId.trim()) {
+              setNames((prev) => ({ ...prev, [builtInId]: prev[builtInId] || row.upstreamId.trim() }))
+            }
+            if (oldId && oldId !== builtInId) {
+              setRenamedModels((prev) => ({ ...prev, [oldId]: builtInId }))
+            }
+          }}
+        />
 
         <div ref={credentialBlock} className="rounded-control border border-border px-4 py-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -1017,7 +1412,7 @@ function EditProvider({
           )}
         </div>
 
-        {error && <Alert>{error.message}</Alert>}
+        {(localError || error) && <Alert>{localError ?? error?.message}</Alert>}
       </div>
 
       <div className="flex flex-wrap items-center gap-2 rounded-b-panel border-t border-border bg-bg/60 px-5 py-3">

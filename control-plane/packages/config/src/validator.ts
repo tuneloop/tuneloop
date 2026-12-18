@@ -12,6 +12,7 @@
  * translation of two failure modes into words a person can act on.
  */
 import type { FetchedList } from './custom-providers'
+import type { Wire } from './rows'
 import { MasterKey } from './sealed'
 
 /** Must match `crates/gateway/src/app.rs`'s `VALIDATOR_TOKEN_LABEL`. */
@@ -124,6 +125,12 @@ export interface ProviderTypeEntry {
   decision_only_models: string[]
   /** Catalog model ids, in catalog order. */
   models: string[]
+  /** Whether this type serves user-added traffic models (false on decision-only types). */
+  allows_added_models?: boolean
+  /** When non-empty, the wire options an added model on this type may choose between. */
+  selectable_wires?: Wire[]
+  /** Catalog `id -> upstream_id` mapping for matching user-added models to built-in entries. */
+  model_upstreams?: Record<string, string>
 }
 
 /** Where a source document stopped making sense. 1-based, like every editor. */

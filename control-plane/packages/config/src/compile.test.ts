@@ -445,3 +445,41 @@ describe('a custom provider (docs/internal/custom-providers.md)', () => {
     expect(entry!.credential).toEqual(credential)
   })
 })
+
+describe('added models on built-in providers', () => {
+  it('writes user-added models with rates, wire, upstream_id and context_1m alongside built-in ids', () => {
+    const compiled = compile(
+      rows({
+        providers: [
+          provider({
+            providerKey: 'bedrock',
+            providerType: 'bedrock',
+            region: 'us-east-1',
+            models: [
+              model('claude-opus-5', 0),
+              {
+                id: 'mdl_added',
+                modelId: 'open-preview',
+                upstreamId: 'global.vendor.open-preview-v1:0',
+                position: 1,
+                wires: ['openai_responses'],
+                context1m: true,
+                rates: { input: 0.4, output: 1.6 },
+              },
+            ],
+          }),
+        ],
+      }),
+    ) as any
+    expect(compiled.providers[0].models).toEqual([
+      'claude-opus-5',
+      {
+        id: 'open-preview',
+        upstream_id: 'global.vendor.open-preview-v1:0',
+        wire: 'openai_responses',
+        context_1m: true,
+        rates: { input: 0.4, output: 1.6 },
+      },
+    ])
+  })
+})

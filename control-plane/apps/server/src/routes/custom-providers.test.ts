@@ -221,3 +221,78 @@ describe('rolling back', () => {
     expect(await draftProvider(org, 'litellm')).toEqual(published)
   })
 })
+
+describe('added models on built-in providers', () => {
+  it('stores added models with pricing, enforces wire rules, and rewrites draft references when switching to built-in', async () => {
+    const org = await signup(h.app, { email: 'owner@added-models.test', orgName: 'Added Models Co' })
+    const id = await add(org, {
+      providerType: 'bedrock',
+      providerKey: 'bedrock',
+      region: 'us-east-1',
+      models: ['claude-haiku-4-5'],
+      addedModels: [
+        {
+          id: 'opus-next',
+          upstreamId: 'us.anthropic.claude-opus-5',
+          wire: 'anthropic_messages',
+          context1m: true,
+          rates: { input: 5, output: 25 },
+        },
+      ],
+    })
+    expect((await draftProvider(org, 'bedrock'))!.models).toEqual([
+      'claude-haiku-4-5',
+      {
+        id: 'opus-next',
+        upstream_id: 'us.anthropic.claude-opus-5',
+        wire: 'anthropic_messages',
+        context_1m: true,
+        rates: { input: 5, output: 25 },
+      },
+    ])
+
+    // Rejects wire selection on a single-wire built-in provider.
+    const badWire = await as(h.app, org, {
+      method: 'POST',
+      url: '/api/providers',
+      payload: {
+        providerType: 'anthropic-platform',
+        providerKey: 'anthropic-api',
+        models: [],
+        addedModels: [{ id: 'claude-next', wire: 'openai_responses', rates: { input: 3, output: 15 } }],
+      },
+    })
+    expect(badWire.statusCode).toBe(400)
+
+    // Configure classifier pointing at `bedrock/opus-next`, then switch `opus-next` to built-in `claude-opus-5`.
+    expect(
+      (
+        await as(h.app, org, {
+          method: 'POST',
+          url: '/api/classifier',
+          payload: { kind: 'llm', model: 'bedrock/opus-next', timeoutMs: 1200 },
+        })
+      ).statusCode,
+    ).toBe(200)
+
+    const switched = await as(h.app, org, {
+      method: 'POST',
+      url: `/api/providers/${id}`,
+      payload: {
+        providerType: 'bedrock',
+        providerKey: 'bedrock',
+        region: 'us-east-1',
+        models: ['claude-haiku-4-5', 'claude-opus-5'],
+        addedModels: [],
+        renamedModels: { 'opus-next': 'claude-opus-5' },
+      },
+    })
+    expect(switched.statusCode).toBe(200)
+    expect((await draftProvider(org, 'bedrock'))!.models).toEqual(['claude-haiku-4-5', 'claude-opus-5'])
+
+    const draft = (await as(h.app, org, { method: 'GET', url: '/api/config/draft' })).json() as {
+      rows: { classifier: { model: string | null } }
+    }
+    expect(draft.rows.classifier.model).toBe('bedrock/claude-opus-5')
+  })
+})

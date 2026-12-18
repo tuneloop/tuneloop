@@ -128,10 +128,29 @@ export function providerSchema(vocabulary: Vocabulary) {
       // Catalog id -> this account's name for it. Only on a type that lets the
       // customer name its models; an empty name is no override.
       upstreamIds: z.record(z.string(), z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces')).default({}),
+      addedModels: z
+        .array(
+          z.object({
+            id: z.string().trim().min(1, 'a model id is required').max(200),
+            upstreamId: z.string().trim().max(200).regex(/^\S*$/, 'a name with no spaces').nullable().default(null),
+            wire: z.enum(WIRES).nullable().default(null),
+            context1m: z.boolean().default(false),
+            rates: ratesSchema,
+          }),
+        )
+        .default([]),
+      renamedModels: z.record(z.string().trim().min(1).max(200), z.string().trim().min(1).max(200)).default({}),
       custom: customSchema().nullable().default(null),
     })
     .superRefine((p, ctx) => {
       if (p.providerType === CUSTOM_PROVIDER_TYPE) {
+        if (p.addedModels.length > 0) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'a custom provider lists all its models under `models`',
+            path: ['addedModels'],
+          })
+        }
         refineCustom(p, ctx)
         return
       }
@@ -195,11 +214,50 @@ export function providerSchema(vocabulary: Vocabulary) {
         }
         seen.add(model)
       })
+      if (p.addedModels.length > 0 && type.allows_added_models === false) {
+        ctx.addIssue({
+          code: 'custom',
+          message: `a ${type.id} provider answers decision calls only and cannot serve added models`,
+          path: ['addedModels'],
+        })
+      }
+      const selectable = type.selectable_wires ?? []
+      p.addedModels.forEach((added, index) => {
+        if (/\s|\*/.test(added.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: 'a model id has no spaces or wildcards',
+            path: ['addedModels', index, 'id'],
+          })
+        }
+        if (seen.has(added.id)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `\`${added.id}\` is listed twice`,
+            path: ['addedModels', index, 'id'],
+          })
+        }
+        seen.add(added.id)
+        if (added.wire && selectable.length === 0) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `a ${type.id} provider fixes each model's API format`,
+            path: ['addedModels', index, 'wire'],
+          })
+        } else if (added.wire && !selectable.includes(added.wire)) {
+          ctx.addIssue({
+            code: 'custom',
+            message: `API format must be one of ${selectable.join(', ')}`,
+            path: ['addedModels', index, 'wire'],
+          })
+        }
+      })
     })
     .transform((p) => ({
       ...p,
       providerKey: p.providerKey ?? defaultProviderKey(p.providerType, p.custom?.preset),
       upstreamIds: Object.fromEntries(Object.entries(p.upstreamIds).filter(([, name]) => name)),
+      addedModels: p.addedModels.map((m) => ({ ...m, upstreamId: m.upstreamId || null })),
     }))
 }
 

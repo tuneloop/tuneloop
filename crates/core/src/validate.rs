@@ -760,6 +760,16 @@ pub struct ProviderTypeEntry {
     /// The ones that serve no traffic at all, so are offered nowhere but as a
     /// decision classifier.
     pub decision_only_models: Vec<&'static str>,
+    /// Whether this type can serve user-added traffic models (false on
+    /// decision-only types like `typesafe`).
+    pub allows_added_models: bool,
+    /// When non-empty, the wire options a user-added model on this type may
+    /// choose between (first is the default). Empty when the type fixes one
+    /// primary wire for all models.
+    pub selectable_wires: Vec<&'static str>,
+    /// Catalog `id -> upstream_id` mapping for matching user-added models
+    /// against built-in entries.
+    pub model_upstreams: std::collections::BTreeMap<&'static str, &'static str>,
 }
 
 pub fn vocabulary() -> Vocabulary {
@@ -820,6 +830,13 @@ pub fn vocabulary() -> Vocabulary {
                                 .is_some_and(|m| m.capabilities.decision_only())
                         })
                         .collect(),
+                    allows_added_models: spec.serves_traffic(),
+                    selectable_wires: spec
+                        .selectable_wires()
+                        .into_iter()
+                        .map(|w| w.as_str())
+                        .collect(),
+                    model_upstreams: spec.model_upstreams(),
                 }
             })
             .collect(),
@@ -1872,6 +1889,43 @@ mod tests {
             serde_json::from_value::<config::SealedCredential>(payload)
                 .unwrap_or_else(|e| panic!("credential kind `{kind}`: {e}"));
         }
+    }
+
+    #[test]
+    fn vocabulary_exposes_added_model_metadata_per_type() {
+        let vocabulary = vocabulary();
+        let entry = |id: &str| {
+            vocabulary
+                .provider_type
+                .iter()
+                .find(|t| t.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"))
+        };
+        assert!(!entry("typesafe").allows_added_models);
+        assert!(entry("anthropic-platform").allows_added_models);
+        assert!(entry("anthropic-platform").selectable_wires.is_empty());
+        assert_eq!(
+            entry("bedrock").selectable_wires,
+            vec![
+                "anthropic_messages",
+                "openai_responses",
+                "openai_chat_completions"
+            ]
+        );
+        assert_eq!(
+            entry("bedrock")
+                .model_upstreams
+                .get("claude-opus-5")
+                .copied(),
+            Some("us.anthropic.claude-opus-5")
+        );
+        assert_eq!(
+            entry("fireworks")
+                .model_upstreams
+                .get("qwen3.8-max")
+                .copied(),
+            Some("accounts/fireworks/models/qwen3p8-max")
+        );
     }
 
     // ---- typed providers (docs/internal/provider-types-and-catalog.md) --------------

@@ -38,16 +38,26 @@ export interface ModelRow {
    * the model's own id. */
   upstreamId: string | null
   position: number
-  /** A custom provider's model only (docs/internal/custom-providers.md): in place of
-   * the provider's wires. Null on every catalog model. */
+  /** A custom provider's model (docs/internal/custom-providers.md) or an added
+   * model on a multi-wire catalog provider (`wires[0]`). Null on built-in catalog models. */
   wires?: Wire[] | null
-  /** A custom provider's model only: advertised with a `[1m]` suffix. */
+  /** Custom or user-added model: advertised with a `[1m]` suffix. */
   context1m?: boolean
   /** A custom provider's model only: top-level fields set on every
    * generation to it, which is how a pin is written. */
   body?: Record<string, unknown> | null
-  /** A custom provider's model only: its per-million-token USD rates. */
+  /** Custom or user-added model: its per-million-token USD rates. Non-null marks
+   * a user-added model on a built-in catalog provider. */
   rates?: Rates | null
+}
+
+/** One user-added model on a built-in catalog provider. */
+export interface AddedModelInput {
+  id: string
+  upstreamId: string | null
+  wire: Wire | null
+  context1m: boolean
+  rates: Rates
 }
 
 /** Per-million-token USD rates, as the gateway's compiler takes them. */

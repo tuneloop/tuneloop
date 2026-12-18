@@ -68,6 +68,18 @@ function compileCustomModel(model: ModelRow): Record<string, unknown> | string {
   return Object.keys(entry).length === 1 ? model.modelId : entry
 }
 
+function compileCatalogModel(model: ModelRow): Record<string, unknown> | string {
+  if (model.rates) {
+    const entry: Record<string, unknown> = { id: model.modelId }
+    if (model.upstreamId) entry.upstream_id = model.upstreamId
+    if (model.wires && model.wires.length > 0) entry.wire = model.wires[0]
+    if (model.context1m) entry.context_1m = true
+    entry.rates = model.rates
+    return entry
+  }
+  return model.upstreamId ? { id: model.modelId, upstream_id: model.upstreamId } : model.modelId
+}
+
 function compileProvider(provider: ProviderRow): Record<string, unknown> {
   if (provider.providerType === CUSTOM_PROVIDER_TYPE) return compileCustom(provider)
   // `id` is always written, even where it equals the type's name and the
@@ -83,11 +95,9 @@ function compileProvider(provider: ProviderRow): Record<string, unknown> {
   if (provider.region) entry.region = provider.region
   if (provider.endpoint) entry.endpoint = provider.endpoint
   if (provider.credential) entry.credential = provider.credential as SealedCredential
-  // A bare catalog id unless this account names the model itself -- the one
-  // case where an entry carries more than which model is enabled.
-  entry.models = byPosition(provider.models).map((model) =>
-    model.upstreamId ? { id: model.modelId, upstream_id: model.upstreamId } : model.modelId,
-  )
+  // A bare catalog id unless this account names the model itself or added an
+  // unlisted model with its own `rates`.
+  entry.models = byPosition(provider.models).map(compileCatalogModel)
   return entry
 }
 

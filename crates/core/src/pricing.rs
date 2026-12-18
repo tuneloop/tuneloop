@@ -392,6 +392,17 @@ pub fn reported_cost(usd: f64) -> Cost {
 
 /// A metered request priced at rates the model carries itself.
 pub fn cost_at_rates(price: &ModelPrice, tokens: Tokens, usage_reported: bool) -> Cost {
+    cost_at_rates_for(price, tokens, usage_reported, false)
+}
+
+/// A request priced at rates the model carries itself, under either a metered
+/// (`Billed`) or subscription/forwarded-credential (`Notional`) basis.
+pub fn cost_at_rates_for(
+    price: &ModelPrice,
+    tokens: Tokens,
+    usage_reported: bool,
+    notional: bool,
+) -> Cost {
     if !usage_reported {
         return Cost::absent(CostAbsent::UsageAbsent);
     }
@@ -399,7 +410,11 @@ pub fn cost_at_rates(price: &ModelPrice, tokens: Tokens, usage_reported: bool) -
         usd: Some(usd_at(price, tokens)),
         table_version: SNAPSHOT_RATES.to_string(),
         absent: None,
-        basis: Some(CostBasis::Billed),
+        basis: Some(if notional {
+            CostBasis::Notional
+        } else {
+            CostBasis::Billed
+        }),
     }
 }
 

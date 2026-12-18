@@ -262,6 +262,8 @@ pub struct Classifier {
     model_id: String,
     /// The price list and key, as [`Endpoint::price_key`] answers them.
     price_key: (String, String),
+    /// Snapshot rates on the model itself, when present.
+    rates: Option<tuneloop_core::pricing::ModelPrice>,
     deadline: Duration,
     /// What this organization asks: its `llm` signals and its templates.
     question: Question,
@@ -291,6 +293,7 @@ impl Classifier {
             client,
             custom: resolved.is_custom(),
             price_key: endpoint.price_key(resolved),
+            rates: endpoint.rates(resolved),
             endpoint,
             model_id: model_id.to_string(),
             deadline,
@@ -408,20 +411,24 @@ impl Classifier {
         // Priced through the same table as served traffic. The classifier's own
         // spend is the easiest cost in this system to forget, and it is charged
         // per routed turn rather than per session.
-        let cost = cost_of(
-            &self.price_key.0,
-            &self.price_key.1,
-            Tokens {
-                input: usage.input_tokens,
-                output: usage.output_tokens,
-                ..Default::default()
-            },
-            // The provider reported usage, this is our own credential, and the
-            // charge is metered rather than a subscription.
-            true,
-            false,
-            false,
-        );
+        let tokens = Tokens {
+            input: usage.input_tokens,
+            output: usage.output_tokens,
+            ..Default::default()
+        };
+        let cost = match &self.rates {
+            Some(rates) => tuneloop_core::pricing::cost_at_rates(rates, tokens, true),
+            None => cost_of(
+                &self.price_key.0,
+                &self.price_key.1,
+                tokens,
+                // The provider reported usage, this is our own credential, and the
+                // charge is metered rather than a subscription.
+                true,
+                false,
+                false,
+            ),
+        };
 
         Outcome {
             labels: Some(answer.labels),
