@@ -349,6 +349,18 @@ impl TypeSpec {
         caps
     }
 
+    /// Capabilities inherited by a user-added model `id` on `ty` over `wire`:
+    /// any shared per-model capability facts in `providers.json` (`models[id]`),
+    /// overlaid with the host's defaults.
+    pub fn added_model_capabilities(&self, ty: ProviderType, id: &str, wire: Wire) -> Capabilities {
+        let shared = catalog()
+            .models
+            .get(id)
+            .map(|s| s.capabilities.clone())
+            .unwrap_or_default();
+        shared.overlaid(&self.host_capabilities(ty, wire))
+    }
+
     /// The catalog id this type sends upstream as `upstream_id`, if any: how an
     /// untyped provider's hand-renamed entry (`bedrock-claude-opus-5` with
     /// `upstream_id: us.anthropic.claude-opus-5`) is recognised.

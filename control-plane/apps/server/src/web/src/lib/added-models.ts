@@ -128,8 +128,8 @@ export function parseAddedModelDrafts(
 
     const { rates, problem } = ratesFrom(id, row.rates)
     if (problem) return { addedModels: null, problem }
-    if (!rates) {
-      return { addedModels: null, problem: `${id}: input and output rates ($/M) are required.` }
+    if (!rates || rates.cache_read === undefined) {
+      return { addedModels: null, problem: `${id}: input, output, and cache read rates ($/M) are required.` }
     }
 
     const wire = selectable.length > 0 ? (row.wire ?? selectable[0] ?? null) : null

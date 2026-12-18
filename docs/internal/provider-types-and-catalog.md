@@ -563,17 +563,21 @@ except `typesafe`, which has no generation endpoint):
 
 - **Shape**: `{id, upstream_id?, wire?, context_1m?, rates}` inside `models:`.
   `rates` (`input` and `output` in USD per million tokens, optional cache rates
-  completed by `parse_rates`) is required so every model on a built-in provider
-  prices accurately for benchmark quality-vs-cost curves, usage spend, spend
-  caps, and auto-routing `rank_prices`.
-- **Host defaults, fail-open model capabilities**: host-wide restrictions live
-  on `TypeSpec` (`gemini`'s mid-conversation `system` behaviour, `bedrock`'s
-  refusal of hosted search, non-Anthropic Messages hosts not verifying
-  Anthropic thinking signatures, `meta`'s search `max_uses`, and Azure
-  Responses' hosted search) and are inherited automatically; model-specific
-  capabilities stay undeclared. Single-wire hosts fix `wire` and `other_wires`;
-  multi-wire catalog hosts (`bedrock`, `azure-foundry`, `opencode-go`) expose
-  their `selectable_wires` in the vocabulary (routing `anthropic_messages` on
+  completed by `parse_rates`; the provider form also requires `cache_read` up
+  front so cached turns are not charged at full input rates) is required so
+  every model on a built-in provider prices accurately for benchmark
+  quality-vs-cost curves, usage spend, spend caps, and auto-routing
+  `rank_prices`.
+- **Shared model facts and host defaults**: an added model starts from any
+  shared per-model capability declaration in `providers.json` (`models[id]`,
+  excluding `context_1m`, which stays the row's own boolean), then overlays the
+  host's defaults on `TypeSpec` (`gemini`'s mid-conversation `system`
+  behaviour, `bedrock`'s refusal of hosted search, non-Anthropic Messages hosts
+  not verifying Anthropic thinking signatures, `meta`'s search `max_uses`, and
+  Azure Responses' hosted search); any remaining model-specific capabilities
+  stay fail-open. Single-wire hosts fix `wire` and `other_wires`; multi-wire
+  catalog hosts (`bedrock`, `azure-foundry`, `opencode-go`) expose their
+  `selectable_wires` in the vocabulary (routing `anthropic_messages` on
   `azure-foundry` to `{endpoint}/anthropic`).
 - **Aliases, billing basis, and graduation**: added models whose `id` contains
   no `/` participate in generated bare aliases and `bare_alias_fallback` like

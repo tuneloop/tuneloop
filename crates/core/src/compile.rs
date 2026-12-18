@@ -874,13 +874,13 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
                     (None, Vec::new())
                 };
                 let added = CatalogModel {
-                    id: model,
+                    id: model.clone(),
                     upstream_id,
                     wire: (chosen_wire != spec.wire).then_some(chosen_wire),
                     other_wires,
                     base_url,
                     context_1m,
-                    capabilities: spec.host_capabilities(provider_type, chosen_wire),
+                    capabilities: spec.added_model_capabilities(provider_type, &model, chosen_wire),
                     price: None,
                 };
                 let mut doc = model_document(&added);
@@ -2898,5 +2898,57 @@ routing:
             capability.to_string().contains("supports_effort"),
             "{capability}"
         );
+    }
+
+    #[test]
+    fn an_added_model_inherits_shared_model_capabilities_before_host_defaults() {
+        let out = compiled(&format!(
+            "providers:
+  - id: bedrock
+    type: bedrock
+    region: us-east-1
+    credential: {BEARER}
+    models:
+      - id: gpt-6.2-sol
+        upstream_id: global.openai.gpt-6-2-sol-v1:0
+        wire: openai_responses
+        rates: {{input: 2.0, output: 10.0, cache_read: 0.1}}
+  - id: azure
+    type: azure-foundry
+    endpoint: https://acme.services.ai.azure.com
+    credential: {KEY}
+    models:
+      - id: glm-5.3
+        upstream_id: glm-53-deploy
+        rates: {{input: 1.4, output: 4.4, cache_read: 0.26}}
+"
+        ));
+        let r = registry(&out);
+
+        let sol = r
+            .resolve("bedrock/gpt-6.2-sol", crate::config::Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(
+            sol.capabilities.reasoning_effort_levels,
+            Some(vec![
+                crate::translate::Effort::Low,
+                crate::translate::Effort::Medium,
+                crate::translate::Effort::High,
+                crate::translate::Effort::XHigh,
+                crate::translate::Effort::Max,
+            ])
+        );
+        assert_eq!(sol.capabilities.supports_hosted_search, Some(false));
+        assert!(
+            !out.document["providers"][0]["models"][0]["context_1m"]
+                .as_bool()
+                .unwrap_or(false),
+            "1M context remains controlled by the added model's own field"
+        );
+
+        let glm = r
+            .resolve("azure/glm-5.3", crate::config::Wire::OpenaiChatCompletions)
+            .unwrap();
+        assert_eq!(glm.capabilities.supports_vision, Some(false));
     }
 }

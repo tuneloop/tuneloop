@@ -343,8 +343,7 @@ const WIRE_LABEL: Record<Wire, string> = {
   openai_chat_completions: 'OpenAI Chat Completions',
 }
 
-const ADDED_CACHE_RATE_FIELDS: ReadonlyArray<{ field: RateField; label: string }> = [
-  { field: 'cache_read', label: 'Cache read ($/M)' },
+const ADDED_CACHE_WRITE_FIELDS: ReadonlyArray<{ field: RateField; label: string }> = [
   { field: 'cache_write_5m', label: '5m cache write ($/M)' },
   { field: 'cache_write_1h', label: '1h cache write ($/M)' },
 ]
@@ -383,6 +382,7 @@ function AddedModelsEditor({
                   <th className="px-2.5 py-1.5">{remoteLabel}</th>
                   <th className="px-2.5 py-1.5">Input ($/M)</th>
                   <th className="px-2.5 py-1.5">Output ($/M)</th>
+                  <th className="px-2.5 py-1.5">Cache read ($/M)</th>
                   <th className="px-2.5 py-1.5 text-right" />
                 </tr>
               </thead>
@@ -492,6 +492,18 @@ function AddedModelRowView({
             onChange={(e) => onChange({ rates: { ...row.rates, output: e.target.value } })}
           />
         </td>
+        <td className="px-2.5 py-1.5">
+          <Input
+            {...NO_AUTOFILL_PROPS}
+            className="w-24 font-mono text-[13px]"
+            inputMode="decimal"
+            placeholder="0.00"
+            aria-label="Cache read ($/M)"
+            disabled={disabled}
+            value={row.rates.cache_read}
+            onChange={(e) => onChange({ rates: { ...row.rates, cache_read: e.target.value } })}
+          />
+        </td>
         <td className="whitespace-nowrap px-2.5 py-1.5 text-right">
           {builtInId && (
             <span className="mr-1.5 inline-flex items-center gap-1 align-middle">
@@ -533,10 +545,10 @@ function AddedModelRowView({
       </tr>
       {row.open && (
         <tr className="border-b border-border bg-muted/20 last:border-b-0">
-          <td colSpan={5} className="px-3.5 py-3">
+          <td colSpan={6} className="px-3.5 py-3">
             <div className="flex flex-col gap-3.5">
-              <div className="grid gap-3 sm:grid-cols-3">
-                {ADDED_CACHE_RATE_FIELDS.map(({ field, label }) => (
+              <div className="grid gap-3 sm:grid-cols-2">
+                {ADDED_CACHE_WRITE_FIELDS.map(({ field, label }) => (
                   <Field key={field} label={label}>
                     <Input
                       {...NO_AUTOFILL_PROPS}

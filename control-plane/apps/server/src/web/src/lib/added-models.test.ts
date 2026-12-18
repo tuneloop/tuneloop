@@ -131,6 +131,24 @@ describe('parseAddedModelDrafts', () => {
     expect(missingRates.addedModels).toBeNull()
     expect(missingRates.problem).toBeTruthy()
 
+    const missingCacheRead = parseAddedModelDrafts(
+      [
+        {
+          key: 'r1',
+          id: 'claude-next',
+          upstreamId: '',
+          wire: null,
+          context1m: false,
+          rates: { ...ratesText(null), input: '4', output: '20' },
+          open: false,
+        },
+      ],
+      [],
+      FIREWORKS_TYPE,
+    )
+    expect(missingCacheRead.addedModels).toBeNull()
+    expect(missingCacheRead.problem).toBeTruthy()
+
     const duplicate = parseAddedModelDrafts(
       [
         {
@@ -139,7 +157,7 @@ describe('parseAddedModelDrafts', () => {
           upstreamId: '',
           wire: null,
           context1m: false,
-          rates: { ...ratesText(null), input: '1', output: '4' },
+          rates: { ...ratesText(null), input: '1', output: '4', cache_read: '0.1' },
           open: false,
         },
       ],
