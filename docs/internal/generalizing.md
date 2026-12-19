@@ -71,8 +71,9 @@ stops a stranger at the first step.
   - Azure endpoints must be commercial ones.
 - **Public CAs and no proxy.** Outbound TLS trusts only the bundled web-PKI
   roots, and nothing reads `HTTPS_PROXY`.
-- **AWS to deploy.** `deploy.sh` is EKS and ECR, the Ingresses are ALB, the blob
-  store is S3 (or a local folder), and ambient registry auth is ECR's.
+- **AWS to deploy.** `deploy.sh` is EKS (and ECR, to deploy your own builds),
+  the Ingresses are ALB, the blob store is S3 (or a local folder), and ambient
+  registry auth is ECR's.
 - **Kubernetes sandboxes can't build images.** So there's no recipe agent and no
   per-repo image there; the harness image is pulled (overridable via
   `SANDBOX_HARNESS_IMAGE`).
@@ -106,8 +107,8 @@ stops a stranger at the first step.
 
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
-| `deploy.sh` works only with EKS and ECR: `aws eks describe-cluster`, `aws ecr get-login-password`, `aws ecr describe-images`. Even `--dry-run` calls AWS. | `deploy/deploy.sh` | env | blocks off AWS | The kube context in `cluster.env`; `docker buildx imagetools inspect`; a render-only dry run |
-| `deploy.sh` always builds, for `linux/amd64` only, and pushes to the overlay's registry. It can't deploy the published images. | `deploy/deploy.sh` | env | quality | Let an overlay name a published version and skip the build; multi-arch, as CI already builds |
+| `deploy.sh` finds the kube context through `aws eks describe-cluster`, even for `--dry-run`. `--build` and `--images` push to and check ECR alone (`aws ecr get-login-password`, `aws ecr describe-images`). | `deploy/deploy.sh` | env | blocks off AWS | The kube context in `cluster.env`; `docker buildx imagetools inspect`, as for the published release; a render-only dry run |
+| `deploy.sh --build` builds for `linux/amd64` only. | `deploy/deploy.sh` | env | quality (arm64 nodes run the published release only) | Multi-arch, as CI already builds |
 | The base Ingresses are AWS Load Balancer Controller ones (class, annotations, the namespace's readiness-gate label). | `deploy/k8s/gateway.yaml`, `control-plane.yaml`, `namespace.yaml` | env | quality off AWS | An `aws` component, as `sandboxes` is |
 | The blob store is S3 or a local folder, in the gateway and in mining, with no GCS or Azure backend. The deploy docs cover S3 through IRSA only. | `crates/core/src/blob.rs`; `mining/src/tuneloop_mining/blobs.py`; `deploy/k8s/README.md` | env | blocks other clouds' storage | An S3-compatible endpoint documented (MinIO *(inferred)*); a backend per cloud |
 | On Kubernetes, "no network" is a pod label the namespace's NetworkPolicies select. A cluster that doesn't enforce NetworkPolicy gives every sandbox the network *(inferred)*. | `mining/src/tuneloop_mining/sandbox/kubernetes.py` `NETWORK_LABEL` | env | quality (security) | Check enforcement in the provider's `check()` |

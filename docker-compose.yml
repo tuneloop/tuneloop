@@ -38,6 +38,8 @@ x-config-key: &config-key
 # and isn't in the registry yet (.github/workflows/images.yml), for
 # linux/amd64 and linux/arm64, and never pushes one twice: a new release is a
 # change to these three lines. `TUNELOOP_VERSION` in `.env` runs another.
+# deploy/deploy.sh reads these lines too, to roll the same release into
+# Kubernetes.
 #
 # Published to ghcr.io. The images the sandboxes start from and mount (the base
 # image and the harnesses) are pulled by the mining service, not Compose.

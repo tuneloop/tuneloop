@@ -219,18 +219,20 @@ Each cluster is an overlay of them with a `cluster.env` beside its
 `kustomization.yaml`. Keep your cluster overlays in a separate private deploy
 repository and pass `--overlay <dir>` (or place them under
 `deploy/clusters/<name>` and pass `--cluster <name>`): `deploy/deploy.sh`
-builds this commit's three images, renders the overlay with each pinned to the
-commit, and applies it part by part ([../k8s/README.md](../k8s/README.md)).
+renders the overlay with each of the three images pinned to the published
+release (or, with `--build`, to this commit, built and pushed to your ECR), and
+applies it part by part ([../k8s/README.md](../k8s/README.md)).
 
 **The overlay.** Copy [`deploy/clusters/example`](../clusters/example) to your
 overlay directory (for example `OVERLAY=../my-deploy-repo/clusters/$CLUSTER`),
 and replace every `SET-*` and `example.com` placeholder:
 
-- in `kustomization.yaml`: the images' registry, the two hosts, both
-  `SET-CERT-ARN` values (from step 4's `$CERT`), the control plane's origin and
-  public gateway URL, and the three role ARNs (`cluster.yaml`'s `roleName`s);
-- in `cluster.env`: `CLUSTER_NAME`, `REGION`, `REGISTRY`, and (optionally)
-  `DEFAULT_AWS_PROFILE`.
+- in `kustomization.yaml`: the two hosts, both `SET-CERT-ARN` values (from
+  step 4's `$CERT`), the control plane's origin and public gateway URL, and the
+  three role ARNs (`cluster.yaml`'s `roleName`s);
+- in `cluster.env`: `CLUSTER_NAME`, `REGION`, (optionally)
+  `DEFAULT_AWS_PROFILE`, and, to deploy builds of your own with `--build`,
+  `REGISTRY`.
 
 `deploy.sh` refuses a render that still holds a `SET-…` or `example.com`.
 Check that your overlay renders cleanly (if your overlay lives in a separate
@@ -278,12 +280,12 @@ entering them all again ([secrets.example.yaml](../k8s/secrets.example.yaml)
 says more). `POSTGRES_PASSWORD` is read only when the database is first made:
 changing it later changes nothing in Postgres.
 
-**The first deploy.** `deploy.sh` runs the Rust tests, builds and pushes the
-three images (the ECR repositories, ECR login and the `tuneloop` buildx builder
-are in [../README.md](../README.md)), then applies: the namespace, the secrets,
-the ServiceAccounts, Postgres (only when it doesn't exist yet), Redis, the
-gateway, the sessions worker, mining, the replay workers and the control plane,
-each waited for.
+**The first deploy.** `deploy.sh` checks that the release's three images are
+published, then applies: the namespace, the secrets, the ServiceAccounts,
+Postgres (only when it doesn't exist yet), Redis, the gateway, the sessions
+worker, mining, the replay workers and the control plane, each waited for.
+Check out the release's tag first (`git checkout v<version>`), so the manifests
+are the ones it was cut with.
 
 ```bash
 deploy/deploy.sh --overlay "$OVERLAY" --dry-run   # what it would do
@@ -293,7 +295,16 @@ deploy/deploy.sh --overlay "$OVERLAY"
 It finds the kubectl context by the cluster's API endpoint, whatever the
 current context is, and names it in every call.
 
-**If the build fails** on a small machine (on a Mac with 8 GB, the router's
+**To deploy a build of your own**, `--build` runs the Rust tests, builds this
+commit's three images for `linux/amd64` and pushes them to `REGISTRY` before
+it applies (the ECR repositories, ECR login and the `tuneloop` buildx builder
+are in [../README.md](../README.md)):
+
+```bash
+deploy/deploy.sh --overlay "$OVERLAY" --build
+```
+
+If that build fails on a small machine (on a Mac with 8 GB, the router's
 compile under amd64 emulation is killed: `cc` exits 4 in `aws-lc-sys`),
 deploy images already in ECR, built from an earlier commit whose code is the
 same, with this commit's manifests; it skips the tests:

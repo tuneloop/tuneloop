@@ -2,7 +2,7 @@
 # names a cluster: images are bare names, hosts are example.com, and no
 # ServiceAccount names an IAM role. A cluster's overlay, deploy/clusters/<name>,
 # fills those in, and deploy/deploy.sh renders it with each image pinned to
-# the commit it deploys.
+# the release (or, with --build, the commit) it deploys.
 #
 # Every object carries `tuneloop.dev/part`, which deploy.sh applies one part
 # at a time, in order: namespace, accounts, sandboxes (when the overlay has

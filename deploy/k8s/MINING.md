@@ -2,21 +2,26 @@
 
 What the mining service (`mining/`, [`mining.yaml`](mining.yaml); design in
 `docs/internal/studies.md`) needs once, before `deploy/deploy.sh` can
-build and roll it. Every deploy after that builds its image on the router image
-of the same commit and rolls it after the gateway.
+roll it. Every deploy after that rolls it after the gateway: the release's
+image, whose `router` is the release's, or with `--build`, an image built on
+the router image of the same commit.
 
 Sandboxes run on **Modal**, in each organization's own workspace, unless the
 deployment sets up its own: for Kubernetes sandboxes, add
 [SANDBOXES.md](SANDBOXES.md) to what is here.
 
-## 1. The image's repository
+## 1. The image's repository, for `--build`
+
+Only to deploy builds of your own; the published release's image is on
+ghcr.io.
 
 ```bash
 aws ecr create-repository --repository-name tuneloop-mining --region <region>
 ```
 
-`deploy.sh` pushes and deploys `:<commit>`, never `:latest`: each cluster runs
-the commit last deployed to it ([README.md](README.md), "Overlays").
+`deploy.sh --build` pushes and deploys `:<commit>`, never `:latest`: each
+cluster runs the commit last deployed to it ([README.md](README.md),
+"Overlays").
 
 ## 2. The service account
 
@@ -132,11 +137,12 @@ session's prep), so the script first asks the running pod
 the script ends by saying so. Roll it once it's idle:
 
 ```bash
-deploy/deploy.sh --cluster <name> --only mining --skip-build
+deploy/deploy.sh --cluster <name> --only mining --version <the release>  # or --images <commit>
 ```
 
-`--only mining` alone rebuilds the mining image on the router image the
-cluster's gateway runs, for a change to `mining/` only.
+The script's last lines print this command with the same release or commit
+filled in. With `--build`, `--only mining` rebuilds the mining image on the
+router image the cluster's gateway runs, for a change to `mining/` only.
 
 ## Replay
 
@@ -180,7 +186,7 @@ mining. A busy one keeps its image (a run goes for hours, and a restart loses
 what it spent); roll it once it's idle:
 
 ```bash
-deploy/deploy.sh --cluster <name> --only replay --skip-build
+deploy/deploy.sh --cluster <name> --only replay --version <the release>  # or --images <commit>
 ```
 
 ## The first studies
