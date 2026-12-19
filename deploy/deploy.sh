@@ -616,6 +616,32 @@ $DRY_RUN && { say "dry run — stopping here"; exit 0; }
 # say that.
 say "verify"
 
+# A port-forward to a deployment, open once kubectl says it is listening, until
+# unforward. Two things the first version got wrong, each of which failed a
+# deploy that had succeeded:
+#  - It gave the forward 6s. Before it listens, kubectl fetches an EKS token
+#    and opens a stream to the pod, which has taken 7-18s.
+#  - It ran `k port-forward ... &`. Backgrounding a function forks a subshell
+#    around kubectl, so `$!` named the subshell, and killing it left kubectl
+#    running on its own, holding the port. Hence kubectl directly here.
+# Ready means kubectl itself printed "Forwarding from 127.0.0.1:<port>": a
+# curl that merely connects might have reached a stale forward on that port.
+FWD=""
+forward() {  # deployment local-port remote-port
+  kubectl --context "$CTX" port-forward -n "$NAMESPACE" "deployment/$1" "$2:$3" \
+    >"$RENDER/forward.log" 2>&1 &
+  FWD=$!
+  trap unforward EXIT
+  for _ in $(seq 120); do
+    grep -q "^Forwarding from 127.0.0.1:$2 " "$RENDER/forward.log" && return 0
+    kill -0 "$FWD" 2>/dev/null \
+      || die "port-forward to $1 exited: $(tr '\n' ' ' <"$RENDER/forward.log")"
+    sleep 0.5
+  done
+  die "port-forward to $1 was not listening after 60s"
+}
+unforward() { [ -z "$FWD" ] || kill "$FWD" 2>/dev/null; FWD=""; trap - EXIT; }
+
 if do_gateway; then
 POD=$(k get pod -n "$NAMESPACE" -l app=gateway \
         -o jsonpath='{.items[0].metadata.name}')
@@ -638,16 +664,9 @@ echo "-- health, and the one number that must never be quietly nonzero"
 # `rollout status` returning means /healthz answered 200. What it does not
 # surface is the body, and `traces_dropped` is in the body -- a lost trace is
 # a lost eval sample, so it is a release-blocking number rather than a metric.
-k port-forward -n "$NAMESPACE" deployment/gateway 18318:4318 >/dev/null 2>&1 &
-PF=$!
-trap 'kill $PF 2>/dev/null' EXIT
-for _ in $(seq 20); do
-  curl -sf http://127.0.0.1:18318/healthz >/dev/null 2>&1 && break
-  sleep 0.3
-done
+forward gateway 18318 4318
 HEALTH=$(curl -s http://127.0.0.1:18318/healthz) || die "gateway is not answering /healthz"
-kill $PF 2>/dev/null || true
-trap - EXIT
+unforward
 echo "   $HEALTH"
 case "$HEALTH" in
   *'"traces_dropped":0'*) ;;
@@ -691,18 +710,11 @@ if do_control_plane; then
   # answering -- which for this image is also the only check that the SPA
   # bundle made it in, since `app.ts` serves API-only with a log line when
   # `dist/client/index.html` is missing.
-  k port-forward -n "$NAMESPACE" deployment/control-plane 18400:4400 >/dev/null 2>&1 &
-  CPF=$!
-  trap 'kill $CPF 2>/dev/null' EXIT
-  for _ in $(seq 20); do
-    curl -sf http://127.0.0.1:18400/api/health >/dev/null 2>&1 && break
-    sleep 0.3
-  done
+  forward control-plane 18400 4400
   curl -sf http://127.0.0.1:18400/api/health >/dev/null \
     || die "the control plane is not answering /api/health"
   CLIENT=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18400/)
-  kill $CPF 2>/dev/null || true
-  trap - EXIT
+  unforward
   echo "   /api/health ok; SPA shell answered $CLIENT"
   [ "$CLIENT" = "200" ] || die "the SPA bundle is missing from the image (GET / answered $CLIENT)"
 fi
