@@ -33,7 +33,7 @@ import {
   type AnalysisUse,
 } from '@tuneloop/cp-store/analysis-setup'
 import { viewerOf } from '../auth-hook'
-import { parseOr400 } from './validate'
+import { parseOr400, whenMissing } from './validate'
 
 export interface AnalysisDeps {
   db: DB
@@ -44,7 +44,7 @@ const MODEL_HINT = 'a gateway model id, such as bedrock/claude-sonnet-5'
 
 const saveSchema = z.object({
   model: z
-    .string({ required_error: 'choose the model it asks' })
+    .string({ error: whenMissing('choose the model it asks') })
     .trim()
     .min(1, 'choose the model it asks')
     .max(256, MODEL_HINT)

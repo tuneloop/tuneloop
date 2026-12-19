@@ -51,7 +51,7 @@ import {
   type DeploymentSandboxProvider,
 } from '@tuneloop/cp-store'
 import { viewerOf } from '../auth-hook'
-import { parseOr400 } from './validate'
+import { parseOr400, whenMissing } from './validate'
 
 export interface SandboxDeps {
   db: DB
@@ -83,21 +83,19 @@ const MODEL_HINT = 'a gateway model id, such as bedrock/claude-opus-5-5'
 function saveSchema(offered: readonly string[]) {
   return z.object({
     provider: z
-      .enum(SANDBOX_PROVIDERS, { errorMap: () => ({ message: `one of ${SANDBOX_PROVIDERS.join(', ')}` }) })
-      .refine(
-        (p) => offered.includes(p),
-        (p) => ({
-          message: `this deployment does not offer ${p} sandboxes; it offers ${offered.join(', ')}`,
-        }),
-      ),
+      .enum(SANDBOX_PROVIDERS, { error: `one of ${SANDBOX_PROVIDERS.join(', ')}` })
+      .refine((p) => offered.includes(p), {
+        error: (issue) =>
+          `this deployment does not offer ${String(issue.input)} sandboxes; it offers ${offered.join(', ')}`,
+      }),
     modalTokenId: optional(z.string().trim().min(1).max(128).regex(/^\S+$/, 'a Modal token id, such as ak-…')),
     modalTokenSecret: optional(z.string().trim().min(1).max(256).regex(/^\S+$/, 'a Modal token secret, such as as-…')),
     modalRegistrySecret: optional(z.string().trim().min(1).max(64, MODAL_NAME_HINT).regex(MODAL_NAME, MODAL_NAME_HINT)),
     baseImage: optional(z.string().trim().min(1).max(512, IMAGE_HINT).regex(IMAGE_REFERENCE, IMAGE_HINT)),
     // Left out: the provider's own (`DEFAULT_MAX_SANDBOXES`).
-    maxSandboxes: z.number({ invalid_type_error: WHOLE }).int(WHOLE).min(1, WHOLE).max(100, WHOLE).optional(),
+    maxSandboxes: z.number({ error: WHOLE }).int(WHOLE).min(1, WHOLE).max(100, WHOLE).optional(),
     miningModel: z
-      .string({ required_error: 'choose the model mining asks' })
+      .string({ error: whenMissing('choose the model mining asks') })
       .trim()
       .min(1, 'choose the model mining asks')
       .max(256, MODEL_HINT)
@@ -178,9 +176,9 @@ export function registerSandboxRoutes(app: FastifyInstance, deps: SandboxDeps): 
     return reply.send({ deleted })
   })
 
-  const repoSchema = z.object({ repo: z.string({ required_error: 'the repo' }).min(1, 'the repo') })
+  const repoSchema = z.object({ repo: z.string({ error: whenMissing('the repo') }).min(1, 'the repo') })
   const recipeSchema = repoSchema.extend({
-    dockerfile: z.string({ required_error: 'the Dockerfile' }).min(1, 'the Dockerfile'),
+    dockerfile: z.string({ error: whenMissing('the Dockerfile') }).min(1, 'the Dockerfile'),
     install: z.string().default(''),
   })
 

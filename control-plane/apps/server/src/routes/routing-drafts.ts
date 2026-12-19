@@ -29,7 +29,7 @@ export interface RoutingDraftDeps {
 }
 
 const createSchema = z.object({
-  routing: z.record(z.unknown()).optional(),
+  routing: z.record(z.string(), z.unknown()).optional(),
   label: z.preprocess(
     (value) => (value === '' || value === null ? undefined : value),
     z.string().trim().max(200).optional(),

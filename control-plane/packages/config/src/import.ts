@@ -347,7 +347,7 @@ const ROUTING_DEFAULTS = {
   classifierTimeoutMs: 1_200,
 }
 
-function readablePath(path: Array<string | number>): string {
+function readablePath(path: ReadonlyArray<PropertyKey>): string {
   return path.length === 0 ? 'the document' : path.map((p) => String(p)).join('.')
 }
 

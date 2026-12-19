@@ -16,6 +16,15 @@ export interface FieldProblem {
 }
 
 /**
+ * A field's own message when it is left out, and zod's when it is the wrong
+ * type: what zod 3 called `required_error`. Pass it as a schema's `error`.
+ */
+export const whenMissing =
+  (message: string) =>
+  (issue: { input?: unknown }): string | undefined =>
+    issue.input === undefined ? message : undefined
+
+/**
  * Parse, or send a 400 naming the fields and return undefined. The caller's
  * shape is `const body = parseOr400(...); if (!body) return`, which TypeScript
  * narrows correctly.
