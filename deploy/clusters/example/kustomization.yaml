@@ -14,17 +14,9 @@ resources:
 # (deploy/aws/README.md, step 6), and uncomment the SNAPSHOT_REGISTRY patches below.
 # components:
 #   - ../../k8s/sandboxes
-images:
-  # deploy.sh pins each image to the commit it deploys.
-  - name: tuneloop-router
-    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-router
-    newTag: latest
-  - name: tuneloop-mining
-    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-mining
-    newTag: latest
-  - name: tuneloop-control-plane
-    newName: SET-AWS-ACCOUNT-ID.dkr.ecr.SET-AWS-REGION.amazonaws.com/tuneloop-control-plane
-    newTag: latest
+# No `images:`: deploy.sh names our three images itself, the published
+# release's by default, or those in cluster.env's REGISTRY with --build and
+# --images.
 patches:
   # The ACM certificate from deploy/aws/README.md step 4, shared by both hosts on one ALB.
   - target: {kind: Ingress, name: gateway}

@@ -1,47 +1,67 @@
 #!/usr/bin/env bash
 #
-# Build the current commit, push it, and roll it into the cluster.
+# Roll a published release, or this commit built from source, into a cluster.
+#
+# Which images, split as docker-compose.yml and docker-compose.build.yml split
+# them:
+#
+#   - by default, the published release: the router, control-plane and mining
+#     images docker-compose.yml's `x-images` names (ghcr.io), at its version or
+#     --version's. CI built and tested them, so nothing is built or tested here.
+#   - with --build, this commit: tested, built for linux/amd64, pushed to the
+#     registry cluster.env names (REGISTRY) and tagged by the commit.
+#   - with --images <commit>, that commit's images, pushed by an earlier
+#     --build: a rollback, or images another cluster's deploy built.
+#
+# The manifests are this checkout's either way. For a release, check out its
+# tag (`git checkout v<version>`) so they are the ones it was cut with.
 #
 # The commands are the ones in README.md; what this adds is the checks around
 # them. Three of the four exist because the failure they catch is *silent* —
 # it does not stop the deploy, it ships the wrong thing and reports success:
 #
-#   - an expired ECR token fails at the push, after the whole build has run
-#   - a failed --push leaves an older image in the local store under the same
-#     tag, so a `docker push` retry ships stale code under that tag
+#   - (--build) an expired ECR token fails at the push, after the whole build
+#     has run
+#   - (--build) a failed --push leaves an older image in the local store under
+#     the same tag, so a `docker push` retry ships stale code under that tag
 #   - a migration that does not run leaves the writer inserting against columns
 #     that do not exist, and every insert fails one at a time in a log nobody
 #     is reading (this is the 004 failure; see docs/internal/v0-plan.md §1a)
 #
-# Three images are built and rolled: the gateway (Rust), and the mining service
-# (Python) and the control plane (Node), each with the gateway image's `router`
-# binary copied in. They are deployed together because the preflight refuses a
-# dirty tree, so "this commit" is one thing -- but the data plane and the
-# control plane can each be skipped when only the other changed, which is most
-# days. Mining belongs to the data plane: it reads the tables the gateway's
-# migrations make, and it runs this commit's `router`. The replay worker
-# (`replay`) runs the mining image, in a Deployment of its own.
+# Three images are rolled: the gateway (Rust), and the mining service (Python)
+# and the control plane (Node), each with the gateway image's `router` binary
+# copied in. They are deployed together, at one version or one commit (the
+# preflight refuses a dirty tree, so "this commit" is one thing) -- but the
+# data plane and the control plane can each be skipped when only the other
+# changed, which is most days. Mining belongs to the data plane: it reads the
+# tables the gateway's migrations make, and it runs the gateway's `router`. The
+# replay worker (`replay`) runs the mining image, in a Deployment of its own.
 #
 # Which cluster is always named: each is an overlay of deploy/k8s, either under
 # $CLUSTERS_DIR/<name> (default deploy/clusters/<name>) or at any directory
 # passed via --overlay <dir> (for example in a separate private deploy repo),
 # with a cluster.env beside its kustomization.yaml (deploy/k8s/README.md).
-# Every image is pushed and deployed as the commit's own tag, never `:latest`,
-# so a deploy to one cluster never changes what another runs on its next
-# restart.
+# Every image is deployed by a tag that never moves, the release's version or
+# the commit's, never `:latest`, so a deploy to one cluster never changes what
+# another runs on its next restart.
 #
 # Usage:
-#   deploy/deploy.sh --cluster <name>                    build, push, roll out, verify -- all
+#   deploy/deploy.sh --cluster <name>                    roll out the published release, verify -- all
 #   deploy/deploy.sh --overlay <dir>                     same, using an overlay directory anywhere on disk
-#   deploy/deploy.sh --cluster <name> --dry-run          print what it would do and stop
-#   deploy/deploy.sh --cluster <name> --skip-build       roll out this commit's images, already in ECR
-#   deploy/deploy.sh --cluster <name> --images <commit>  roll out that commit's images, already in ECR,
+#   deploy/deploy.sh --cluster <name> --version <v>      another published release than docker-compose.yml's
+#   deploy/deploy.sh --cluster <name> --build            test, build and push this commit to REGISTRY, roll it out
+#   deploy/deploy.sh --cluster <name> --images <commit>  roll out that commit's images, already in REGISTRY,
 #                                                        with this commit's manifests: a rollback, or images
 #                                                        another cluster's deploy built from the same code
+#   deploy/deploy.sh --cluster <name> --dry-run          print what it would do and stop
 #   deploy/deploy.sh --cluster <name> --only gateway     the data plane: gateway, workers, mining
-#   deploy/deploy.sh --cluster <name> --only mining      mining and replay, on the router already in ECR
-#   deploy/deploy.sh --cluster <name> --only replay      the replay worker alone, on the router in ECR
+#   deploy/deploy.sh --cluster <name> --only mining      mining and replay
+#   deploy/deploy.sh --cluster <name> --only replay      the replay worker alone
 #   deploy/deploy.sh --cluster <name> --only control-plane   leave the data plane alone
+#
+# With --build, `--only mining`, `replay` and `control-plane` build on the
+# router image the cluster's gateway runs; with a release, they roll only when
+# the gateway runs that release's router.
 #
 # Builds run on the buildx builder BUILDER (default `tuneloop`, made once as
 # deploy/README.md says), named on each build rather than taken from
@@ -53,7 +73,8 @@ NAMESPACE=tuneloop
 CLUSTER=""
 OVERLAY_ARG=""
 DRY_RUN=false
-SKIP_BUILD=false
+BUILD=false
+VERSION=""
 IMAGES=""
 ONLY=""
 BUILDER=${BUILDER:-tuneloop}
@@ -62,12 +83,16 @@ while [ $# -gt 0 ]; do
     --cluster)    shift; CLUSTER="${1:-}" ;;
     --overlay)    shift; OVERLAY_ARG="${1:-}" ;;
     --dry-run)    DRY_RUN=true ;;
-    --skip-build) SKIP_BUILD=true ;;
+    --build)      BUILD=true ;;
+    --version)
+      shift
+      VERSION="${1:-}"
+      [ -n "$VERSION" ] || { echo "--version takes a published version, e.g. 0.1.7" >&2; exit 2; }
+      ;;
     --images)
       shift
       IMAGES="${1:-}"
       [ -n "$IMAGES" ] || { echo "--images takes the commit whose images to roll out" >&2; exit 2; }
-      SKIP_BUILD=true
       ;;
     --only)
       shift
@@ -80,6 +105,16 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# Where the images come from: `published` (a release, the default), `build`
+# (this commit, built here) or `images` (a commit built here before).
+if $BUILD && [ -n "$IMAGES" ]; then
+  echo "--build builds this commit and --images rolls one built before: pass one of them" >&2; exit 2
+fi
+if [ -n "$VERSION" ] && { $BUILD || [ -n "$IMAGES" ]; }; then
+  echo "--version picks a published release; --build and --images roll REGISTRY's images: pass one of them" >&2; exit 2
+fi
+if $BUILD; then SOURCE=build; elif [ -n "$IMAGES" ]; then SOURCE=images; else SOURCE=published; fi
 
 do_gateway()       { [ -z "$ONLY" ] || [ "$ONLY" = gateway ]; }
 do_mining()        { [ -z "$ONLY" ] || [ "$ONLY" = gateway ] || [ "$ONLY" = mining ]; }
@@ -130,7 +165,9 @@ fi
 
 [ -f "$OVERLAY/cluster.env" ] || die "missing $OVERLAY/cluster.env"
 [ -f "$OVERLAY/kustomization.yaml" ] || die "missing $OVERLAY/kustomization.yaml"
-# CLUSTER_NAME (its EKS name), REGION, REGISTRY, and optional DEFAULT_AWS_PROFILE.
+# CLUSTER_NAME (its EKS name), REGION, optional REGISTRY (where --build pushes),
+# and optional DEFAULT_AWS_PROFILE.
+REGISTRY=""
 # shellcheck source=/dev/null
 . "$OVERLAY/cluster.env"
 AWS_PROFILE=${AWS_PROFILE:-${DEFAULT_AWS_PROFILE:-}}
@@ -139,17 +176,41 @@ if [ -n "$AWS_PROFILE" ]; then
   export AWS_PROFILE
   AWS_PROFILE_ARGS=(--profile "$AWS_PROFILE")
 fi
+case "$REGISTRY" in *SET-*) REGISTRY="" ;; esac
 
-ECR=${REGISTRY}/tuneloop-router
-# A second repository, because the control plane is a second image: Node and a
-# `node_modules` rather than two Rust binaries on debian-slim. Create it once:
-#
-#   aws ecr create-repository --repository-name tuneloop-control-plane --region <region>
-CP_ECR=${REGISTRY}/tuneloop-control-plane
-# The third, for the mining service (`mining/Dockerfile`). Create it once, as
-# the control plane's; the rest of mining's one-time setup is in
-# deploy/k8s/MINING.md.
-MINING_ECR=${REGISTRY}/tuneloop-mining
+if [ "$SOURCE" = published ]; then
+  # docker-compose.yml's `x-images`: the one version of the three that CI
+  # publishes (scripts/images.py), and where, so a release is the same one
+  # `docker compose up` runs.
+  published() {  # router|control-plane|mining -> <repository>:<version>
+    grep -oE '[^[:space:]]+/'"$1"':\$\{TUNELOOP_VERSION:-[^}]+\}' docker-compose.yml \
+      | sed -E 's/\$\{TUNELOOP_VERSION:-([^}]+)\}$/\1/'
+  }
+  ROUTER_PUB=$(published router)
+  CP_PUB=$(published control-plane)
+  MINING_PUB=$(published mining)
+  for ref in "$ROUTER_PUB" "$CP_PUB" "$MINING_PUB"; do
+    case "$ref" in *$'\n'*|'') die "docker-compose.yml's x-images doesn't name the router, control-plane and mining once each" ;; esac
+  done
+  [ "${ROUTER_PUB##*:}" = "${CP_PUB##*:}" ] && [ "${ROUTER_PUB##*:}" = "${MINING_PUB##*:}" ] \
+    || die "docker-compose.yml names more than one version: $ROUTER_PUB $CP_PUB $MINING_PUB"
+  ROUTER_REPO=${ROUTER_PUB%:*}
+  CP_REPO=${CP_PUB%:*}
+  MINING_REPO=${MINING_PUB%:*}
+else
+  [ -n "$REGISTRY" ] \
+    || die "--build and --images use the registry $OVERLAY/cluster.env names (REGISTRY), and it names none"
+  ROUTER_REPO=${REGISTRY}/tuneloop-router
+  # A second repository, because the control plane is a second image: Node and a
+  # `node_modules` rather than two Rust binaries on debian-slim. Create it once:
+  #
+  #   aws ecr create-repository --repository-name tuneloop-control-plane --region <region>
+  CP_REPO=${REGISTRY}/tuneloop-control-plane
+  # The third, for the mining service (`mining/Dockerfile`). Create it once, as
+  # the control plane's; the rest of mining's one-time setup is in
+  # deploy/k8s/MINING.md.
+  MINING_REPO=${REGISTRY}/tuneloop-mining
+fi
 
 # ---------------------------------------------------------------- preflight
 say "preflight"
@@ -175,15 +236,27 @@ done
 k() { kubectl --context "$CTX" "$@"; }
 
 COMMIT=$(git rev-parse --short HEAD)
-# The images' tag: this commit's, or the one --images names.
-TAG=${IMAGES:-$COMMIT}
+# The images' tag: the release's version, this commit's, or the one --images
+# names.
+case "$SOURCE" in
+  published) TAG=${VERSION:-${ROUTER_PUB##*:}}; FROM="the published release" ;;
+  build)     TAG=$COMMIT; FROM="built from this commit" ;;
+  images)    TAG=$IMAGES; FROM="built before, by --build at $IMAGES" ;;
+esac
 printf '   commit    %s  %s\n' "$COMMIT" "$(git log -1 --format='%s')"
-[ -z "$IMAGES" ] || printf '   images    %s, with this commit'"'"'s manifests\n' "$TAG"
+printf '   images    %s:%s, %s\n' "$ROUTER_REPO" "$TAG" "$FROM"
+printf '             %s:%s\n' "$MINING_REPO" "$TAG" "$CP_REPO" "$TAG"
+# The release's images with newer manifests: what they run may need code the
+# release hasn't got. Comments aside.
+if [ "$SOURCE" = published ] && git rev-parse -q --verify "refs/tags/v$TAG^{commit}" >/dev/null \
+   && ! git diff --quiet -I '^[[:space:]]*#' "v$TAG" HEAD -- 'deploy/k8s/*.yaml'; then
+  printf '   \033[33mnote\033[0m      deploy/k8s has changed since v%s: git checkout v%s for its own manifests\n' "$TAG" "$TAG"
+fi
 printf '   cluster   %s (%s)\n' "$CLUSTER" "$OVERLAY"
 printf '   context   %s\n' "$CTX"
 printf '   namespace %s\n' "$NAMESPACE"
 
-# The overlay, with each of our images pinned to this commit. Kustomize takes
+# The overlay, with each of our images pinned to TAG. Kustomize takes
 # no absolute paths and rejects files outside the kustomization root, so the
 # wrapper sits inside deploy/.render/ (gitignored). When the overlay lives
 # outside deploy/clusters/<name> (e.g. via --overlay or CLUSTERS_DIR), stage a
@@ -206,16 +279,18 @@ else
   done
   OVERLAY_RESOURCE="../${CLUSTER}-overlay"
 fi
-cat > "$RENDER/kustomization.yaml" <<PIN
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-resources:
-  - ${OVERLAY_RESOURCE}
-images:
-  - {name: ${ECR}, newTag: ${TAG}}
-  - {name: ${MINING_ECR}, newTag: ${TAG}}
-  - {name: ${CP_ECR}, newTag: ${TAG}}
-PIN
+# Each image by the base's bare name, and by REGISTRY's, which an overlay that
+# names its registry has renamed it to.
+pin() {  # name repository
+  printf '  - {name: %s, newName: %s, newTag: %s}\n' "$1" "$2" "$TAG"
+  [ -z "$REGISTRY" ] || printf '  - {name: %s/%s, newName: %s, newTag: %s}\n' "$REGISTRY" "$1" "$2" "$TAG"
+}
+{
+  printf 'apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nresources:\n  - %s\nimages:\n' "$OVERLAY_RESOURCE"
+  pin tuneloop-router "$ROUTER_REPO"
+  pin tuneloop-mining "$MINING_REPO"
+  pin tuneloop-control-plane "$CP_REPO"
+} > "$RENDER/kustomization.yaml"
 RENDERED=$RENDER/all.yaml
 kubectl kustomize "$RENDER" > "$RENDERED" || die "$OVERLAY does not render"
 # A value the overlay was to fill in (deploy/k8s's example.com hosts, a
@@ -223,9 +298,13 @@ kubectl kustomize "$RENDER" > "$RENDERED" || die "$OVERLAY does not render"
 if grep -nE 'SET-|example\.com' "$RENDERED"; then die "$OVERLAY leaves the placeholders above"; fi
 # An image the pin missed (the overlay names another registry than
 # cluster.env's) would run whatever that tag holds.
-UNPINNED=$(grep -E 'image: (.*/)?tuneloop-(router|mining|control-plane)(:|$)' "$RENDERED" \
-             | grep -vE "image: ${REGISTRY}/tuneloop-(router|mining|control-plane):${TAG}\$" || true)
-[ -z "$UNPINNED" ] || die "images not pinned to ${REGISTRY}/…:${TAG}: $UNPINNED"
+UNPINNED=$(awk -v pinned="${ROUTER_REPO}:${TAG} ${MINING_REPO}:${TAG} ${CP_REPO}:${TAG}" '
+  BEGIN { n = split(pinned, p, " "); for (i = 1; i <= n; i++) ok[p[i]] = 1 }
+  $1 == "image:" || ($1 == "-" && $2 == "image:") {
+    image = $1 == "-" ? $3 : $2
+    if (image ~ /(tuneloop-|\/)(router|mining|control-plane)([:@]|$)/ && !(image in ok)) print image
+  }' "$RENDERED")
+[ -z "$UNPINNED" ] || die "images not pinned to ${ROUTER_REPO}:${TAG} and its kin: $UNPINNED"
 printf '   rendered  %s\n' "$RENDERED"
 
 # Migrations that ship with this image but the cluster has not applied. The
@@ -233,10 +312,10 @@ printf '   rendered  %s\n' "$RENDERED"
 PENDING=$(ls migrations/*.sql | xargs -n1 basename | sed 's/\.sql$//')
 printf '   migrations in this image: %s\n' "$(echo "$PENDING" | tr '\n' ' ')"
 
-# The Rust tests, for the router this deploy builds: not with --images, when
-# none of this commit's code ships, nor --only mining, replay or control-plane,
-# which ship no Rust.
-if ! $DRY_RUN && [ -z "$IMAGES" ] && do_gateway; then
+# The Rust tests, for the router this deploy builds: only with --build, as a
+# release was tested by CI and --images ships none of this commit's code, and
+# not with --only mining, replay or control-plane, which ship no Rust.
+if ! $DRY_RUN && [ "$SOURCE" = build ] && do_gateway; then
   say "tests"
   # `cargo test --workspace` prints one summary per target, and the last of
   # them is the doc-tests run, which has no tests -- so a `tail` of the output
@@ -247,7 +326,7 @@ if ! $DRY_RUN && [ -z "$IMAGES" ] && do_gateway; then
 fi
 
 # ------------------------------------------------------------- build & push
-if ! $SKIP_BUILD; then
+if [ "$SOURCE" = build ]; then
   docker buildx inspect "$BUILDER" >/dev/null 2>&1 \
     || die "no buildx builder '$BUILDER': docker buildx create --name tuneloop --driver docker-container --bootstrap (deploy/README.md)"
   # Not one-time setup: the token expires after 12 hours, and an expired one
@@ -255,31 +334,31 @@ if ! $SKIP_BUILD; then
   say "ECR login (expires every 12h)"
   if ! $DRY_RUN; then
     aws ecr get-login-password --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
-      | docker login --username AWS --password-stdin "${ECR%%/*}"
+      | docker login --username AWS --password-stdin "${ROUTER_REPO%%/*}"
   fi
 
-  # Braces around ${ECR} are not style: in zsh `$ECR:latest` would apply the
-  # `:l` lowercase modifier and leave `atest`, silently tagging a repository
-  # that does not exist.
+  # Braces around ${ROUTER_REPO} are not style: in zsh `$ROUTER_REPO:latest`
+  # would apply the `:l` lowercase modifier and leave `atest`, silently tagging
+  # a repository that does not exist.
   #
   # An array rather than backslash continuations. The continuation form is one
   # wrapped line away from disaster: break it inside the --cache-to value and
   # the tags and --push land on an orphaned line, so docker builds happily,
   # pushes nothing, and the shell reports `command not found` for the remains.
   # An array has no continuations to break.
-  CACHE_FROM="type=registry,ref=${ECR}:buildcache"
+  CACHE_FROM="type=registry,ref=${ROUTER_REPO}:buildcache"
   CACHE_TO="${CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
   BUILD_ARGS=(
     --builder "$BUILDER"
     --platform linux/amd64
     --cache-from "$CACHE_FROM"
     --cache-to "$CACHE_TO"
-    -t "${ECR}:${COMMIT}"
+    -t "${ROUTER_REPO}:${COMMIT}"
     --push .
   )
 
   if do_gateway; then
-    say "build and push ${ECR}:${COMMIT}"
+    say "build and push ${ROUTER_REPO}:${COMMIT}"
     run docker buildx build "${BUILD_ARGS[@]}"
   fi
 
@@ -291,7 +370,7 @@ if ! $SKIP_BUILD; then
   # last one built for any cluster.
   if do_replay || do_control_plane; then
     if do_gateway; then
-      ROUTER_IMAGE="${ECR}:${COMMIT}"
+      ROUTER_IMAGE="${ROUTER_REPO}:${COMMIT}"
     else
       ROUTER_IMAGE=$(k get deployment/gateway -n "$NAMESPACE" \
                        -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null) \
@@ -303,32 +382,32 @@ if ! $SKIP_BUILD; then
     # Built from `control-plane/` rather than the repository root: its
     # Dockerfile copies the pnpm workspace, and a root context would ship the
     # Rust tree and `target/` into the build.
-    CP_CACHE_FROM="type=registry,ref=${CP_ECR}:buildcache"
+    CP_CACHE_FROM="type=registry,ref=${CP_REPO}:buildcache"
     CP_BUILD_ARGS=(
       --builder "$BUILDER"
       --platform linux/amd64
       --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
       --cache-from "$CP_CACHE_FROM"
       --cache-to "${CP_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
-      -t "${CP_ECR}:${COMMIT}"
+      -t "${CP_REPO}:${COMMIT}"
       --push control-plane
     )
-    say "build and push ${CP_ECR}:${COMMIT}, on ${ROUTER_IMAGE}"
+    say "build and push ${CP_REPO}:${COMMIT}, on ${ROUTER_IMAGE}"
     run docker buildx build "${CP_BUILD_ARGS[@]}"
   fi
 
   if do_replay; then
-    MINING_CACHE_FROM="type=registry,ref=${MINING_ECR}:buildcache"
+    MINING_CACHE_FROM="type=registry,ref=${MINING_REPO}:buildcache"
     MINING_BUILD_ARGS=(
       --builder "$BUILDER"
       --platform linux/amd64
       --build-arg "ROUTER_IMAGE=${ROUTER_IMAGE}"
       --cache-from "$MINING_CACHE_FROM"
       --cache-to "${MINING_CACHE_FROM},mode=max,image-manifest=true,oci-mediatypes=true"
-      -t "${MINING_ECR}:${COMMIT}"
+      -t "${MINING_REPO}:${COMMIT}"
       --push mining
     )
-    say "build and push ${MINING_ECR}:${COMMIT}, on ${ROUTER_IMAGE}"
+    say "build and push ${MINING_REPO}:${COMMIT}, on ${ROUTER_IMAGE}"
     run docker buildx build "${MINING_BUILD_ARGS[@]}"
   fi
 
@@ -337,15 +416,15 @@ if ! $SKIP_BUILD; then
   # landed in the registry instead of trusting that it did.
   if ! $DRY_RUN; then
     do_gateway && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
-        --repository-name "${ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --repository-name "${ROUTER_REPO#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the gateway build did not push"; }
     do_control_plane && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
-        --repository-name "${CP_ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --repository-name "${CP_REPO#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the control-plane build did not push"; }
     do_replay && { aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} \
-        --repository-name "${MINING_ECR#*/}" --image-ids imageTag="$COMMIT" \
+        --repository-name "${MINING_REPO#*/}" --image-ids imageTag="$COMMIT" \
         --query 'imageDetails[0].imagePushedAt' --output text \
       || die "no image tagged $COMMIT in ECR: the mining build did not push"; }
   fi
@@ -355,14 +434,40 @@ if ! $SKIP_BUILD; then
   # leaves nothing new in the local store, so that ships an older image.
 fi
 
-if $SKIP_BUILD; then
-  # The images this deploy rolls must have been built: this commit's by an
-  # earlier run at it, or the commit --images names.
-  for repo in $(do_gateway && echo "$ECR") $(do_replay && echo "$MINING_ECR") $(do_control_plane && echo "$CP_ECR"); do
+# The repositories this deploy rolls an image from. Never empty: every --only
+# rolls something.
+ROLLED_REPOS=()
+if do_gateway; then ROLLED_REPOS+=("$ROUTER_REPO"); fi
+if do_replay; then ROLLED_REPOS+=("$MINING_REPO"); fi
+if do_control_plane; then ROLLED_REPOS+=("$CP_REPO"); fi
+
+if [ "$SOURCE" = images ]; then
+  # The images this deploy rolls must have been built: by a --build at the
+  # commit --images names.
+  for repo in "${ROLLED_REPOS[@]}"; do
     aws ecr describe-images --region "$REGION" ${AWS_PROFILE_ARGS[@]+"${AWS_PROFILE_ARGS[@]}"} --repository-name "${repo#*/}" \
         --image-ids imageTag="$TAG" --query 'imageDetails[0].imagePushedAt' --output text >/dev/null 2>&1 \
-      || die "${repo}:${TAG} isn't in ECR: build it (drop --skip-build or --images)"
+      || die "${repo}:${TAG} isn't in ECR: build it (--build, at that commit)"
   done
+fi
+
+if [ "$SOURCE" = published ]; then
+  # Each image this deploy rolls, read from its registry before anything is
+  # applied: a version that was never published would otherwise be an
+  # ImagePullBackOff that each rollout waits out its timeout on.
+  for repo in "${ROLLED_REPOS[@]}"; do
+    docker buildx imagetools inspect "${repo}:${TAG}" >/dev/null 2>&1 \
+      || die "${repo}:${TAG} isn't published, or can't be read from here (a private registry needs docker login)"
+  done
+  # `--only mining`, `replay` or `control-plane` rolls the release's image,
+  # and the `router` in it is the release's. The gateway's migrations must be
+  # the ones that `router` knows, so the gateway runs the same release.
+  if [ -n "$ONLY" ] && [ "$ONLY" != gateway ]; then
+    GATEWAY_IMAGE=$(k get deployment/gateway -n "$NAMESPACE" \
+                      -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null) || GATEWAY_IMAGE=""
+    [ "$GATEWAY_IMAGE" = "${ROUTER_REPO}:${TAG}" ] \
+      || die "--only ${ONLY} rolls ${TAG}, and ${CLUSTER}'s gateway runs ${GATEWAY_IMAGE:-nothing yet}: deploy ${TAG} whole (without --only), or pass the --version the gateway runs"
+  fi
 fi
 
 # ------------------------------------------------------------------ rollout
@@ -598,14 +703,20 @@ if do_control_plane; then
   [ "$CLIENT" = "200" ] || die "the SPA bundle is missing from the image (GET / answered $CLIENT)"
 fi
 
-say "deployed — $COMMIT to $CLUSTER"
+if [ "$SOURCE" = published ]; then
+  say "deployed — release $TAG, with $COMMIT's manifests, to $CLUSTER"
+  AGAIN="--version $TAG"
+else
+  say "deployed — $TAG to $CLUSTER"
+  AGAIN="--images $TAG"
+fi
 if [ -n "$MINING_LEFT" ]; then
   printf '\033[33mmining was busy and is still on its previous image.\033[0m Once it is idle:\n'
-  echo "  deploy/deploy.sh $TARGET_ARGS --only mining --skip-build"
+  echo "  deploy/deploy.sh $TARGET_ARGS --only mining $AGAIN"
 fi
 if [ -n "$REPLAY_LEFT" ]; then
   printf '\033[33mreplay was busy and is still on its previous image.\033[0m Once it is idle:\n'
-  echo "  deploy/deploy.sh $TARGET_ARGS --only replay --skip-build"
+  echo "  deploy/deploy.sh $TARGET_ARGS --only replay $AGAIN"
 fi
 cat <<'NEXT'
 Shadow-mode columns land on traffic served from now on. After a real session

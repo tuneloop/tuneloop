@@ -37,7 +37,7 @@ Any Kubernetes cluster running Tuneloop needs:
 2. **S3-compatible object storage** (`BLOB_S3_BUCKET`) accessible by `gateway`, `sessions`, `mining`, `replay`, and `control-plane` (on AWS EKS, via IRSA ServiceAccount roles).
 3. **Ingress controller with TLS** for two hostnames: the gateway (e.g., `gateway.example.com`) and the control plane (e.g., `control.example.com`).
    - *Note:* Set your ingress idle timeout to **at least 10 minutes** so long silent reasoning turns on non-Anthropic streams are not severed mid-turn.
-4. **Container registry** from which cluster nodes pull `tuneloop-router`, `tuneloop-control-plane`, and `tuneloop-mining`.
+4. **Nodes that can pull from `ghcr.io`**, where the published `router`, `control-plane`, and `mining` images are. To deploy images you build yourself (`deploy.sh --build`), a container registry of your own instead.
 5. **Dedicated `studies` node pool** labeled and tainted `tuneloop.io/pool=studies` (single availability zone so `mining`'s ReadWriteOnce mirror volume reattaches cleanly). Isolates multi-hour replay CPU bursts from live gateway traffic.
 
 ## Creating a Cluster Overlay
@@ -51,8 +51,8 @@ cp deploy/k8s/secrets.example.yaml deploy/clusters/prod/secrets.yaml
 
 Edit three files in your overlay:
 
-1. **`kustomization.yaml`:** Set your container registry, gateway and control-plane Ingress hostnames, TLS certificate annotations, `CONTROL_PLANE_ORIGIN`, `PUBLIC_GATEWAY_URL`, `BLOB_S3_BUCKET`, and IAM/IRSA ServiceAccount annotations. Uncomment the `../../k8s/sandboxes` component if running in-cluster gVisor sandboxes.
-2. **`cluster.env`:** Set `CLUSTER_NAME`, `REGION`, and `REGISTRY` for `deploy/deploy.sh`.
+1. **`kustomization.yaml`:** Set your gateway and control-plane Ingress hostnames, TLS certificate annotations, `CONTROL_PLANE_ORIGIN`, `PUBLIC_GATEWAY_URL`, `BLOB_S3_BUCKET`, and IAM/IRSA ServiceAccount annotations. Uncomment the `../../k8s/sandboxes` component if running in-cluster gVisor sandboxes.
+2. **`cluster.env`:** Set `CLUSTER_NAME` and `REGION` for `deploy/deploy.sh`, and `REGISTRY` if you will deploy your own builds with `--build`.
 3. **`secrets.yaml`:** Generate a 64-hex-character `TUNELOOP_CONFIG_KEY` (`openssl rand -hex 32`) and set `DATABASE_URL` (plus Postgres credentials if using the in-cluster `postgres` StatefulSet).
 
 ::: danger Match `TUNELOOP_CONFIG_KEY` everywhere
@@ -61,21 +61,30 @@ Both `gateway`, `control-plane`, `mining`, and `replay` read `TUNELOOP_CONFIG_KE
 
 ## Deploying
 
+`deploy/deploy.sh` deploys the published release by default: the `ghcr.io/tuneloop` images at the version `docker-compose.yml` names, the same ones `docker compose up` runs. Check out the release's tag first (`git checkout v<version>`), so the manifests match the images.
+
 Preview what `deploy.sh` will render and change before touching the cluster:
 
 ```sh
 deploy/deploy.sh --overlay deploy/clusters/prod --dry-run
 ```
 
-Build, push commit-pinned images, and roll out in dependency order (`namespace` → `secrets` → `accounts` → `sandboxes` → `postgres` → `redis` → `gateway` → `sessions` → `mining` → `replay` → `control-plane`):
+Roll out in dependency order (`namespace` → `secrets` → `accounts` → `sandboxes` → `postgres` → `redis` → `gateway` → `sessions` → `mining` → `replay` → `control-plane`):
 
 ```sh
-deploy/deploy.sh --overlay deploy/clusters/prod
+deploy/deploy.sh --overlay deploy/clusters/prod                # the release docker-compose.yml names
+deploy/deploy.sh --overlay deploy/clusters/prod --version <v>  # another published release
+```
+
+To deploy your checkout's own code instead, as `docker-compose.build.yml` does locally, `--build` runs the Rust tests, builds the three images for `linux/amd64`, pushes them to the `REGISTRY` in `cluster.env` (tagged by commit), and rolls them out:
+
+```sh
+deploy/deploy.sh --overlay deploy/clusters/prod --build
 ```
 
 Key safety guarantees built into `deploy/deploy.sh`:
 - Refuses any rendered manifest that still contains an `example.com` or `SET-` placeholder.
-- Tags images by git commit SHA (never a mutable `:latest` tag).
+- Pins images to a tag that never moves, the release's version or the git commit (never a mutable `:latest` tag).
 - Never reapplies `postgres` once its StatefulSet exists, avoiding accidental database restarts.
 - Waits for active `mining` or `replay` claims to finish before rolling those workers.
 

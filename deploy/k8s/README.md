@@ -34,7 +34,9 @@ them ([SANDBOXES.md](SANDBOXES.md)).
   with TLS. The Ingresses here are the AWS Load Balancer Controller's (`alb`
   class and annotations); on another cloud, the cluster's overlay replaces
   those.
-- **A registry** the nodes pull the three images from.
+- **Nodes that can pull from ghcr.io**, where the published release's three
+  images are; or, to deploy builds of your own (`deploy.sh --build`), a
+  registry of yours.
 - **A node pool for mining and replay**, labelled and tainted
   `tuneloop.io/pool=studies`: a study is hours of CPU, kept off the nodes the
   gateway and Postgres serve from. One zone, as the mirrors' volume attaches
@@ -51,21 +53,23 @@ Start from [`deploy/clusters/example/`](../clusters/example) to create an
 overlay for your cluster (either in a separate private deploy repository passed
 via `deploy/deploy.sh --overlay <dir>`, or under `deploy/clusters/<name>/`):
 
-- `kustomization.yaml`: the images' registry, the hosts and certificates, the
-  control plane's origin, the ServiceAccounts' roles, and, for sandboxes in
-  the cluster, the [`sandboxes`](sandboxes) component and its snapshot
-  registry;
+- `kustomization.yaml`: the hosts and certificates, the control plane's
+  origin, the ServiceAccounts' roles, and, for sandboxes in the cluster, the
+  [`sandboxes`](sandboxes) component and its snapshot registry;
 - `cluster.env`: what `deploy.sh` needs besides — its cloud name, region,
-  registry, and optional default AWS profile;
+  optional default AWS profile, and, for `--build`, the registry it pushes to;
 - `secrets.yaml`: the cluster's Secret, which git ignores
   ([secrets.example.yaml](secrets.example.yaml)).
 
 `deploy/deploy.sh --overlay <dir>` (or `--cluster <name>`, reading from
 `$CLUSTERS_DIR`, default `deploy/clusters`) renders the overlay with each of
-our images pinned to the commit it deploys (never a shared `:latest`, which a
-deploy to one cluster would change under another), refuses a render that still
-holds a placeholder, and applies it one part at a time. Each object is labelled
-`tuneloop.dev/part`, so a part is `kubectl apply -l tuneloop.dev/part=<part>`:
+our images pinned to what it deploys: the published release
+`docker-compose.yml` names (or `--version`'s), or, with `--build`, this commit,
+built and pushed to the registry `cluster.env` names. Never a shared `:latest`,
+which a deploy to one cluster would change under another. It refuses a render
+that still holds a placeholder, and applies it one part at a time. Each object
+is labelled `tuneloop.dev/part`, so a part is
+`kubectl apply -l tuneloop.dev/part=<part>`:
 
 1. `namespace`, then the cluster's `secrets.yaml`;
 2. `accounts`, the ServiceAccounts, before the pods that run as them;
@@ -78,7 +82,7 @@ holds a placeholder, and applies it one part at a time. Each object is labelled
 To see what a deploy would change before it does:
 
 ```bash
-deploy/deploy.sh --overlay <dir> --dry-run         # renders deploy/.render/<name>/all.yaml, pinned to HEAD
+deploy/deploy.sh --overlay <dir> --dry-run         # renders deploy/.render/<name>/all.yaml, pinned to the release
 kubectl diff -f deploy/.render/<name>/all.yaml --context <its context>
 ```
 

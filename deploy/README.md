@@ -1,9 +1,16 @@
 # Building and deploying
 
 Client setup lives in [../docs/user/integrations/overview.md](../docs/user/integrations/overview.md). This is the other half: getting
-a new build into the cluster.
+a release, or a build of your own, into the cluster.
 
-## Builder — once per machine
+`deploy/deploy.sh` rolls out the published release by default: the router,
+control-plane and mining images on ghcr.io at the version `docker-compose.yml`
+names, the same ones `docker compose up` pulls. Nothing is built. With
+`--build` it builds this commit instead and pushes it to your own registry, as
+`docker-compose.build.yml` does locally. The builder, ECR login and build
+sections below are for `--build` only.
+
+## Builder — once per machine, for `--build`
 
 Registry cache export needs the `docker-container` driver. Docker Desktop's
 default builder uses the `docker` driver, which rejects `--cache-to` with
@@ -13,7 +20,7 @@ default builder uses the `docker` driver, which rejects `--cache-to` with
 docker buildx create --name tuneloop --driver docker-container --bootstrap --use
 ```
 
-## Log in to ECR — every 12 hours
+## Log in to ECR — every 12 hours, for `--build`
 
 Set your AWS account and region once per shell (plus `AWS_PROFILE` if you use
 named profiles):
@@ -39,7 +46,8 @@ build is cached, so the retry goes straight to pushing.
 ## Three images
 
 The gateway, the mining service and the control plane are separate images from
-one repository, and `deploy/deploy.sh` builds and rolls all three.
+one repository, and `deploy/deploy.sh` rolls all three (and with `--build`,
+builds them).
 
 | | Image | Built from | Runs |
 |---|---|---|---|
@@ -48,8 +56,8 @@ one repository, and `deploy/deploy.sh` builds and rolls all three.
 | control plane | `tuneloop-control-plane` | `control-plane/Dockerfile` | the Fastify API + the built SPA, and its own migrator |
 
 Separate because they are separate languages with independent release
-cadences: a change to a form should not roll the data plane. Create the three
-repositories once:
+cadences: a change to a form should not roll the data plane. For `--build`,
+create the three repositories once:
 
 ```bash
 aws ecr create-repository --repository-name tuneloop-router --region "$AWS_REGION"
@@ -149,19 +157,26 @@ dependency compilation into a real layer that registry cache can carry.
 
 Every deploy names its cluster overlay. Each is an overlay of `deploy/k8s`
 (starting from [`deploy/clusters/example/`](clusters/example)) holding its
-images' registry, hosts, certificates and IAM roles, with `cluster.env` and a
-git-ignored `secrets.yaml` beside it ([k8s/README.md](k8s/README.md)). Keep
+hosts, certificates and IAM roles, with `cluster.env` (and for `--build`, the
+registry it names) and a git-ignored `secrets.yaml` beside it
+([k8s/README.md](k8s/README.md)). Keep
 live overlays in a separate private repository and pass `--overlay <dir>` (or
 set `CLUSTERS_DIR`), or place them under `deploy/clusters/<name>`:
 
 ```bash
-deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod
+deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod                    # the release docker-compose.yml names
+deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod --version <v>      # another release
+deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod --build            # this commit, built and pushed to REGISTRY
+deploy/deploy.sh --overlay ../my-deploy-repo/clusters/prod --images <commit>  # a commit --build pushed before
 # or, with CLUSTERS_DIR or an in-tree overlay:
 deploy/deploy.sh --cluster <name>
 ```
 
-It renders the overlay with each of our images pinned to this commit, and
-applies it one part at a time. By hand, the same for the gateway:
+It renders the overlay with each of our images pinned to the release (or to
+the commit), and applies it one part at a time. The manifests are this
+checkout's either way: for a release, check out its tag (`git checkout
+v<version>`) so they are the ones it was cut with. The preflight says when
+`deploy/k8s` has changed since. By hand, the same for the gateway:
 
 ```bash
 deploy/deploy.sh --overlay <dir> --dry-run                      # renders deploy/.render/<name>/all.yaml, pinned
@@ -177,11 +192,13 @@ container start, so a Secret change never reaches a running pod on its own.
 was; a new image rolls it anyway.
 
 Either half alone: `--only gateway` (the data plane, mining and replay
-included) or `--only control-plane`. `--only mining` rebuilds and rolls mining
-and the replay worker, and `--only replay` the replay worker alone. Those and
-`--only control-plane` build on the router image this cluster's gateway runs,
-since their images carry `router`. Each is rolled only while idle: a
-busy one keeps its image, and the script ends by saying how to roll it.
+included) or `--only control-plane`. `--only mining` rolls mining and the
+replay worker, and `--only replay` the replay worker alone. Their images and
+the control plane's carry `router`, which must know the gateway's migrations:
+with a release, those three roll only when the gateway runs the same release,
+and with `--build`, they are built on the router image the gateway runs.
+Mining and replay are rolled only while idle: a busy one keeps its image, and
+the script ends by saying how to roll it.
 
 ### The control plane goes after the gateway
 
