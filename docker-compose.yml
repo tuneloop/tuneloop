@@ -44,9 +44,9 @@ x-config-key: &config-key
 # Published to ghcr.io. The images the sandboxes start from and mount (the base
 # image and the harnesses) are pulled by the mining service, not Compose.
 x-images:
-  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.7}
-  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.7}
-  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.7}
+  router: &router-image ghcr.io/tuneloop/router:${TUNELOOP_VERSION:-0.1.8}
+  control-plane: &control-plane-image ghcr.io/tuneloop/control-plane:${TUNELOOP_VERSION:-0.1.8}
+  mining: &mining-image ghcr.io/tuneloop/mining:${TUNELOOP_VERSION:-0.1.8}
 
 services:
   postgres:
