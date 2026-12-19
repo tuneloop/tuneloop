@@ -30,12 +30,13 @@
 #
 # Three images are rolled: the gateway (Rust), and the mining service (Python)
 # and the control plane (Node), each with the gateway image's `router` binary
-# copied in. They are deployed together, at one version or one commit (the
-# preflight refuses a dirty tree, so "this commit" is one thing) -- but the
-# data plane and the control plane can each be skipped when only the other
-# changed, which is most days. Mining belongs to the data plane: it reads the
-# tables the gateway's migrations make, and it runs the gateway's `router`. The
-# replay worker (`replay`) runs the mining image, in a Deployment of its own.
+# copied in. They are deployed together, at one version or one commit (with
+# --build the preflight refuses a dirty tree, so "this commit" is one thing)
+# -- but the data plane and the control plane can each be skipped when only
+# the other changed, which is most days. Mining belongs to the data plane: it
+# reads the tables the gateway's migrations make, and it runs the gateway's
+# `router`. The replay worker (`replay`) runs the mining image, in a
+# Deployment of its own.
 #
 # Which cluster is always named: each is an overlay of deploy/k8s, either under
 # $CLUSTERS_DIR/<name> (default deploy/clusters/<name>) or at any directory
@@ -215,9 +216,12 @@ fi
 # ---------------------------------------------------------------- preflight
 say "preflight"
 
-# Deploying a dirty tree ships code that is in no commit, so the thing running
-# in the cluster cannot be reproduced from git.
-[ -z "$(git status --porcelain)" ] || die "working tree is dirty; commit or stash first"
+# Building a dirty tree ships code that is in no commit, so the thing running
+# in the cluster cannot be reproduced from git. Only --build ships this
+# checkout's code; a release or --images deploys images built elsewhere.
+if [ "$SOURCE" = build ]; then
+  [ -z "$(git status --porcelain)" ] || die "working tree is dirty; commit or stash first (--build ships this commit)"
+fi
 
 # The kubectl context is the one whose API server is this cluster's, whatever
 # the current context is, and every kubectl call below names it: switching
