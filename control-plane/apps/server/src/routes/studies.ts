@@ -82,7 +82,7 @@ const instant = z.string().datetime({ offset: true })
 const model = z.string().trim().min(1).max(200)
 
 const entrySchema = z.object({
-  match: z.record(z.array(z.string()).max(50)),
+  match: z.record(z.string(), z.array(z.string()).max(50)),
   candidates: z.array(model).max(20),
 })
 
@@ -125,7 +125,7 @@ const createSchema = z.object({
     .object({
       default: z.array(model).max(20),
       rules: z
-        .array(z.object({ match: z.record(z.array(z.string()).max(50)), models: z.array(model).max(20) }))
+        .array(z.object({ match: z.record(z.string(), z.array(z.string()).max(50)), models: z.array(model).max(20) }))
         .max(100),
     })
     .nullable()
