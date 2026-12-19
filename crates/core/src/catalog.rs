@@ -164,7 +164,6 @@ struct SharedModel {
 
 /// Everything one provider type fixes for every instance of it.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TypeSpec {
     /// The default for a model that names no wire of its own.
     pub wire: Wire,
@@ -207,6 +206,12 @@ pub struct TypeSpec {
     /// instance only says what its account calls it.
     #[serde(default)]
     pub custom_upstream_ids: bool,
+    /// Capabilities shared by every model this host serves, user-added ones
+    /// included (e.g. Gemini's mid-conversation system behaviour, Bedrock's
+    /// refusal of hosted search, non-Anthropic Messages hosts not verifying
+    /// Anthropic thinking signatures).
+    #[serde(flatten)]
+    pub capabilities: Capabilities,
     models: Vec<TypeModel>,
 }
 
@@ -276,6 +281,86 @@ impl TypeSpec {
         self.models.iter().map(|m| m.id.as_str())
     }
 
+    /// Every catalog model's id and the upstream id this type sends for it.
+    pub fn model_upstreams(&self) -> BTreeMap<&str, &str> {
+        self.models
+            .iter()
+            .map(|m| (m.id.as_str(), m.upstream_id.as_deref().unwrap_or(&m.id)))
+            .collect()
+    }
+
+    /// Whether this type serves chat/generation traffic at all (false on a
+    /// decision-only type like `typesafe`, which has no chat endpoint).
+    pub fn serves_traffic(&self) -> bool {
+        self.models
+            .iter()
+            .any(|m| !self.capabilities.overlaid(&m.capabilities).decision_only())
+    }
+
+    /// The formats a user-added model on this type may choose between, starting
+    /// with the type's default wire, or empty when every model on this type
+    /// takes the same primary wire.
+    pub fn selectable_wires(&self) -> Vec<Wire> {
+        let mut distinct = vec![self.wire];
+        for candidate in [
+            Wire::AnthropicMessages,
+            Wire::OpenaiResponses,
+            Wire::OpenaiChatCompletions,
+        ] {
+            if !distinct.contains(&candidate)
+                && self
+                    .models
+                    .iter()
+                    .any(|m| m.wire.unwrap_or(self.wire) == candidate)
+            {
+                distinct.push(candidate);
+            }
+        }
+        if distinct.len() > 1 {
+            distinct
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The other formats this host also serves a model on when its primary wire
+    /// is `wire` (`other_wires`, excluding `wire`).
+    pub fn other_wires_for(&self, wire: Wire) -> Vec<OtherWire> {
+        self.other_wires
+            .iter()
+            .filter(|other| other.wire() != wire)
+            .cloned()
+            .collect()
+    }
+
+    /// Host-level capabilities inherited by a user-added model on `ty` served
+    /// over `wire`.
+    pub fn host_capabilities(&self, ty: ProviderType, wire: Wire) -> Capabilities {
+        let mut caps = self.capabilities.clone();
+        match (ty, wire) {
+            (ProviderType::OpenCodeGo, Wire::AnthropicMessages) => {
+                caps.verifies_thinking_signatures = Some(false);
+            }
+            (ProviderType::AzureFoundry, Wire::OpenaiResponses) => {
+                caps.supports_hosted_search = Some(false);
+            }
+            _ => {}
+        }
+        caps
+    }
+
+    /// Capabilities inherited by a user-added model `id` on `ty` over `wire`:
+    /// any shared per-model capability facts in `providers.json` (`models[id]`),
+    /// overlaid with the host's defaults.
+    pub fn added_model_capabilities(&self, ty: ProviderType, id: &str, wire: Wire) -> Capabilities {
+        let shared = catalog()
+            .models
+            .get(id)
+            .map(|s| s.capabilities.clone())
+            .unwrap_or_default();
+        shared.overlaid(&self.host_capabilities(ty, wire))
+    }
+
     /// The catalog id this type sends upstream as `upstream_id`, if any: how an
     /// untyped provider's hand-renamed entry (`bedrock-claude-opus-5` with
     /// `upstream_id: us.anthropic.claude-opus-5`) is recognised.
@@ -309,7 +394,9 @@ impl TypeSpec {
                 .context_1m
                 .or_else(|| shared.and_then(|s| s.context_1m))
                 .unwrap_or(false),
-            capabilities: base.overlaid(&own.capabilities),
+            capabilities: base
+                .overlaid(&self.capabilities)
+                .overlaid(&own.capabilities),
             price: own.price.clone(),
         })
     }
@@ -1772,6 +1859,29 @@ mod tests {
             }
         }
         for (ty, spec) in raw["types"].as_object().unwrap() {
+            for key in spec.as_object().unwrap().keys() {
+                assert!(
+                    [
+                        "wire",
+                        "other_wires",
+                        "transport",
+                        "base_url",
+                        "strip_path_prefix",
+                        "refused_betas",
+                        "bearer_auth",
+                        "allow_client_credential",
+                        "billing",
+                        "price_list",
+                        "optional",
+                        "endpoint",
+                        "custom_upstream_ids",
+                        "models",
+                    ]
+                    .contains(&key.as_str())
+                        || capability(key),
+                    "types.{ty}.{key} is read by nothing"
+                );
+            }
             for model in spec["models"].as_array().unwrap() {
                 for key in model.as_object().unwrap().keys() {
                     assert!(
@@ -1868,6 +1978,82 @@ mod tests {
             for id in ty.spec().model_ids() {
                 assert!(seen.insert(id), "{ty} lists {id} twice");
             }
+        }
+    }
+
+    #[test]
+    fn host_capabilities_and_selectable_wires_cover_added_models() {
+        let gemini = ProviderType::Gemini.spec();
+        assert_eq!(
+            gemini
+                .host_capabilities(ProviderType::Gemini, Wire::OpenaiChatCompletions)
+                .supports_mid_conversation_system,
+            Some(false)
+        );
+        let bedrock = ProviderType::Bedrock.spec();
+        assert_eq!(
+            bedrock
+                .host_capabilities(ProviderType::Bedrock, Wire::AnthropicMessages)
+                .supports_hosted_search,
+            Some(false)
+        );
+        for ty in [
+            ProviderType::Fireworks,
+            ProviderType::Moonshot,
+            ProviderType::DeepSeek,
+            ProviderType::Zai,
+            ProviderType::Meta,
+        ] {
+            let caps = ty.spec().host_capabilities(ty, ty.spec().wire);
+            assert_eq!(caps.verifies_thinking_signatures, Some(false), "{ty}");
+        }
+        assert_eq!(
+            ProviderType::Meta
+                .spec()
+                .host_capabilities(ProviderType::Meta, Wire::OpenaiResponses)
+                .supports_web_search_max_uses,
+            Some(false)
+        );
+        let go = ProviderType::OpenCodeGo.spec();
+        assert_eq!(
+            go.host_capabilities(ProviderType::OpenCodeGo, Wire::AnthropicMessages)
+                .verifies_thinking_signatures,
+            Some(false)
+        );
+        assert_eq!(
+            go.host_capabilities(ProviderType::OpenCodeGo, Wire::OpenaiResponses)
+                .supports_hosted_search,
+            Some(false)
+        );
+        let azure = ProviderType::AzureFoundry.spec();
+        assert_eq!(
+            azure
+                .host_capabilities(ProviderType::AzureFoundry, Wire::OpenaiResponses)
+                .supports_hosted_search,
+            Some(false)
+        );
+        assert_eq!(
+            azure
+                .host_capabilities(ProviderType::AzureFoundry, Wire::AnthropicMessages)
+                .supports_hosted_search,
+            None
+        );
+
+        assert!(!ProviderType::Typesafe.spec().serves_traffic());
+        assert!(ProviderType::AnthropicPlatform.spec().serves_traffic());
+        assert!(ProviderType::AnthropicPlatform
+            .spec()
+            .selectable_wires()
+            .is_empty());
+        assert!(ProviderType::Gemini.spec().selectable_wires().is_empty());
+        for ty in [
+            ProviderType::Bedrock,
+            ProviderType::AzureFoundry,
+            ProviderType::OpenCodeGo,
+        ] {
+            let wires = ty.spec().selectable_wires();
+            assert_eq!(wires[0], ty.spec().wire, "{ty}");
+            assert_eq!(wires.len(), 3, "{ty}");
         }
     }
 }

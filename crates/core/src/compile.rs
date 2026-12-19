@@ -733,15 +733,166 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
         (Some(_), Some(_)) => return Err(bad("endpoint", "must be a string")),
     };
 
-    // Each entry is a catalog id, or -- on a type whose upstream names are the
-    // customer's -- `{id, upstream_id}` saying what this account calls it.
+    // Each entry is a catalog id, `{id, upstream_id}` on a type whose upstream
+    // names are the customer's, or a user-added model carrying its own `rates`.
     let mut models: Vec<CatalogModel> = Vec::new();
+    let mut model_documents: Vec<Value> = Vec::new();
     let entries = match provider.get("models") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(models)) => models.clone(),
         Some(_) => return Err(bad("models", "must be a list of catalog model ids")),
     };
+    const ADDED_MODEL_FIELDS: [&str; 5] = ["id", "upstream_id", "wire", "context_1m", "rates"];
     for entry in &entries {
+        if let Value::Object(fields) = entry {
+            let is_catalog_ref = fields.keys().all(|k| k == "id" || k == "upstream_id");
+            if !is_catalog_ref {
+                if !spec.serves_traffic() {
+                    return Err(bad(
+                        "models",
+                        &format!(
+                            "a `{provider_type}` provider answers decision calls only and cannot \
+                             serve added models"
+                        ),
+                    ));
+                }
+                for field in fields.keys() {
+                    if !ADDED_MODEL_FIELDS.contains(&field.as_str()) {
+                        return Err(bad(
+                            "models",
+                            &format!(
+                                "`{field}` is not a field an added model takes; it takes {}",
+                                ADDED_MODEL_FIELDS.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                let name = |field: &str| -> Result<Option<String>, CompileError> {
+                    match fields.get(field) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(raw)) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || trimmed.chars().any(char::is_whitespace)
+                                || (field == "id" && trimmed.contains('*'))
+                            {
+                                Err(bad(
+                                    "models",
+                                    &format!(
+                                        "a model's `{field}` must be an exact name with no spaces"
+                                    ),
+                                ))
+                            } else {
+                                Ok(Some(trimmed.to_string()))
+                            }
+                        }
+                        Some(_) => Err(bad(
+                            "models",
+                            &format!("a model's `{field}` must be a name with no spaces"),
+                        )),
+                    }
+                };
+                let Some(model) = name("id")? else {
+                    return Err(bad("models", "every model needs an `id`"));
+                };
+                if models.iter().any(|m| m.id == model) {
+                    return Err(CompileError::DuplicateModel {
+                        provider: id,
+                        model,
+                    });
+                }
+                let upstream_id = name("upstream_id")?.unwrap_or_else(|| model.clone());
+                let rates = match fields.get("rates") {
+                    None | Some(Value::Null) => {
+                        return Err(bad(
+                            "models",
+                            &format!(
+                                "`{model}` needs `rates` (per-million-token `input` and `output` \
+                                 in USD)"
+                            ),
+                        ))
+                    }
+                    Some(raw) => parse_rates(raw).map_err(|problem| {
+                        bad("models", &format!("`{model}`'s `rates` {problem}"))
+                    })?,
+                };
+                let selectable = spec.selectable_wires();
+                let chosen_wire = match fields.get("wire") {
+                    None | Some(Value::Null) => spec.wire,
+                    Some(_) if selectable.is_empty() => {
+                        return Err(bad(
+                            "models",
+                            &format!(
+                                "a `{provider_type}` provider fixes each model's wire to `{}`; \
+                                 omit `wire`",
+                                spec.wire
+                            ),
+                        ))
+                    }
+                    Some(raw) => {
+                        let allowed = selectable
+                            .iter()
+                            .map(|w| w.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let parsed: crate::config::Wire = serde_json::from_value(raw.clone())
+                            .map_err(|_| {
+                                bad(
+                                    "models",
+                                    &format!("`{model}`'s `wire` must be one of {allowed}"),
+                                )
+                            })?;
+                        if !selectable.contains(&parsed) {
+                            return Err(bad(
+                                "models",
+                                &format!("`{model}`'s `wire` must be one of {allowed}"),
+                            ));
+                        }
+                        parsed
+                    }
+                };
+                let context_1m = match fields.get("context_1m") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(flag)) => *flag,
+                    Some(_) => {
+                        return Err(bad(
+                            "models",
+                            &format!("`{model}`'s `context_1m` must be true or false"),
+                        ))
+                    }
+                };
+                let (base_url, other_wires) = if provider_type == ProviderType::AzureFoundry
+                    && chosen_wire == crate::config::Wire::AnthropicMessages
+                {
+                    (
+                        endpoint.as_ref().map(|ep| format!("{ep}/anthropic")),
+                        Vec::new(),
+                    )
+                } else if selectable.is_empty() {
+                    (None, spec.other_wires_for(chosen_wire))
+                } else {
+                    (None, Vec::new())
+                };
+                let added = CatalogModel {
+                    id: model.clone(),
+                    upstream_id,
+                    wire: (chosen_wire != spec.wire).then_some(chosen_wire),
+                    other_wires,
+                    base_url,
+                    context_1m,
+                    capabilities: spec.added_model_capabilities(provider_type, &model, chosen_wire),
+                    price: None,
+                };
+                let mut doc = model_document(&added);
+                if let Value::Object(map) = &mut doc {
+                    map.insert("rates".into(), rates);
+                }
+                models.push(added);
+                model_documents.push(doc);
+                continue;
+            }
+        }
+
         let (model, upstream_id) = match entry {
             Value::String(model) => (model.clone(), None),
             Value::Object(fields) => {
@@ -753,7 +904,8 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
                     _ => {
                         return Err(bad(
                             "models",
-                            "entries are a catalog model id, or `{id, upstream_id}`",
+                            "entries are a catalog model id, `{id, upstream_id}`, or an added \
+                             model with `rates`",
                         ))
                     }
                 }
@@ -820,6 +972,7 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
                 .base_url
                 .map(|url| url.replace("{endpoint}", endpoint));
         }
+        model_documents.push(model_document(&found));
         models.push(found);
     }
 
@@ -874,10 +1027,7 @@ fn expand(provider: &Map<String, Value>, typed: usize) -> Result<Expanded, Compi
         out.insert("billing".into(), json!(spec.billing.as_str()));
     }
     out.insert("price_list".into(), json!(spec.price_list));
-    out.insert(
-        "models".into(),
-        Value::Array(models.iter().map(model_document).collect()),
-    );
+    out.insert("models".into(), Value::Array(model_documents));
 
     Ok(Expanded {
         id,
@@ -1358,10 +1508,12 @@ fn alias_table(
     let mut servers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     for (position, provider) in providers.iter().enumerate() {
         // A decision model gets no alias: nothing a client sends can reach it.
+        // Nor can an id containing `/`, which `Registry` refuses as an alias
+        // because it could shadow a `<provider>/<model>` id.
         for model in provider
             .models
             .iter()
-            .filter(|model| !model.capabilities.decision_only())
+            .filter(|model| !model.capabilities.decision_only() && !model.id.contains('/'))
         {
             let entry = servers.entry(model.id.as_str()).or_default();
             if entry.is_empty() {
@@ -2597,5 +2749,206 @@ providers:
             claude.base_url,
             "https://generativelanguage.googleapis.com/v1beta/openai"
         );
+    }
+
+    #[test]
+    fn an_added_model_on_a_catalog_provider_inherits_its_host_generates_an_alias_and_ranks() {
+        let out = compiled(&format!(
+            "providers:
+  - id: gemini
+    type: gemini
+    credential: {KEY}
+    models:
+      - gemini-4-carbon
+      - id: gemini-4.5-preview
+        rates: {{input: 1.5, output: 12.0}}
+        context_1m: true
+  - id: bedrock
+    type: bedrock
+    region: us-east-1
+    credential: {BEARER}
+    models:
+      - id: open-preview
+        upstream_id: global.vendor.open-preview-v1:0
+        wire: openai_responses
+        rates: {{input: 0.4, output: 1.6}}
+  - id: azure
+    type: azure-foundry
+    endpoint: https://acme.services.ai.azure.com
+    credential: {KEY}
+    models:
+      - id: claude-sonnet-preview
+        upstream_id: sonnet-preview-deploy
+        wire: anthropic_messages
+        rates: {{input: 3.0, output: 15.0}}
+  - id: together
+    type: together
+    credential: {KEY}
+    models:
+      - id: zai-org/GLM-5.9
+        rates: {{input: 0.8, output: 3.2}}
+routing:
+  model_id: auto
+  default: [gemini/gemini-4.5-preview, bedrock/open-preview, azure/claude-sonnet-preview]
+  rules: []
+"
+        ));
+
+        let r = registry(&out);
+        let config = Config::from_json(out.document.clone()).unwrap();
+        config.check_prices(&r).expect("added models are priced");
+
+        // Gemini added model gets native Gemini wire + host mid-conversation system default + bare alias.
+        let agy = r
+            .resolve(
+                "gemini-4.5-preview",
+                crate::config::Wire::GeminiGenerateContent,
+            )
+            .expect("bare alias resolves for added model");
+        assert_eq!(agy.gateway_model, "gemini/gemini-4.5-preview");
+        assert_eq!(agy.wire, crate::config::Wire::GeminiGenerateContent);
+        assert_eq!(agy.translate, None);
+        assert_eq!(
+            agy.capabilities.supports_mid_conversation_system,
+            Some(false)
+        );
+        assert_eq!(agy.rates().map(|p| p.output), Some(12.0));
+
+        // Bedrock added Responses model does not use InvokeModel and inherits supports_hosted_search: false.
+        let br = r
+            .resolve("bedrock/open-preview", crate::config::Wire::OpenaiResponses)
+            .unwrap();
+        assert!(!br.invokes_bedrock());
+        assert_eq!(br.upstream_model, "global.vendor.open-preview-v1:0");
+        assert_eq!(br.capabilities.supports_hosted_search, Some(false));
+
+        // Azure added Claude model routes to {endpoint}/anthropic.
+        let az = r
+            .resolve(
+                "azure/claude-sonnet-preview",
+                crate::config::Wire::AnthropicMessages,
+            )
+            .unwrap();
+        assert_eq!(az.base_url, "https://acme.services.ai.azure.com/anthropic");
+        assert_eq!(az.upstream_model, "sonnet-preview-deploy");
+
+        // An added model whose id itself contains `/` is served under `<provider>/<id>` without generating an invalid bare alias.
+        let tg = r
+            .resolve(
+                "together/zai-org/GLM-5.9",
+                crate::config::Wire::OpenaiChatCompletions,
+            )
+            .unwrap();
+        assert_eq!(tg.upstream_model, "zai-org/GLM-5.9");
+        assert!(out.aliases.iter().all(|a| !a.id.contains('/')));
+
+        // Rank prices written from snapshot rates.
+        assert_eq!(
+            out.document["routing"]["rank_prices"]["gemini/gemini-4.5-preview"],
+            json!(12.0)
+        );
+    }
+
+    #[test]
+    fn an_added_model_keeps_compiling_if_a_later_release_adds_its_id_to_the_catalog() {
+        let out = compiled(&format!(
+            "providers:
+  - id: anthropic
+    type: anthropic-platform
+    credential: {KEY}
+    models:
+      - id: claude-opus-5
+        rates: {{input: 9.0, output: 45.0}}
+"
+        ));
+        let r = registry(&out);
+        let opus = r
+            .resolve("claude-opus-5", crate::config::Wire::AnthropicMessages)
+            .unwrap();
+        assert_eq!(opus.rates().map(|p| p.output), Some(45.0));
+    }
+
+    #[test]
+    fn an_added_model_on_a_catalog_provider_validates_its_fields_and_host() {
+        let missing_rates = refused(&format!(
+            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [{{id: claude-next, context_1m: true}}]\n"
+        ));
+        assert!(
+            missing_rates.to_string().contains("rates"),
+            "{missing_rates}"
+        );
+
+        let fixed_wire = refused(&format!(
+            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [{{id: claude-next, wire: openai_responses, rates: {{input: 1, output: 5}}}}]\n"
+        ));
+        assert!(fixed_wire.to_string().contains("wire"), "{fixed_wire}");
+
+        let decision_only = refused(&format!(
+            "providers:\n  - type: typesafe\n    credential: {KEY}\n    models: [{{id: jev-2, rates: {{input: 0.1, output: 0.1}}}}]\n"
+        ));
+        assert!(
+            decision_only.to_string().contains("typesafe"),
+            "{decision_only}"
+        );
+
+        let capability = refused(&format!(
+            "providers:\n  - type: anthropic-platform\n    credential: {KEY}\n    models: [{{id: claude-next, supports_effort: false, rates: {{input: 1, output: 5}}}}]\n"
+        ));
+        assert!(
+            capability.to_string().contains("supports_effort"),
+            "{capability}"
+        );
+    }
+
+    #[test]
+    fn an_added_model_inherits_shared_model_capabilities_before_host_defaults() {
+        let out = compiled(&format!(
+            "providers:
+  - id: bedrock
+    type: bedrock
+    region: us-east-1
+    credential: {BEARER}
+    models:
+      - id: gpt-6.2-sol
+        upstream_id: global.openai.gpt-6-2-sol-v1:0
+        wire: openai_responses
+        rates: {{input: 2.0, output: 10.0, cache_read: 0.1}}
+  - id: azure
+    type: azure-foundry
+    endpoint: https://acme.services.ai.azure.com
+    credential: {KEY}
+    models:
+      - id: glm-5.3
+        upstream_id: glm-53-deploy
+        rates: {{input: 1.4, output: 4.4, cache_read: 0.26}}
+"
+        ));
+        let r = registry(&out);
+
+        let sol = r
+            .resolve("bedrock/gpt-6.2-sol", crate::config::Wire::OpenaiResponses)
+            .unwrap();
+        assert_eq!(
+            sol.capabilities.reasoning_effort_levels,
+            Some(vec![
+                crate::translate::Effort::Low,
+                crate::translate::Effort::Medium,
+                crate::translate::Effort::High,
+                crate::translate::Effort::XHigh,
+                crate::translate::Effort::Max,
+            ])
+        );
+        assert_eq!(sol.capabilities.supports_hosted_search, Some(false));
+        assert!(
+            !out.document["providers"][0]["models"][0]["context_1m"]
+                .as_bool()
+                .unwrap_or(false),
+            "1M context remains controlled by the added model's own field"
+        );
+
+        let glm = r
+            .resolve("azure/glm-5.3", crate::config::Wire::OpenaiChatCompletions)
+            .unwrap();
+        assert_eq!(glm.capabilities.supports_vision, Some(false));
     }
 }

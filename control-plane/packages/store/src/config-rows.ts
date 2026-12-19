@@ -17,6 +17,7 @@
 import { readRuleMatches, readSignals } from './config-signals'
 import {
   DEFAULT_CLASSIFIER,
+  type AddedModelInput,
   type AliasRow,
   type BareAliasFallback,
   type ClassifierRow,
@@ -243,6 +244,10 @@ export interface ProviderInputRow {
   models: string[]
   /** Model id -> this account's name for it, where the type allows one. */
   upstreamIds: Record<string, string>
+  /** User-added models with pricing on a built-in catalog provider. */
+  addedModels?: AddedModelInput[]
+  /** Old added model id -> built-in catalog id to rewrite draft references when switching to built-in. */
+  renamedModels?: Record<string, string>
   /** A custom provider's alone (docs/internal/custom-providers.md). */
   custom: CustomProviderInput | null
 }
@@ -313,8 +318,90 @@ function customColumns(input: ProviderInputRow): unknown[] {
   ]
 }
 
+function mergeModelsForWrite(input: ProviderInputRow): {
+  models: string[]
+  upstreamIds: Record<string, string>
+  customModels: Record<string, CustomModelInput>
+} {
+  if (input.custom) {
+    return {
+      models: input.models,
+      upstreamIds: input.upstreamIds,
+      customModels: input.custom.models,
+    }
+  }
+  const models = [...input.models]
+  const upstreamIds = { ...input.upstreamIds }
+  const customModels: Record<string, CustomModelInput> = {}
+  for (const added of input.addedModels ?? []) {
+    models.push(added.id)
+    if (added.upstreamId) upstreamIds[added.id] = added.upstreamId
+    customModels[added.id] = {
+      wires: added.wire ? [added.wire] : null,
+      context1m: added.context1m,
+      body: null,
+      rates: added.rates,
+    }
+  }
+  return { models, upstreamIds, customModels }
+}
+
+async function rewriteModelReferences(
+  tx: DB,
+  orgId: string,
+  oldProviderKey: string,
+  newProviderKey: string,
+  renamedModels: Record<string, string>,
+): Promise<void> {
+  for (const [oldId, newId] of Object.entries(renamedModels)) {
+    const fromRef = `${oldProviderKey}/${oldId}`
+    const toRef = `${newProviderKey}/${newId}`
+    if (fromRef === toRef) continue
+    await tx.run(
+      `DELETE FROM org_default_models
+        WHERE org_id = $1 AND model = $2
+          AND EXISTS (SELECT 1 FROM org_default_models WHERE org_id = $1 AND model = $3)`,
+      [orgId, fromRef, toRef],
+    )
+    await tx.run(`UPDATE org_default_models SET model = $3 WHERE org_id = $1 AND model = $2`, [orgId, fromRef, toRef])
+
+    await tx.run(
+      `DELETE FROM org_rule_models m
+        USING org_routing_rules r
+        WHERE m.rule_id = r.id AND r.org_id = $1 AND m.model = $2
+          AND EXISTS (SELECT 1 FROM org_rule_models x WHERE x.rule_id = m.rule_id AND x.model = $3)`,
+      [orgId, fromRef, toRef],
+    )
+    await tx.run(
+      `UPDATE org_rule_models m
+          SET model = $3
+         FROM org_routing_rules r
+        WHERE m.rule_id = r.id AND r.org_id = $1 AND m.model = $2`,
+      [orgId, fromRef, toRef],
+    )
+
+    await tx.run(
+      `DELETE FROM org_alias_options o
+        USING org_aliases a
+        WHERE o.alias_id = a.id AND a.org_id = $1 AND o.model = $2
+          AND EXISTS (SELECT 1 FROM org_alias_options x WHERE x.alias_id = o.alias_id AND x.model = $3)`,
+      [orgId, fromRef, toRef],
+    )
+    await tx.run(
+      `UPDATE org_alias_options o
+          SET model = $3
+         FROM org_aliases a
+        WHERE o.alias_id = a.id AND a.org_id = $1 AND o.model = $2`,
+      [orgId, fromRef, toRef],
+    )
+
+    await tx.run(`UPDATE org_classifier SET model = $3 WHERE org_id = $1 AND model = $2`, [orgId, fromRef, toRef])
+  }
+}
+
 export async function createProvider(db: DB, orgId: string, input: ProviderInputRow): Promise<string> {
   const id = newConfigId('prv')
+  const merged = mergeModelsForWrite(input)
   await db.tx(async (tx) => {
     const position = await nextPosition(tx, 'org_providers', 'org_id', orgId)
     await tx.run(
@@ -333,7 +420,7 @@ export async function createProvider(db: DB, orgId: string, input: ProviderInput
         ...customColumns(input),
       ],
     )
-    await writeModels(tx, id, input.models, input.upstreamIds, input.custom?.models)
+    await writeModels(tx, id, merged.models, merged.upstreamIds, merged.customModels)
   })
   return id
 }
@@ -350,15 +437,23 @@ export async function updateProvider(
   providerId: string,
   input: ProviderInputRow,
 ): Promise<boolean> {
+  const merged = mergeModelsForWrite(input)
   return db.tx(async (tx) => {
-    const n = await tx.run(
+    const prior = await tx.get<{ providerKey: string }>(
+      `SELECT provider_key AS "providerKey" FROM org_providers WHERE org_id = $1 AND id = $2`,
+      [orgId, providerId],
+    )
+    if (!prior) return false
+    await tx.run(
       `UPDATE org_providers SET provider_key = $3, provider_type = $4, region = $5, endpoint = $6,
               base_url = $7, auth_header = $8, headers = $9, wires = $10, preset = $11
         WHERE org_id = $1 AND id = $2`,
       [orgId, providerId, input.providerKey, input.providerType, input.region, input.endpoint, ...customColumns(input)],
     )
-    if (n === 0) return false
-    await writeModels(tx, providerId, input.models, input.upstreamIds, input.custom?.models)
+    await writeModels(tx, providerId, merged.models, merged.upstreamIds, merged.customModels)
+    if (input.renamedModels && Object.keys(input.renamedModels).length > 0) {
+      await rewriteModelReferences(tx, orgId, prior.providerKey, input.providerKey, input.renamedModels)
+    }
     return true
   })
 }

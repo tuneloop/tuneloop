@@ -314,6 +314,12 @@ export interface ProviderType {
   decision_models: string[]
   /** The ones that serve no traffic: offered only as a decision classifier. */
   decision_only_models: string[]
+  /** Whether this type can serve user-added traffic models. */
+  allows_added_models?: boolean
+  /** When non-empty, the wire options an added model on this type may choose between. */
+  selectable_wires?: Wire[]
+  /** Catalog `id -> upstream_id` mapping for matching user-added models to built-in entries. */
+  model_upstreams?: Record<string, string>
 }
 
 export type BareAliasFallback = 'none' | 'same_billing' | 'any'
@@ -354,6 +360,15 @@ export interface Rates {
   cache_read?: number
   cache_write_5m?: number
   cache_write_1h?: number
+}
+
+/** One user-added model on a built-in catalog provider. */
+export interface AddedModelInput {
+  id: string
+  upstreamId: string | null
+  wire: Wire | null
+  context1m: boolean
+  rates: Rates
 }
 
 /** The forms that fill a custom provider in. */

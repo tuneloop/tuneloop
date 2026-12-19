@@ -1,12 +1,13 @@
 # Provider Types and Model Catalog
 
-Status (2026-12-11): built on 2026-09-22, the Rust core in PR #35 and the
+Status (2026-12-18): built on 2026-09-22, the Rust core in PR #35 and the
 control plane in PR #36 (design revised after review on PR #34). See
 [Implementation notes](#implementation-notes). Since then: more types ([More
 types](#more-types)); a customer's own gateway as the one type with no
 catalog (`custom`, #238 and #241, [custom-providers.md](custom-providers.md));
-and Gemini's native wire, `gemini_generate_content`, as an `other_wires` entry
-on the `gemini` type (#292, §2).
+Gemini's native wire, `gemini_generate_content`, as an `other_wires` entry
+on the `gemini` type (#292, §2); and user-added unlisted models with explicit
+`rates` on built-in providers ([Added models](#added-models)).
 
 Simplify how providers and models are configured in the gateway by introducing a curated catalog of provider types and their models. A user selecting a provider type gets a pre-configured set of transport, billing, price list, and other vendor-specific settings, plus a curated list of models with correct wires, capabilities and upstream ids. Only the credential and (for Bedrock) region remain user-configured.
 
@@ -553,6 +554,41 @@ customer's own, per-model upstream names, and Bedrock geographies -- are in
 [providers-together-gemini-bedrock-azure.md](providers-together-gemini-bedrock-azure.md).
 The decision-model type (`typesafe`) and the `decisions` /
 `serves_traffic` capabilities are in [classifier-models.md](classifier-models.md).
+
+## Added models
+
+An organization may also add a model a vendor launched before `providers.json`
+lists it, directly on any traffic-serving built-in provider (every catalog type
+except `typesafe`, which has no generation endpoint):
+
+- **Shape**: `{id, upstream_id?, wire?, context_1m?, rates}` inside `models:`.
+  `rates` (`input` and `output` in USD per million tokens, optional cache rates
+  completed by `parse_rates`; the provider form also requires `cache_read` up
+  front so cached turns are not charged at full input rates) is required so
+  every model on a built-in provider prices accurately for benchmark
+  quality-vs-cost curves, usage spend, spend caps, and auto-routing
+  `rank_prices`.
+- **Shared model facts and host defaults**: an added model starts from any
+  shared per-model capability declaration in `providers.json` (`models[id]`,
+  excluding `context_1m`, which stays the row's own boolean), then overlays the
+  host's defaults on `TypeSpec` (`gemini`'s mid-conversation `system`
+  behaviour, `bedrock`'s refusal of hosted search, non-Anthropic Messages hosts
+  not verifying Anthropic thinking signatures, `meta`'s search `max_uses`, and
+  Azure Responses' hosted search); any remaining model-specific capabilities
+  stay fail-open. Single-wire hosts fix `wire` and `other_wires`; multi-wire
+  catalog hosts (`bedrock`, `azure-foundry`, `opencode-go`) expose their
+  `selectable_wires` in the vocabulary (routing `anthropic_messages` on
+  `azure-foundry` to `{endpoint}/anthropic`).
+- **Aliases, billing basis, and graduation**: added models whose `id` contains
+  no `/` participate in generated bare aliases and `bare_alias_fallback` like
+  catalog models, and record cost under the provider's billing basis (`notional`
+  on subscriptions, `billed` on metered accounts). Because `compile` branches on
+  `rates` presence before looking up `TypeSpec::model`, a later release adding
+  the model to `providers.json` never breaks an existing draft; the control
+  plane matches added rows against `model_upstreams` (normalizing Bedrock
+  geography prefixes and falling back to `id`) so the organization can switch
+  the row to the built-in entry in one click, rewriting draft routing, alias,
+  and classifier references if the local `id` differed.
 
 ## Implementation notes
 

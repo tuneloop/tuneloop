@@ -1853,6 +1853,15 @@ impl Endpoint {
         }
     }
 
+    /// Snapshot rates written directly on the model, when this is an LLM
+    /// classification call (decision calls have their own rates in `decisions`).
+    pub fn rates(&self, resolved: &Resolved) -> Option<crate::pricing::ModelPrice> {
+        match self.protocol {
+            Protocol::OpenaiDecisions | Protocol::TypesafeDecisions => None,
+            _ => resolved.custom.rates,
+        }
+    }
+
     /// The request for one classification, signed where the provider signs.
     pub fn call(&self, question: &Question, context: &TurnContext, now_secs: u64) -> Call {
         let mut body = question.body_for(self, context);

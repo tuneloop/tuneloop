@@ -914,6 +914,22 @@ fn cost_and_limits(
             anthropic_limits_from(response_headers),
         );
     }
+    if let Some(rates) = &in_flight.rates {
+        let cost = tuneloop_core::pricing::cost_at_rates_for(
+            rates,
+            Tokens {
+                input: usage.input_tokens,
+                output: usage.output_tokens,
+                cache_read: usage.cache_read_tokens,
+                cache_creation_total: usage.cache_creation_tokens,
+                cache_creation_5m: usage.cache_creation_5m,
+                cache_creation_1h: usage.cache_creation_1h,
+            },
+            usage.source == UsageSource::Reported,
+            in_flight.credential_mode == "client" || in_flight.subscription,
+        );
+        return (cost, anthropic_limits_from(response_headers));
+    }
     // The reference the resolution carried, set at dispatch. Absent only on a
     // request that never reached an upstream, which has no usage to price.
     let Some((price_list, price_model)) = in_flight.price.clone() else {
@@ -2154,6 +2170,39 @@ mod tests {
         assert_eq!(
             priced.cost.table_version,
             tuneloop_core::pricing::SNAPSHOT_RATES
+        );
+    }
+
+    #[test]
+    fn an_added_model_on_a_catalog_provider_prices_from_its_rates_under_the_providers_basis() {
+        let json = br#"{"id":"msg_3","stop_reason":"end_turn","usage":{"input_tokens":1000000,"output_tokens":1000000}}"#;
+        let mut metered = captured(false, json);
+        metered.in_flight.price = Some(("anthropic".into(), "claude-unlisted".into()));
+        metered.in_flight.rates = Some(tuneloop_core::pricing::ModelPrice {
+            input: 3.0,
+            output: 15.0,
+            cache_write_5m: 3.75,
+            cache_write_1h: 6.0,
+            cache_read: 0.3,
+        });
+        let billed = build_record(&metered);
+        assert_eq!(billed.cost.usd, Some(18.0));
+        assert_eq!(
+            billed.cost.table_version,
+            tuneloop_core::pricing::SNAPSHOT_RATES
+        );
+        assert_eq!(
+            billed.cost.basis,
+            Some(tuneloop_core::pricing::CostBasis::Billed)
+        );
+
+        let mut sub = metered;
+        sub.in_flight.subscription = true;
+        let notional = build_record(&sub);
+        assert_eq!(notional.cost.usd, Some(18.0));
+        assert_eq!(
+            notional.cost.basis,
+            Some(tuneloop_core::pricing::CostBasis::Notional)
         );
     }
 

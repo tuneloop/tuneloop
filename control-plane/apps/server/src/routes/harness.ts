@@ -123,6 +123,12 @@ const VOCABULARY: Vocabulary = {
       models: ['claude-opus-5', 'claude-haiku-4-5'],
       decision_models: [],
       decision_only_models: [],
+      allows_added_models: true,
+      selectable_wires: ['anthropic_messages', 'openai_responses', 'openai_chat_completions'],
+      model_upstreams: {
+        'claude-opus-5': 'us.anthropic.claude-opus-5',
+        'claude-haiku-4-5': 'us.anthropic.claude-haiku-4-5',
+      },
     },
   ],
 }
