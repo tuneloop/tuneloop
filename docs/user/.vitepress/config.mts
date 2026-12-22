@@ -4,6 +4,11 @@ import { defineConfig } from 'vitepress'
 const rawBase = process.env.DOCS_BASE || '/docs/'
 const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`
 
+// Where the docs are published (tuneloop.io proxies /docs/ to GitHub Pages). Every page
+// declares this as its canonical URL, so search engines index tuneloop.io/docs/... rather
+// than the github.io copy or any other address that serves the same HTML.
+const siteUrl = 'https://tuneloop.io/docs/'
+
 export default defineConfig({
   lang: 'en-US',
   title: 'Tuneloop Docs',
@@ -28,7 +33,13 @@ export default defineConfig({
   },
 
   sitemap: {
-    hostname: 'https://tuneloop.io/docs/',
+    hostname: siteUrl,
+  },
+
+  transformPageData(pageData) {
+    const path = pageData.relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '')
+    pageData.frontmatter.head ??= []
+    pageData.frontmatter.head.push(['link', { rel: 'canonical', href: `${siteUrl}${path}` }])
   },
 
   head: [
