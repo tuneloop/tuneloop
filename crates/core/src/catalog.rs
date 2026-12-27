@@ -1822,12 +1822,10 @@ mod tests {
     /// quietly take that model's rate and still pass `every_catalog_model_is_priced`.
     #[test]
     fn every_entry_has_a_price_row_of_its_own() {
-        // Priced as `gpt-5` until it is given a row.
-        const BY_PREFIX: [&str; 1] = ["gpt-5.3-codex"];
         let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
         for ty in ProviderType::ALL {
             let spec = ty.spec();
-            for id in spec.model_ids().filter(|id| !BY_PREFIX.contains(id)) {
+            for id in spec.model_ids() {
                 let model = spec.model(id).unwrap();
                 let (list, key) = model.price.map_or((None, None), |p| (p.list, p.key));
                 let list = list.unwrap_or_else(|| spec.price_list.clone());
