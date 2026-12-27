@@ -91,12 +91,14 @@ const SUPPORTED_BETAS: &[BedrockBeta] = &[
     // the field without the beta ("Extra inputs are not permitted") and serves
     // it with, tested on Bedrock 2026-10-09; Haiku 4.5 on 2026-10-14, for a
     // client that forces the field on `tuneloop-auto` and so sends it to t1;
-    // Fable 5.2 on 2026-11-12.
+    // Fable 5.2 on 2026-11-12; Opus 5.6 and Sonnet 5.6 on 2026-12-27.
     BedrockBeta {
         name: crate::capability::THINKING_BINDING_BETA,
         models: &[
             "claude-opus-5",
+            "claude-opus-5-6",
             "claude-opus-5-5",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-haiku-5-5",
             "claude-fable-5-2",
@@ -414,7 +416,8 @@ mod tests {
 
     /// Tested on Bedrock directly: Opus 5, Fable 5.1, Fable 5.2 (2026-11-12:
     /// "thinking.adaptive.block_binding: Extra inputs are not permitted"
-    /// without, 200 with) and Haiku 4.5 refuse `thinking.block_binding`
+    /// without, 200 with), Opus 5.6 and Sonnet 5.6 (2026-12-27, the same
+    /// answers) and Haiku 4.5 refuse `thinking.block_binding`
     /// without this beta and serve it with. Haiku 4.5
     /// matters because a client that forces the field on `tuneloop-auto` sends
     /// it to t1 too (2026-10-14: "thinking.enabled.block_binding: Extra inputs
@@ -429,6 +432,8 @@ mod tests {
         );
         assert!(!betas_for(asked, "us.anthropic.claude-fable-5-1").is_empty());
         assert!(!betas_for(asked, "us.anthropic.claude-fable-5-2").is_empty());
+        assert!(!betas_for(asked, "us.anthropic.claude-opus-5-6").is_empty());
+        assert!(!betas_for(asked, "us.anthropic.claude-sonnet-5-6").is_empty());
         assert_eq!(
             betas_for(asked, HAIKU),
             vec![crate::capability::THINKING_BINDING_BETA]

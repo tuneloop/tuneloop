@@ -14,7 +14,13 @@ describe('the analysis model offered by default', () => {
     expect(defaultAnalysisModel(['gemini/gemini-4-neon', 'zai/glm-5.3-flash'])).toBe('gemini/gemini-4-neon')
   })
 
-  it('only the newest Sonnet and Luna: older ones are not offered', () => {
+  it('Sonnet 5.6 over 5.5, which stays for a configuration published before 5.6', () => {
+    expect(defaultAnalysisModel(['bedrock/claude-sonnet-5-5', 'bedrock/claude-sonnet-5-6'])).toBe(
+      'bedrock/claude-sonnet-5-6',
+    )
+  })
+
+  it('older Sonnets and Lunas are not offered', () => {
     expect(
       defaultAnalysisModel(['bedrock/claude-sonnet-5', 'bedrock/gpt-5.6-luna', 'bedrock/claude-sonnet-4-6']),
     ).toBeNull()

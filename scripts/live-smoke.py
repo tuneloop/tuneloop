@@ -75,6 +75,11 @@ def parse_upstream_ids(raw: str) -> dict[str, str]:
 # chosen to cover each wire and each model family the type serves at the
 # lowest cost that still exercises it; `--model` narrows to one.
 PROVIDERS = {
+    "openai": {
+        "env": ["OPENAI_API_KEY"],
+        "yaml": lambda: "  - id: openai\n    type: openai-platform\n    api_key_env: OPENAI_API_KEY\n",
+        "models": ["gpt-6.3-astra"],
+    },
     "together": {
         "env": ["TOGETHER_AI_KEY"],
         "yaml": lambda: "  - id: together\n    type: together\n    api_key_env: TOGETHER_AI_KEY\n",
@@ -117,6 +122,7 @@ PROVIDERS = {
         "env": ["GEMINI_API_KEY"],
         "yaml": lambda: "  - id: gemini\n    type: gemini\n    api_key_env: GEMINI_API_KEY\n",
         "models": [
+            "gemini-helium",
             "gemini-4-argon",
             "gemini-4-carbon",
             "gemini-4-hydrogen",
@@ -140,6 +146,8 @@ PROVIDERS = {
         "models": [
             "claude-haiku-4-5",
             "claude-fable-5-2",
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
             "gpt-5.5",
             "glm-5.3",
             "kimi-k3",
