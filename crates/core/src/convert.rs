@@ -516,7 +516,8 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(anthropic[0], "claude-opus-5");
-        assert_eq!(anthropic.len(), 14);
+        let catalog = ProviderType::AnthropicPlatform.spec().model_ids().count();
+        assert_eq!(anthropic.len(), catalog);
     }
 
     /// A list naming `bedrock-claude-opus-5` would name nothing once the

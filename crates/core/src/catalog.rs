@@ -1817,6 +1817,33 @@ mod tests {
         );
     }
 
+    /// Every entry is priced from a row of its own, not by prefix: an id that
+    /// extends another's (`claude-opus-5-6`, `claude-opus-5`) with no row would
+    /// quietly take that model's rate and still pass `every_catalog_model_is_priced`.
+    #[test]
+    fn every_entry_has_a_price_row_of_its_own() {
+        // Priced as `gpt-5` until it is given a row.
+        const BY_PREFIX: [&str; 1] = ["gpt-5.3-codex"];
+        let prices: Value = serde_json::from_str(include_str!("../data/models.json")).unwrap();
+        for ty in ProviderType::ALL {
+            let spec = ty.spec();
+            for id in spec.model_ids().filter(|id| !BY_PREFIX.contains(id)) {
+                let model = spec.model(id).unwrap();
+                let (list, key) = model.price.map_or((None, None), |p| (p.list, p.key));
+                let list = list.unwrap_or_else(|| spec.price_list.clone());
+                let key = key.unwrap_or_else(|| {
+                    crate::pricing::bedrock_model_name(&model.upstream_id)
+                        .filter(|_| ty == ProviderType::Bedrock)
+                        .unwrap_or(model.upstream_id)
+                });
+                assert!(
+                    prices[&list][&key].is_object(),
+                    "{ty}/{id}: no `{key}` row under `{list}`"
+                );
+            }
+        }
+    }
+
     /// `Capabilities` is flattened into each entry, and a flatten cannot deny
     /// unknown fields -- so a misspelled capability here would parse, declare
     /// nothing, and fail open. This walks the raw file instead. The known keys

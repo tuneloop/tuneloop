@@ -67,6 +67,7 @@ const TIER_2_PATTERNS: readonly RegExp[] = [
   /^claude-opus-/,
   /^gpt-6(\.\d+)?-astra$/,
   /^gpt-5\.5$/,
+  /^gemini-helium$/,
   /^gemini-4-argon$/,
   /^gemini-4-hydrogen$/,
   /^gemini-4-neon$/,
