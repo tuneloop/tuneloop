@@ -316,9 +316,11 @@ def main():
         ]
         failures += [
             not check(
-                "system became instructions",
-                body.get("instructions") == "You are Claude Code.",
-                str(body.get("instructions")),
+                "system leads the input as a developer item",
+                "instructions" not in body
+                and body["input"][0]
+                == {"role": "developer", "content": [{"type": "input_text", "text": "You are Claude Code."}]},
+                str(body["input"][0]),
             )
         ]
         failures += [not check("max_tokens became max_output_tokens", body.get("max_output_tokens") == 4096)]
@@ -344,7 +346,7 @@ def main():
         failures += [not check("tool call keeps its id", call["call_id"] == "toolu_prev")]
         out = next(i for i in items if i.get("type") == "function_call_output")
         failures += [not check("tool result carried across", out["output"] == "src/ Cargo.toml", repr(out["output"]))]
-        first = items[0]
+        first = items[1]
         failures += [
             not check(
                 "image re-spelled as a data URL",

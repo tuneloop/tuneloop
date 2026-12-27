@@ -703,7 +703,7 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
     };
 
     let mut dropped = Vec::new();
-    let instructions = system_text_parts(request).join("\n\n");
+    let system = system_text_parts(request).join("\n\n");
 
     let mut tools = Vec::new();
     if let Some(raw_tools) = request.get("tools").and_then(Value::as_array) {
@@ -736,6 +736,7 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
     }
 
     let mut input: Vec<Value> = Vec::new();
+    input.extend(crate::translate::system_item(&system));
     let mut pending_calls: VecDeque<(String, String)> = VecDeque::new();
 
     if let Some(contents) = request.get("contents").and_then(Value::as_array) {
@@ -871,9 +872,6 @@ pub fn gemini_to_responses(body: &[u8], upstream: &Upstream) -> Result<Translate
 
     let mut out = Map::new();
     out.insert("model".into(), json!(upstream.model));
-    if !instructions.is_empty() {
-        out.insert("instructions".into(), json!(instructions));
-    }
     out.insert("input".into(), Value::Array(input));
     out.insert("store".into(), json!(false));
     out.insert("stream".into(), json!(true));
@@ -2047,6 +2045,23 @@ mod tests {
             normalized["properties"]["steps"]["items"]["properties"]["title"]["examples"],
             json!(["Run unit tests"])
         );
+    }
+
+    #[test]
+    fn a_system_instruction_leads_the_responses_input_as_a_developer_item() {
+        let req = json!({
+            "systemInstruction": {"parts": [{"text": "one"}, {"text": "two"}]},
+            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+        });
+        let up = Upstream::new("openai", "gpt-6.2-sol");
+        let translated = gemini_to_responses(&serde_json::to_vec(&req).unwrap(), &up).unwrap();
+        let out: Value = serde_json::from_slice(&translated.body).unwrap();
+        assert!(out.get("instructions").is_none());
+        assert_eq!(
+            out["input"][0],
+            json!({"role": "developer", "content": [{"type": "input_text", "text": "one\n\ntwo"}]})
+        );
+        assert_eq!(out["input"][1]["role"], "user");
     }
 
     #[test]

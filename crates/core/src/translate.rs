@@ -3603,15 +3603,21 @@ mod tests {
     }
 
     #[test]
-    fn a_system_prompt_becomes_instructions() {
+    fn a_system_prompt_leads_the_input_as_a_developer_item() {
         let out = to_responses(
             r#"{"system":"be terse","max_tokens":100,
                 "messages":[{"role":"user","content":"hi"}]}"#,
         );
-        assert_eq!(out["instructions"], "be terse");
+        // OpenAI never caches `instructions` from GPT-6.2 on.
+        assert!(out.get("instructions").is_none());
+        assert_eq!(
+            out["input"],
+            json!([
+                {"role": "developer", "content": [{"type": "input_text", "text": "be terse"}]},
+                {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            ])
+        );
         assert_eq!(out["max_output_tokens"], 100);
-        assert_eq!(out["input"][0]["content"][0]["type"], "input_text");
-        assert_eq!(out["input"][0]["content"][0]["text"], "hi");
     }
 
     #[test]
@@ -3620,7 +3626,7 @@ mod tests {
             r#"{"system":[{"type":"text","text":"one"},{"type":"text","text":"two"}],
                 "messages":[]}"#,
         );
-        assert_eq!(out["instructions"], "one\n\ntwo");
+        assert_eq!(out["input"][0]["content"][0]["text"], "one\n\ntwo");
     }
 
     #[test]
@@ -7467,6 +7473,19 @@ mod tests {
 // The other direction: Anthropic Messages in, OpenAI Responses out.
 // ---------------------------------------------------------------------------
 
+/// The client's system prompt as the `developer` item that leads a Responses
+/// `input`, or `None` when there is none.
+///
+/// Not `instructions`: from GPT-6.2 on, OpenAI places that after `input` and
+/// bills it uncached on every request, which for a coding agent is its whole
+/// prompt every turn. Codex sends its own prompt as `developer` items too, and
+/// every Responses host measured follows and caches one as it does
+/// `instructions` (2026-12-27).
+pub(crate) fn system_item(text: &str) -> Option<Value> {
+    (!text.is_empty())
+        .then(|| json!({"role": "developer", "content": [{"type": "input_text", "text": text}]}))
+}
+
 /// Convert an Anthropic Messages request into a Responses one.
 ///
 /// The mirror of `responses_to_anthropic`, and structurally its inverse:
@@ -7497,9 +7516,9 @@ pub fn anthropic_to_responses(
     let mut dropped = Vec::new();
     let mut input: Vec<Value> = Vec::new();
 
-    // Anthropic's system is a string or an array of text blocks; Responses
-    // takes one string, so blocks are joined rather than lost.
-    let instructions = match request.get("system") {
+    // Anthropic's system is a string or an array of text blocks: joined into
+    // one item rather than lost.
+    let system = match request.get("system") {
         Some(Value::String(text)) => text.clone(),
         Some(Value::Array(blocks)) => blocks
             .iter()
@@ -7508,6 +7527,7 @@ pub fn anthropic_to_responses(
             .join("\n\n"),
         _ => String::new(),
     };
+    input.extend(system_item(&system));
 
     // Claude Code's search is the Responses API's own client-executed
     // `tool_search`: declared as one, each call to it a `tool_search_call`,
@@ -7668,9 +7688,6 @@ pub fn anthropic_to_responses(
 
     let mut out = Map::new();
     out.insert("model".into(), json!(upstream.model));
-    if !instructions.is_empty() {
-        out.insert("instructions".into(), json!(instructions));
-    }
     out.insert("input".into(), Value::Array(input));
 
     let mut searches_web = false;
