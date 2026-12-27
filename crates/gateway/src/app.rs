@@ -8884,8 +8884,14 @@ providers:
             .filter_map(|item| item["role"].as_str())
             .collect();
         assert!(!roles.contains(&"system"), "{upstream}");
-        assert!(!roles.contains(&"developer"), "{upstream}");
-        assert_eq!(upstream["instructions"], "be terse");
+        // The client's own system prompt leads; the mid-conversation one is a user turn.
+        assert_eq!(
+            roles.iter().filter(|r| **r == "developer").count(),
+            1,
+            "{upstream}"
+        );
+        assert_eq!(upstream["input"][0]["role"], "developer");
+        assert_eq!(upstream["input"][0]["content"][0]["text"], "be terse");
         assert_eq!(recorded.in_flight.remedies_applied, ["system_as_user_turn"]);
         server.abort();
     }
