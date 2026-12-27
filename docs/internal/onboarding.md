@@ -337,7 +337,7 @@ When the user connects providers in Step 3, `miningModels(db, orgId)` returns al
 
 1. **`miningModel` (prep, simulator, environment, grader):**
    - Rank connected servable models using a small preference tier list in `control-plane/apps/server/src/web/src/lib/onboarding-models.ts`:
-     - **Tier 1 (Strong mid-tier workhorses — best cost/quality balance for prep, simulator & grading):** `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-5.6-sol`, `gemini-4-carbon`, `gemini-3.1-pro-preview`, `deepseek-v4-pro`, `qwen3.8-max`, `kimi-k3.1-pro`, `glm-5.3`.
+     - **Tier 1 (Strong mid-tier workhorses — best cost/quality balance for prep, simulator & grading):** `claude-sonnet-5-6`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-sonnet-4-5`, `gpt-6.2-sol`, `gpt-6.1-sol`, `gpt-6-sol`, `gpt-5.6-sol`, `gemini-4-carbon`, `gemini-3.1-pro-preview`, `deepseek-v4-pro`, `qwen3.8-max`, `kimi-k3.1-pro`, `glm-5.3`.
      - **Tier 2 (Frontier heavyweights — great quality, higher cost, used if no Tier 1 model is enabled):** `claude-opus-*`, `claude-fable-*`, `gpt-6*-astra`, `gemini-4-argon`, `muse-wonder-*`.
      - **Tier 3 (Fast/lightweight models — fallback only when nothing in Tier 1–2 is available):** `*-flash*`, `*-lite*`, `*-mini*`, `*-luna*`, `claude-haiku-*`.
    - Match by canonical model suffix (so `openrouter/anthropic/claude-sonnet-5` or `bedrock/claude-sonnet-5` matches `claude-sonnet-5`). If none match known patterns (e.g. a custom local model), fall back to the baseline model or first candidate model. Within a tier, a newer version of a model family ranks first (`compareVersionDesc`, #282).

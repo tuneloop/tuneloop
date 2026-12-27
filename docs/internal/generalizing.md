@@ -289,7 +289,7 @@ Paths are under `control-plane/`; `web/` is `apps/server/src/web/`.
 | What | Where | Kind | Impact | General version |
 |---|---|---|---|---|
 | Onboarding picks the "workhorse" and small models by regex over our providers' model names, falls back to two fixed ids, and treats one model as text-only by name. | `web/src/lib/onboarding-gateway.ts` | env | quality: stale as catalogs change | Roles and modalities from the catalog |
-| The analysis model is offered from a fixed ranking of five ids. | `packages/store/src/analysis-setup.ts` `DEFAULT_ANALYSIS_MODELS` | env | cosmetic (the admin picks) | Rank from the catalog |
+| The analysis model is offered from a fixed ranking of six ids. | `packages/store/src/analysis-setup.ts` `DEFAULT_ANALYSIS_MODELS` | env | cosmetic (the admin picks) | Rank from the catalog |
 | The header names the repo. | `web/src/App.tsx` | env | cosmetic | Product name from configuration |
 
 ## Scripts and docs

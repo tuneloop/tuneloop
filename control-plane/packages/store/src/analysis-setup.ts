@@ -34,6 +34,7 @@ export const BACKFILL_DAYS = 30
  * provider (what follows `provider/`). A trailing `*` takes any variant.
  */
 export const DEFAULT_ANALYSIS_MODELS = [
+  'claude-sonnet-5-6',
   'claude-sonnet-5-5',
   'gpt-6-luna',
   'deepseek-v4.1*',
