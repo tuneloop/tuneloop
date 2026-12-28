@@ -1394,7 +1394,7 @@ pub fn now_ms() -> u64 {
 /// transcoder bug diagnosable after the fact; re-deriving the SSE is cheap and
 /// deterministic, so nothing is lost by not storing it twice.
 fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
-    use tuneloop_core::eventstream::{anthropic_event_from, sse_frame, EventStreamDecoder};
+    use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
 
     let mut decoder = EventStreamDecoder::new();
     decoder.push(&captured.response_body);
@@ -1402,11 +1402,9 @@ fn build_from_event_stream(captured: &Captured, shape: Shape) -> CaptureRecord {
     let mut sse = Vec::new();
     let mut events = 0u32;
     while let Some(Ok(message)) = decoder.next_message() {
-        if let Some(event) = anthropic_event_from(&message.payload) {
-            if let Some(frame) = sse_frame(&event) {
-                sse.extend_from_slice(&frame);
-                events += 1;
-            }
+        if let Some(frame) = transcode(&message) {
+            sse.extend_from_slice(&frame);
+            events += 1;
         }
     }
 

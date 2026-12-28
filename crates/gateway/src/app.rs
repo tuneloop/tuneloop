@@ -7160,6 +7160,140 @@ providers:
         assert_eq!(recorded.stream_failure_status, Some(503));
     }
 
+    /// One AWS event-stream frame, as Bedrock lays it out.
+    fn event_stream_frame(headers: &[(&str, &str)], payload: &str) -> Vec<u8> {
+        let mut block = Vec::new();
+        for (name, value) in headers {
+            block.push(name.len() as u8);
+            block.extend_from_slice(name.as_bytes());
+            block.push(7); // a string
+            block.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            block.extend_from_slice(value.as_bytes());
+        }
+        let mut out = ((16 + block.len() + payload.len()) as u32)
+            .to_be_bytes()
+            .to_vec();
+        out.extend_from_slice(&(block.len() as u32).to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(&out).to_be_bytes());
+        out.extend_from_slice(&block);
+        out.extend_from_slice(payload.as_bytes());
+        out.extend_from_slice(&crc32fast::hash(&out).to_be_bytes());
+        out
+    }
+
+    /// Bedrock failing after its 200: an exception frame partway through the
+    /// thinking, and then the end of the body. Codex is told `response.failed`,
+    /// which it retries; a Messages client is told `error`; and the record says
+    /// the stream failed either way.
+    #[tokio::test]
+    async fn a_bedrock_exception_mid_stream_reaches_the_client_as_an_error() {
+        use tower::ServiceExt;
+
+        let chunk = [(":event-type", "chunk"), (":message-type", "event")];
+        let mut upstream = Vec::new();
+        for event in [
+            r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":3,"output_tokens":3}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+        ] {
+            upstream.extend(event_stream_frame(&chunk, event));
+        }
+        upstream.extend(event_stream_frame(
+            &[
+                (":exception-type", "internalServerException"),
+                (":message-type", "exception"),
+            ],
+            r#"{"message":"The system encountered an unexpected error."}"#,
+        ));
+
+        for (path, request, told) in [
+            (
+                "/v1/responses",
+                r#"{"model":"bedrock/m","stream":true,"input":"hi"}"#,
+                "event: response.failed",
+            ),
+            (
+                "/v1/messages",
+                r#"{"model":"bedrock/m","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+                "event: error",
+            ),
+        ] {
+            let answer = upstream.clone();
+            let stub = Router::new().fallback(move || {
+                let answer = answer.clone();
+                async move {
+                    (
+                        [(
+                            http::header::CONTENT_TYPE,
+                            "application/vnd.amazon.eventstream",
+                        )],
+                        answer,
+                    )
+                }
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+
+            let config = tuneloop_core::config::Config::from_yaml(
+                &format!(
+                    "providers:\n  - id: bedrock\n    wire: anthropic_messages\n    transport: bedrock\n    region: us-east-1\n    credential: {{kind: bedrock_bearer, token: {{nonce: \"000000000000000000000000\", ciphertext: \"00000000000000000000000000000000\"}}}}\n    base_url: http://127.0.0.1:{port}\n    models: [{{id: m, upstream_id: m}}]\naliases: []\n"
+                ),
+                "test",
+            )
+            .unwrap();
+            let providers = config
+                .clone()
+                .resolve(&|_| Ok("test-credential".to_string()))
+                .unwrap();
+            let (capture, mut records) = crate::capture::for_test();
+            let app = router(AppState {
+                orgs: one_org(config.registry(providers).unwrap(), None),
+                pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+                prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+                client: crate::client::build(),
+                keys: KeySet::for_tests(TEST_KEY, TENANT),
+                capture: Some(capture),
+                health: Arc::new(LocalHealth::new()),
+                validator_token: TEST_VALIDATOR_TOKEN.into(),
+                blobs: None,
+            });
+            let request = http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(GATEWAY_KEY_HEADER, TEST_KEY)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(request))
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(body.contains(told), "{path}: {body}");
+            assert!(
+                body.contains("The system encountered an unexpected error."),
+                "{path}: {body}"
+            );
+            assert!(!body.contains("response.completed"), "{path}: {body}");
+
+            let recorded = tokio::time::timeout(Duration::from_secs(2), records.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            server.abort();
+            assert_eq!(recorded.status, 200, "the record keeps what the client got");
+            assert_eq!(
+                recorded.error_kind.as_deref(),
+                Some("upstream_stream_error"),
+                "{path}"
+            );
+            // The 500 it was, which marks no model down.
+            assert_eq!(recorded.stream_failure_status, Some(500), "{path}");
+            assert!(!recorded.client_aborted, "{path}");
+        }
+    }
+
     /// One streamed `/v1/messages` call through a Responses-wire upstream that
     /// answers `upstream`: what the client received, and what the capture was
     /// handed.

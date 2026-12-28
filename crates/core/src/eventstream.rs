@@ -237,10 +237,50 @@ pub fn sse_frame(event: &serde_json::Value) -> Option<Bytes> {
     Some(Bytes::from(format!("event: {kind}\ndata: {data}\n\n")))
 }
 
+/// The Anthropic `error` event for a frame that says the stream failed, or
+/// `None` for any other frame.
+///
+/// Bedrock fails after its 200 with an exception frame, whose payload is only
+/// `{"message": ...}`: which exception it was is in the headers. The protocol's
+/// `error` frame says both in headers. It ends the stream either way, so a
+/// client not told sees an answer that just stops.
+///
+/// The type is the one Anthropic gives the same failure, and what it does not
+/// name is `api_error`, its word for a 500.
+pub fn error_event(message: &Message) -> Option<serde_json::Value> {
+    if !message.is_error() {
+        return None;
+    }
+    let header = |name: &str| message.headers.get(name).map(String::as_str);
+    let name = header(":exception-type")
+        .or_else(|| header(":error-code"))
+        .unwrap_or("error");
+    let kind = match name {
+        "throttlingException" => "rate_limit_error",
+        "serviceUnavailableException" => "overloaded_error",
+        "validationException" => "invalid_request_error",
+        _ => "api_error",
+    };
+    let payload: Option<serde_json::Value> = serde_json::from_slice(&message.payload).ok();
+    let says = payload
+        .as_ref()
+        .and_then(|p| p.get("message"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| header(":error-message"))
+        // Failed without saying why: its name is all there is to pass on.
+        .unwrap_or(name);
+    Some(serde_json::json!({
+        "type": "error",
+        "error": {"type": kind, "message": says},
+    }))
+}
+
 /// A whole Bedrock frame turned into the SSE a client expects, or `None` when
 /// the frame carries nothing a client should see.
 pub fn transcode(message: &Message) -> Option<Bytes> {
-    anthropic_event_from(&message.payload).and_then(|event| sse_frame(&event))
+    error_event(message)
+        .or_else(|| anthropic_event_from(&message.payload))
+        .and_then(|event| sse_frame(&event))
 }
 
 #[cfg(test)]
@@ -427,6 +467,64 @@ mod tests {
         assert_eq!(
             message.headers.get(":exception-type").map(String::as_str),
             Some("throttlingException")
+        );
+    }
+
+    /// An exception's payload is only `{"message": ...}`; what went wrong is in
+    /// the frame's headers. Dropped, the stream just stops, and Codex reads that
+    /// as the end of its turn.
+    #[test]
+    fn an_exception_frame_transcodes_to_an_anthropic_error_event() {
+        for (exception, kind) in [
+            ("internalServerException", "api_error"),
+            ("modelStreamErrorException", "api_error"),
+            ("modelTimeoutException", "api_error"),
+            ("throttlingException", "rate_limit_error"),
+            ("serviceUnavailableException", "overloaded_error"),
+            ("validationException", "invalid_request_error"),
+            ("somethingNewException", "api_error"),
+        ] {
+            let mut decoder = EventStreamDecoder::new();
+            decoder.push(&frame(
+                &[
+                    (":message-type", "exception"),
+                    (":exception-type", exception),
+                ],
+                br#"{"message":"Try your request again."}"#,
+            ));
+            let message = decoder.next_message().unwrap().unwrap();
+            let sse = String::from_utf8(transcode(&message).unwrap().to_vec()).unwrap();
+            let data = sse.strip_prefix("event: error\ndata: ").expect(&sse);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(data).unwrap(),
+                serde_json::json!({
+                    "type": "error",
+                    "error": {"type": kind, "message": "Try your request again."},
+                }),
+                "{exception}"
+            );
+        }
+    }
+
+    /// The protocol's other failure frame says everything in headers and has no
+    /// payload.
+    #[test]
+    fn an_error_frame_transcodes_from_its_headers() {
+        let mut decoder = EventStreamDecoder::new();
+        decoder.push(&frame(
+            &[
+                (":message-type", "error"),
+                (":error-code", "InternalError"),
+                (":error-message", "An internal server error occurred"),
+            ],
+            b"",
+        ));
+        let message = decoder.next_message().unwrap().unwrap();
+        let event = error_event(&message).unwrap();
+        assert_eq!(event["error"]["type"], "api_error");
+        assert_eq!(
+            event["error"]["message"],
+            "An internal server error occurred"
         );
     }
 

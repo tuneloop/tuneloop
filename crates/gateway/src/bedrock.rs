@@ -17,7 +17,8 @@ use std::time::Instant;
 use bytes::Bytes;
 use http_body::{Body, Frame};
 use hyper::body::Incoming;
-use tuneloop_core::eventstream::{transcode, EventStreamDecoder};
+use tuneloop_core::eventstream::{error_event, transcode, EventStreamDecoder};
+use tuneloop_core::translate::StreamFailure;
 
 use crate::capture::{Capture, Captured, InFlight, Timings};
 
@@ -47,6 +48,8 @@ struct Pending {
     first_byte_at: Option<Instant>,
     finished: bool,
     decode_error: Option<String>,
+    /// Bedrock's word that the stream failed after its 200.
+    failure: Option<StreamFailure>,
 }
 
 impl BedrockBody {
@@ -76,6 +79,7 @@ impl BedrockBody {
                 first_byte_at: None,
                 finished: false,
                 decode_error: None,
+                failure: None,
             }),
         }
     }
@@ -86,6 +90,11 @@ impl BedrockBody {
         while let Some(message) = self.decoder.next_message() {
             match message {
                 Ok(message) => {
+                    if let (Some(event), Some(state)) = (error_event(&message), &mut self.state) {
+                        state
+                            .failure
+                            .get_or_insert_with(|| StreamFailure::from_error(&event["error"]));
+                    }
                     if let Some(sse) = transcode(&message) {
                         self.ready.push_back(sse);
                     }
@@ -170,10 +179,14 @@ impl Drop for BedrockBody {
             .timings
             .first_byte_at_ms(state.in_flight.received_at_ms, state.first_byte_at);
         capture.submit(Captured {
-            stream_failure_status: None,
+            stream_failure_status: state.failure.as_ref().map(|failure| failure.status),
             in_flight: state.in_flight,
             status: state.status,
-            error_kind: state.decode_error.map(|_| "eventstream_decode".to_string()),
+            error_kind: state
+                .decode_error
+                .map(|_| "eventstream_decode")
+                .or(state.failure.as_ref().map(|failure| failure.error_kind))
+                .map(str::to_string),
             upstream_request_id: state.upstream_request_id,
             response_body: Bytes::from(state.raw),
             response_headers: state.response_headers,
@@ -185,7 +198,8 @@ impl Drop for BedrockBody {
             classifier_ms: state.timings.classifier_ms(),
             failover_ms: state.timings.failover_ms(),
             first_byte_at_ms,
-            client_aborted: !state.finished,
+            // A client that hangs up once told the stream failed cut nothing short.
+            client_aborted: !state.finished && state.failure.is_none(),
         });
     }
 }
