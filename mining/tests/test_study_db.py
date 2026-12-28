@@ -53,6 +53,7 @@ def study(
     baseline_effort=None,
     candidate_effort=None,
     candidate_model=None,
+    max_messages=None,
 ):
     """A study as the control plane makes one: a candidate on a draft of its
     own, or of one model (`candidate_model`, a rule with no entries, which has
@@ -67,10 +68,10 @@ def study(
     if not candidate_model:
         draft(c, org_id, f"cand{id[-1]}")
     c.execute(
-        "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, "
-        "settings, force, created_by) "
-        "values (%s, %s, 'l', '{}', %s, %s, %s, now() - make_interval(days => %s), %s, %s, 'u')",
-        (org_id, id, base, baseline_model, wanted, since_days, json.dumps(settings), force),
+        "insert into studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, max_messages, "
+        "since, settings, force, created_by) "
+        "values (%s, %s, 'l', '{}', %s, %s, %s, %s, now() - make_interval(days => %s), %s, %s, 'u')",
+        (org_id, id, base, baseline_model, wanted, max_messages, since_days, json.dumps(settings), force),
     )
     if baseline_model:
         c.execute(
@@ -266,6 +267,60 @@ def test_picking_ends_running_short_or_failed_with_none(conn):  # noqa: F811
     assert db.finish_picking(conn, none)
     status, error = conn.execute("select status, error from studies where id = 'std_2'").fetchone()
     assert status == "failed" and "no session" in error
+
+
+def test_a_claimed_study_carries_its_max_messages_limit(conn):  # noqa: F811
+    org(conn)
+    study(conn, id="std_1", max_messages=15)
+    study(conn, id="std_2", max_messages=None)
+    assert db.claim_study(conn, lease_s=300).max_messages == 15
+    assert db.claim_study(conn, lease_s=300).max_messages is None
+
+
+def test_picking_short_or_empty_after_skipping_long_sessions_notes_them(conn):  # noqa: F811
+    org(conn)
+    study(conn, id="std_1", wanted=3, max_messages=15)
+    study(conn, id="std_2", wanted=2, max_messages=15)
+    for s in ("s-1", "s-2", "s-3"):
+        session(conn, "o1", s)
+    one = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, one, 10)
+    kept(conn, one, "s-1", turns=5)
+    for s in ("s-2", "s-3"):
+        assert db.record_session(
+            conn,
+            one,
+            s,
+            kept=False,
+            dropped="too_long",
+            detail=None,
+            turns=25,
+            touched=0,
+            version=VERSION,
+            grade_version=GRADE,
+        )
+    assert db.finish_picking(conn, one)
+    status, short = conn.execute("select status, short_reason from studies where id = 'std_1'").fetchone()
+    assert status == "running" and short is not None and "1 of 3" in short and "2 skipped for length" in short
+
+    two = db.claim_study(conn, lease_s=300)
+    db.pick_sessions(conn, two, 10)
+    for s in ("s-1", "s-2", "s-3"):
+        assert db.record_session(
+            conn,
+            two,
+            s,
+            kept=False,
+            dropped="too_long",
+            detail=None,
+            turns=20,
+            touched=0,
+            version=VERSION,
+            grade_version=GRADE,
+        )
+    assert db.finish_picking(conn, two)
+    status, error = conn.execute("select status, error from studies where id = 'std_2'").fetchone()
+    assert status == "failed" and error is not None and "3 skipped for length" in error
 
 
 def test_unpicking_hands_back_sessions_never_labelled(conn):  # noqa: F811

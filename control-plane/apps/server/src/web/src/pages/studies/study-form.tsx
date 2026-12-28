@@ -7,7 +7,7 @@
  */
 import { useMemo, useState } from 'react'
 import type { PoolSignal } from '@/lib/api'
-import { MAX_STUDY_CONFIGS, type StudyEntry, type StudyEstimate } from '@/lib/study-rule'
+import { MAX_STUDY_CONFIGS, MAX_STUDY_MESSAGES, type StudyEntry, type StudyEstimate } from '@/lib/study-rule'
 import { Chip } from '@/components/ui/chip'
 import { Input } from '@/components/ui/input'
 import { MultiSelect } from '@/components/ui/multi-select'
@@ -230,6 +230,38 @@ export function EntriesEditor({
         + Add routing rule
       </button>
     </>
+  )
+}
+
+export function SkipLongSessionsRow({
+  skipLong,
+  onSkipLongChange,
+  maxMessages,
+  onMaxMessagesChange,
+}: {
+  skipLong: boolean
+  onSkipLongChange: (next: boolean) => void
+  maxMessages: string
+  onMaxMessagesChange: (next: string) => void
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-[12.5px] text-muted-fg">
+      <label className="inline-flex cursor-pointer items-center gap-2">
+        <input type="checkbox" checked={skipLong} onChange={(e) => onSkipLongChange(e.target.checked)} />
+        <span>Skip sessions longer than</span>
+      </label>
+      <Input
+        aria-label="Maximum messages per random session"
+        type="number"
+        min={1}
+        max={MAX_STUDY_MESSAGES}
+        disabled={!skipLong}
+        className="h-7 w-[68px] px-2 font-mono text-[12.5px]"
+        value={maxMessages}
+        onChange={(e) => onMaxMessagesChange(e.target.value)}
+      />
+      <span>messages</span>
+    </div>
   )
 }
 

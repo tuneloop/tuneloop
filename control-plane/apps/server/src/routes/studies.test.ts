@@ -2776,4 +2776,94 @@ describe('adding to a study (AL-286)', () => {
       expect((await addConfigs(adder, study.id, { rule })).statusCode).toBe(409)
     }
   })
+
+  describe('skipping long sessions under random sampling', () => {
+    it('defaults maxMessages to 15 when sampling at random, allows editing or disabling it, and ignores it for chosen-only studies', async () => {
+      const byDefault = await create(adder, { ...PLANNING, sessions: 3 })
+      expect(byDefault.statusCode).toBe(201)
+      expect(byDefault.json().study.maxMessages).toBe(15)
+
+      const custom = await create(adder, { ...PLANNING, sessions: 3, maxMessages: 25 })
+      expect(custom.statusCode).toBe(201)
+      expect(custom.json().study.maxMessages).toBe(25)
+
+      const unchecked = await create(adder, { ...PLANNING, sessions: 3, maxMessages: null })
+      expect(unchecked.statusCode).toBe(201)
+      expect(unchecked.json().study.maxMessages).toBeNull()
+
+      const chosenOnly = await create(adder, { ...PLANNING, sessions: 0, chosen: ['a-1'] })
+      expect(chosenOnly.statusCode).toBe(201)
+      expect(chosenOnly.json().study.maxMessages).toBeNull()
+
+      for (const bad of [0, -5, 1.5]) {
+        const refused = await create(adder, { ...PLANNING, sessions: 2, maxMessages: bad })
+        expect(refused.statusCode).toBe(400)
+      }
+    })
+
+    it('reports how many sessions were skipped for length on the study read and in add-session options', async () => {
+      const study = await done({ ...PLANNING, sessions: 1, maxMessages: 15 }, ['a-1'])
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+         VALUES ($1, $2, 'a-2', false, 'too_long', 20, 0, now()),
+                ($1, $2, 'a-3', false, 'too_long', 33, 0, now())`,
+        [adder.orgId, study.id],
+      )
+
+      const readRes = await read(adder, study.id)
+      expect(readRes.statusCode).toBe(200)
+      expect(readRes.json().study).toMatchObject({
+        maxMessages: 15,
+        dropped: { too_long: 2 },
+      })
+
+      const optsRes = await addOptions(adder, study.id)
+      expect(optsRes.statusCode).toBe(200)
+      expect(optsRes.json()).toMatchObject({
+        sessionsLeft: 0,
+        tooLongTurns: [20, 33],
+      })
+    })
+
+    it('updates maxMessages when adding random sessions and returns newly eligible too_long sessions to the pool', async () => {
+      const study = await done({ ...PLANNING, sessions: 1, maxMessages: 15 }, ['a-1'])
+      await h.db.run(
+        `INSERT INTO study_sessions (org_id, study_id, session_id, kept, dropped, turns, touched, labelled_at)
+         VALUES ($1, $2, 'a-2', false, 'too_long', 20, 0, now()),
+                ($1, $2, 'a-3', false, 'too_long', 33, 0, now())`,
+        [adder.orgId, study.id],
+      )
+
+      // Adding chosen-only sessions does not disturb maxMessages, and can hand-pick a too_long session.
+      const chosenAdd = await addSessions(adder, study.id, { chosen: ['a-3'], sessions: 0 })
+      expect(chosenAdd.statusCode).toBe(200)
+      expect(chosenAdd.json().study.maxMessages).toBe(15)
+      expect((await sessionRows(study.id)).find((r) => r.session_id === 'a-3')).toEqual({
+        session_id: 'a-3',
+        chosen: true,
+        kept: null,
+        labelled_at: null,
+      })
+
+      // Reset a-3 back to too_long to test raising and clearing the random cap.
+      await h.db.run(
+        `UPDATE study_sessions SET chosen = false, kept = false, dropped = 'too_long', turns = 33, touched = 0,
+                labelled_at = now()
+          WHERE org_id = $1 AND study_id = $2 AND session_id = 'a-3'`,
+        [adder.orgId, study.id],
+      )
+
+      // Raising maxMessages to 25 releases a-2 (20 turns) back to the random pool while keeping a-3 (33 turns) skipped.
+      const raised = await addSessions(adder, study.id, { chosen: [], sessions: 1, maxMessages: 25 })
+      expect(raised.statusCode).toBe(200)
+      expect(raised.json().study.maxMessages).toBe(25)
+      expect((await sessionRows(study.id)).map((r) => r.session_id)).toEqual(['a-1', 'a-3'])
+
+      // Unchecking maxMessages (null) releases the remaining too_long session a-3 too.
+      const cleared = await addSessions(adder, study.id, { chosen: [], sessions: 1, maxMessages: null })
+      expect(cleared.statusCode).toBe(200)
+      expect(cleared.json().study.maxMessages).toBeNull()
+      expect((await sessionRows(study.id)).map((r) => r.session_id)).toEqual(['a-1'])
+    })
+  })
 })

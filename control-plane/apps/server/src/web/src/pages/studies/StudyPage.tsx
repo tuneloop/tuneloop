@@ -73,6 +73,7 @@ const TABS: ReadonlyArray<{ value: StudyTab; label: string }> = [
 const DROPPED: Record<string, string> = {
   untouched: '0 turns re-routed by the rule',
   no_start: 'starting commit not found in repositories',
+  too_long: 'exceeded message limit',
 }
 
 type ResultSort = 'elo' | 'score' | 'cost' | 'time' | 'sessions'
@@ -248,6 +249,14 @@ export function StudyPage({
   const candidates = study.configs.filter((c) => c.role === 'candidate')
   const rated = Object.keys(v.combined).length > 0
   const dropped = Object.entries(study.dropped)
+  const skippedForLength = study.dropped.too_long ?? 0
+  const droppedReason = (why: string) =>
+    why === 'too_long' && study.maxMessages !== null
+      ? `over ${plural(study.maxMessages, 'message')}`
+      : (DROPPED[why] ?? why)
+  const droppedSummary = dropped.length
+    ? [dropped.map(([why, n]) => `${plural(n, 'session')} skipped (${droppedReason(why)})`).join(' · ')]
+    : []
   const rubrics = study.settings.rubrics
   const showing: StudyTab = rubrics ? tab : 'results'
   const showStepsTop = live(study.status) || study.status === 'failed'
@@ -291,6 +300,9 @@ export function StudyPage({
           candidatePlural(bySignals, candidates.length),
           study.baselineModel ? `Baseline: ${shortModel(study.baselineModel)}` : 'Baseline: current routing',
           study.sessionsWanted > study.sessionsChosen ? rangeText(study.since, study.until) : 'Chosen sessions only',
+          ...(study.sessionsWanted > study.sessionsChosen && study.maxMessages !== null
+            ? [`≤ ${plural(study.maxMessages, 'message')}`]
+            : []),
           ...(study.force ? ['Fresh runs (cache off)'] : []),
           `Created ${day(study.createdAt)}`,
         ]}
@@ -377,6 +389,7 @@ export function StudyPage({
               sub={
                 [
                   study.sessionsChosen ? `${study.sessionsChosen} chosen` : null,
+                  skippedForLength ? `${skippedForLength} skipped for length` : null,
                   bySignals && study.sessionsLabelled ? `${study.sessionsLabelled} checked` : null,
                 ]
                   .filter(Boolean)
@@ -468,17 +481,11 @@ export function StudyPage({
                           ? plural(study.sessions.length, 'session')
                           : `${filteredSessions.length} of ${plural(study.sessions.length, 'session')}`,
                         'click a score pill to inspect that run, or a session title to compare all runs',
-                        ...(dropped.length
-                          ? [
-                              dropped
-                                .map(([why, n]) => `${plural(n, 'session')} skipped (${DROPPED[why] ?? why})`)
-                                .join(' · '),
-                            ]
-                          : []),
+                        ...droppedSummary,
                       ].join(' · ')
-                    : study.status === 'selecting'
-                      ? 'Picking sessions…'
-                      : 'No sessions kept.'}
+                    : [study.status === 'selecting' ? 'Picking sessions…' : 'No sessions kept', ...droppedSummary].join(
+                        ' · ',
+                      )}
                 </CardDescription>
               </div>
               {study.sessions.length > 0 || canAddToStudy ? (

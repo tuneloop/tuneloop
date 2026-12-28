@@ -466,3 +466,82 @@ def test_a_malformed_study_scope_fails_closed_instead_of_picking_org_wide():
         sql, extra = db._pick_sql(bad)
         assert "and false" in sql
         assert extra == {}
+
+
+def test_random_sessions_over_max_messages_are_skipped_without_labelling_and_replaced(conn):  # noqa: F811
+    """Random picks with more than `max_messages` user messages are dropped as `too_long`, never sent to the
+    classifier, and replaced by later random picks while the range has any left; sessions right at `max_messages`
+    still run."""
+    org(conn)
+    study(conn, wanted=2, max_messages=15)
+    turns = {"s-05": 5, "s-15": 15, "s-16": 16, "s-21": 21, "s-25": 25, "s-30": 30, "s-33": 33}
+    for s in turns:
+        session(conn, "o1", s)
+    label = Labeller({s: TOUCHED for s in turns})
+    picked(conn, db.claim_study(conn), label, resolver(), counter(turns))
+
+    asked_ids = {s for _, batch, _ in label.asked for s in batch}
+    assert asked_ids <= {"s-05", "s-15"}, "sessions over the message cap are skipped before classifier labelling"
+    rows = kept_rows(conn)
+    assert [r[0] for r in rows if r[1]] == ["s-05", "s-15"], "15 messages is kept; skipped sessions are replaced"
+    for sid, is_kept, why, _, n_turns, n_touched in rows:
+        if not is_kept:
+            assert (why, n_turns, n_touched) == ("too_long", turns[sid], 0)
+    assert conn.execute("select status, short_reason from studies").fetchone() == ("running", None)
+
+
+def test_uninspected_long_sessions_after_target_is_met_are_handed_back_not_counted_skipped(conn):  # noqa: F811
+    """Once `wanted` random sessions are kept, remaining sessions in the batch are handed back unlabelled rather
+    than being recorded as `too_long`."""
+    org(conn)
+    study(conn, wanted=1, max_messages=15)
+    turns = {"s-1-long": 20, "s-2-short": 6, "s-3-long": 40}
+    for i, s in enumerate(("s-1-long", "s-2-short", "s-3-long")):
+        session(conn, "o1", s)
+        conn.execute(
+            "insert into study_sessions (org_id, study_id, session_id, picked_at) "
+            "values ('o1', 'std_1', %s, now() + make_interval(secs => %s))",
+            (s, i),
+        )
+    label = Labeller({s: TOUCHED for s in turns})
+    picked(conn, db.claim_study(conn), label, resolver(), counter(turns))
+    assert label.asked == [("o1", ["s-2-short"], ["base1", "cand1"])]
+    assert kept_rows(conn) == [
+        ("s-1-long", False, "too_long", None, 20, 0),
+        ("s-2-short", True, None, None, 2, 1),
+    ]
+
+
+def test_a_chosen_session_over_max_messages_always_runs(conn):  # noqa: F811
+    """Sessions chosen by hand ignore `max_messages`; only random picks are skipped for length."""
+    org(conn)
+    study(conn, wanted=2, max_messages=15)
+    turns = {"s-chosen-long": 33, "s-rand-long": 18, "s-rand-ok": 7}
+    for s in turns:
+        session(conn, "o1", s)
+    chosen(conn, "s-chosen-long")
+    label = Labeller({s: TOUCHED for s in turns})
+    picked(conn, db.claim_study(conn), label, resolver(), counter(turns))
+    assert kept_rows(conn) == [
+        ("s-chosen-long", True, None, None, 2, 1),
+        ("s-rand-long", False, "too_long", None, 18, 0),
+        ("s-rand-ok", True, None, None, 2, 1),
+    ]
+    assert ["s-chosen-long"] == label.asked[0][1]
+
+
+def test_a_model_only_study_skips_random_sessions_over_max_messages_and_replaces_them(conn):  # noqa: F811
+    org(conn)
+    study(conn, wanted=1, baseline_model=OPUS[0], candidate_model=SONNET[0], max_messages=10)
+    for i, s in enumerate(("s-1-long", "s-2-ok")):
+        session(conn, "o1", s)
+        conn.execute(
+            "insert into study_sessions (org_id, study_id, session_id, picked_at) "
+            "values ('o1', 'std_1', %s, now() + make_interval(secs => %s))",
+            (s, i),
+        )
+    picked(conn, db.claim_study(conn), Labeller({}), resolver(), counter({"s-1-long": 11, "s-2-ok": 10}))
+    assert kept_rows(conn) == [
+        ("s-1-long", False, "too_long", None, 11, 0),
+        ("s-2-ok", True, None, None, 10, 10),
+    ]

@@ -58,6 +58,7 @@ import {
   EMPTY_ENTRY,
   EntriesEditor,
   RuleModelPicker,
+  SkipLongSessionsRow,
   StudyEstimateBar,
   sentence,
 } from './study-form'
@@ -65,7 +66,9 @@ import {
   baseHasUnservedModels,
   defaultRandomSampleCount,
   formatModelChoices,
+  initialMaxMessagesState,
   pruneBaselineCollision,
+  resolveMaxMessages,
   suggestedStudyName,
 } from './study-modal'
 
@@ -143,6 +146,8 @@ export function NewStudy({
   const [chooserOpen, setChooserOpen] = useState(() => initialChosen.length === 0)
   const [randomOpen, setRandomOpen] = useState(false)
   const [sessions, setSessions] = useState('0')
+  const [skipLong, setSkipLong] = useState(() => initialMaxMessagesState().skipLong)
+  const [maxMessages, setMaxMessages] = useState(() => initialMaxMessagesState().maxMessages)
   const sessionRange = useSessionRange('30')
 
   const [parallel, setParallel] = useState('')
@@ -246,6 +251,7 @@ export function NewStudy({
   const runsOn = planned ? planned.filter((c) => !sameAsBaseline(c, against, efforts.baseline)) : []
   const wanted = Math.round(Number(sessions))
   const randomCount = wanted > 0 ? wanted : 0
+  const maxMessagesCheck = resolveMaxMessages({ randomCount, skipLong, rawMaxMessages: maxMessages })
   const showRandom = randomOpen || randomCount > 0
   const total = chosen.length + randomCount
   const configs = runsOn.length + 1
@@ -295,30 +301,34 @@ export function NewStudy({
               ? data.unreadySignals
               : !(wanted >= 0)
                 ? 'Random session count must be 0 or greater.'
-                : total < 1
-                  ? 'Choose at least one session.'
-                  : baseline === 'model' && !baselineModel
-                    ? 'Pick a baseline model.'
-                    : !bySignals && !fallback.length
-                      ? 'Pick at least one model to try.'
-                      : checked && 'error' in checked
-                        ? sentence(checked.error)
-                        : unserved
-                          ? sentence(unserved)
-                          : !runsOn.length
-                            ? baseline === 'routing'
-                              ? 'Every combination matches the baseline routing — pick different candidate models.'
-                              : 'Every candidate matches the baseline model — pick another model or change effort.'
-                            : runsOn.length > data.limits.configs
-                              ? `${runsOn.length} candidates exceeds the limit of ${data.limits.configs} per study.`
-                              : total * configs > data.limits.runs
-                                ? `${total * configs} runs exceeds the limit of ${data.limits.runs} per study.`
-                                : !(parallelN >= 1)
-                                  ? 'Parallel runs must be at least 1.'
-                                  : rubricsWhy
+                : 'invalid' in maxMessagesCheck
+                  ? 'Message limit must be an integer of 1 or greater.'
+                  : total < 1
+                    ? 'Choose at least one session.'
+                    : baseline === 'model' && !baselineModel
+                      ? 'Pick a baseline model.'
+                      : !bySignals && !fallback.length
+                        ? 'Pick at least one model to try.'
+                        : checked && 'error' in checked
+                          ? sentence(checked.error)
+                          : unserved
+                            ? sentence(unserved)
+                            : !runsOn.length
+                              ? baseline === 'routing'
+                                ? 'Every combination matches the baseline routing — pick different candidate models.'
+                                : 'Every candidate matches the baseline model — pick another model or change effort.'
+                              : runsOn.length > data.limits.configs
+                                ? `${runsOn.length} candidates exceeds the limit of ${data.limits.configs} per study.`
+                                : total * configs > data.limits.runs
+                                  ? `${total * configs} runs exceeds the limit of ${data.limits.runs} per study.`
+                                  : !(parallelN >= 1)
+                                    ? 'Parallel runs must be at least 1.'
+                                    : rubricsWhy
 
   async function submit() {
-    if (why || !checked || 'error' in checked || (baseline === 'routing' && !base)) return
+    if (why || !checked || 'error' in checked || (baseline === 'routing' && !base) || 'invalid' in maxMessagesCheck) {
+      return
+    }
     setBusy(true)
     setError(null)
     try {
@@ -329,6 +339,7 @@ export function NewStudy({
           ? { base: base!, baseline: { routing: true } }
           : { baseline: { model: baselineModel } }),
         sessions: randomCount,
+        ...(randomCount > 0 ? { maxMessages: maxMessagesCheck.value } : {}),
         chosen: chosen.map((s) => s.id),
         ...(randomCount > 0 ? sessionRange.range : {}),
         settings: { parallel: parallelN, ...support },
@@ -521,6 +532,12 @@ export function NewStudy({
                       Remove
                     </button>
                   </div>
+                  <SkipLongSessionsRow
+                    skipLong={skipLong}
+                    onSkipLongChange={setSkipLong}
+                    maxMessages={maxMessages}
+                    onMaxMessagesChange={setMaxMessages}
+                  />
                   <div className="text-[12px] text-muted-fg">
                     {current && data ? (
                       <>

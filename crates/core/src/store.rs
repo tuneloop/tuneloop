@@ -323,6 +323,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "077_github_repo_id",
         include_str!("../../../migrations/077_github_repo_id.sql"),
     ),
+    (
+        "078_study_max_messages",
+        include_str!("../../../migrations/078_study_max_messages.sql"),
+    ),
 ];
 
 /// The queue worker's write-back of one classification, conditional on the
