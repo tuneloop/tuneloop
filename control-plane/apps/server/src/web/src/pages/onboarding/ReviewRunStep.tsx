@@ -23,7 +23,9 @@ import {
   REPLAY_FACTOR,
   STUDY_EFFORTS,
   meanSessionCost,
+  plannedMix,
   priceRatio,
+  priceRatios,
   studyEstimate,
   type StudyEffort,
 } from '@/lib/study-rule'
@@ -132,6 +134,10 @@ export function ReviewRunStep({
 
   const estimate = useMemo(() => {
     if (!chosenSessions.length) return null
+    const ratios = priceRatios(
+      plannedMix({ chosen: chosenSessions, atRandom: 0, rangeMeanUsd: null, rangeMix: null }),
+      options?.planning.prices ?? {},
+    )
     return studyEstimate({
       meanSessionUsd: meanSessionCost({
         chosenUsd: chosenSessions.map((s) => s.costUsd),
@@ -139,9 +145,7 @@ export function ReviewRunStep({
         rangeMeanUsd: options?.sessions.meanCostUsd ?? null,
       }),
       sessions: chosenSessions.length,
-      priceRatios: [baselineModel, ...distinctCandidates].map((m) =>
-        priceRatio([m], options?.planning.priceRatios ?? {}),
-      ),
+      priceRatios: [baselineModel, ...distinctCandidates].map((m) => priceRatio([m], ratios)),
       replayFactor: options?.planning.replayFactor ?? REPLAY_FACTOR,
       gradeUsd: options?.planning.gradeUsd ?? null,
       replayUsd: options?.planning.replayUsd ?? null,

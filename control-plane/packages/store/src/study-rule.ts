@@ -396,6 +396,64 @@ export function priceRatio(models: string[], ratios: Record<string, number>): nu
   return known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1
 }
 
+/** Tokens by the kinds a model prices apart: a count of each, or what one of each costs. */
+export interface TokenKinds {
+  input: number
+  output: number
+  cacheRead: number
+  cacheCreate5m: number
+  cacheCreate1h: number
+}
+
+/** The tokens of some sessions whose cost is known, and that cost. */
+export interface TokenMix {
+  usd: number
+  tokens: TokenKinds
+}
+
+/**
+ * The tokens behind `meanSessionCost`, each session weighed as it is there: those given by hand at their own, and
+ * the random ones at the range's, scaled to how many there are. A session whose cost isn't known is left out.
+ */
+export function plannedMix(input: {
+  chosen: ReadonlyArray<{ costUsd: number | null; tokens: TokenKinds }>
+  atRandom: number
+  rangeMeanUsd: number | null
+  rangeMix: TokenMix | null
+}): TokenMix {
+  const parts = input.chosen.flatMap((s) => (s.costUsd === null ? [] : [{ usd: s.costUsd, tokens: s.tokens, of: 1 }]))
+  const { rangeMix, rangeMeanUsd } = input
+  if (rangeMix && rangeMeanUsd !== null && rangeMix.usd > 0) {
+    parts.push({ ...rangeMix, of: (input.atRandom * rangeMeanUsd) / rangeMix.usd })
+  }
+  const sum = (of: (p: (typeof parts)[number]) => number) => parts.reduce((n, p) => n + of(p) * p.of, 0)
+  return {
+    usd: sum((p) => p.usd),
+    tokens: {
+      input: sum((p) => p.tokens.input),
+      output: sum((p) => p.tokens.output),
+      cacheRead: sum((p) => p.tokens.cacheRead),
+      cacheCreate5m: sum((p) => p.tokens.cacheCreate5m),
+      cacheCreate1h: sum((p) => p.tokens.cacheCreate1h),
+    },
+  }
+}
+
+/**
+ * What each model charges for a mix's tokens beside what they cost (`priceRatio`), from `prices`, what it charges
+ * for one token of each kind. None when the mix has no cost or no tokens to go by.
+ */
+export function priceRatios(mix: TokenMix, prices: Record<string, TokenKinds>): Record<string, number> {
+  const kinds = Object.keys(mix.tokens) as Array<keyof TokenKinds>
+  if (!(mix.usd > 0 && kinds.some((k) => mix.tokens[k] > 0))) return {}
+  return Object.fromEntries(
+    Object.entries(prices).map(([model, price]) => [
+      model,
+      kinds.reduce((usd, k) => usd + mix.tokens[k] * price[k], 0) / mix.usd,
+    ]),
+  )
+}
+
 export interface StudyEstimate {
   /** Every run it makes, those done included. */
   runs: number

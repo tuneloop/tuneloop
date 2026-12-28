@@ -908,7 +908,10 @@ The dialog shows it before anything is made, as a range:
     open): `meanSessionCost` in `study-rule.ts`, which the study page uses too
     until a session is kept.
   - A model's prices count as what the gateway (`/internal/price`) charges for
-    the sessions' own tokens over what they cost, so the token mix weighs in. A
+    the sessions' own tokens over what they cost, so the token mix weighs in
+    (`plannedMix`, `priceRatios`). The tokens are of the sessions the mean is
+    over, weighed alike: the chosen ones' own, and the range's for the random
+    ones. A
     config of lists is the mean of its lists' first models. A current-routing
     baseline, or a model without a price, counts at the sessions' own cost.
   - A replay costs less than its original at the same prices: the simulated

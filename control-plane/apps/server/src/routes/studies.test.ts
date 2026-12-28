@@ -2418,6 +2418,33 @@ describe('sessions chosen by hand (AL-258)', () => {
     expect(read_.sessions).toEqual([expect.objectContaining({ sessionId: 's-0', chosen: true, touched: 0 })])
   })
 
+  it('prices a chosen session’s own tokens before it is kept as after, wherever it started', async () => {
+    const models_ = { rule: { rules: [], default: [SONNET] }, baseline: { model: OPUS } }
+    // Nothing else is in the range, so s-0 is all there is to price.
+    const range = { since: '2020-01-01T00:00:00Z', until: '2020-01-02T00:00:00Z' }
+    const { study } = (await create(owner, { ...PLANNING, ...models_, ...range, sessions: 0, chosen: ['s-0'] })).json()
+    await h.db.run(
+      `UPDATE sessions SET tok_input = 100, tok_output = 0, tok_cache_read = 0, tok_cache_create_5m = 0,
+              tok_cache_create_1h = 0 WHERE org_id = $1 AND session_id = 's-0'`,
+      [owner.orgId],
+    )
+    const shown = async () => (await read(owner, study.id)).json().study
+    try {
+      h.validator.prices = { [OPUS]: 0.1, [SONNET]: 0.01 }
+      const before = await shown()
+      expect(before.sessionMix.tokens.input).toBe(100)
+      expect(before.estimate.agentsUsd).toBeCloseTo((100 * 0.1 + 100 * 0.01) * (await learned()))
+      await h.db.run(
+        `UPDATE study_sessions SET kept = true, turns = 4, touched = 0, labelled_at = now()
+          WHERE org_id = $1 AND study_id = $2`,
+        [owner.orgId, study.id],
+      )
+      expect((await shown()).estimate.agentsUsd).toBeCloseTo(before.estimate.agentsUsd)
+    } finally {
+      h.validator.prices = {}
+    }
+  })
+
   it('estimates at each model’s prices for the sessions’ own tokens, then by what its finished runs cost', async () => {
     const models_ = { rule: { rules: [], default: [SONNET, HAIKU] }, baseline: { model: OPUS } }
     const { study } = (await create(owner, { ...PLANNING, ...models_, sessions: 0, chosen: ['s-0', 's-1'] })).json()

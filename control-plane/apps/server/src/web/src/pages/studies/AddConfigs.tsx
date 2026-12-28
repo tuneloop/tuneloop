@@ -14,6 +14,7 @@ import {
   configModels,
   expandStudy,
   priceRatio,
+  priceRatios,
   ruleOf,
   runsAlready,
   sameAsBaseline,
@@ -127,13 +128,15 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
       : null
 
   const sessions = Math.max(study.sessionsKept, study.sessionsWanted)
+  const mix = study.meanSessionUsd === null ? options?.planning.rangeMix : study.sessionMix
+  const ratios = options && mix ? priceRatios(mix, options.planning.prices) : {}
   const estimate =
     options && adding.length
       ? studyEstimate({
           ...options.planning,
           meanSessionUsd: study.meanSessionUsd ?? options.sessions.meanCostUsd,
           sessions,
-          priceRatios: adding.map((c) => priceRatio(configModels(c.model, c.routing), options.planning.priceRatios)),
+          priceRatios: adding.map((c) => priceRatio(configModels(c.model, c.routing), ratios)),
         })
       : null
   const total = candidates.length + adding.length

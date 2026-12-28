@@ -12,7 +12,16 @@
  * this line rather than quietly at the server.
  */
 
-import type { Choice, StudyBase, StudyEffort, StudyEfforts, StudyEstimate, StudyRule } from './study-rule'
+import type {
+  Choice,
+  StudyBase,
+  StudyEffort,
+  StudyEfforts,
+  StudyEstimate,
+  StudyRule,
+  TokenKinds,
+  TokenMix,
+} from './study-rule'
 import type { RubricEdits, StudyRubrics } from './study-rubrics'
 export interface FieldProblem {
   path: string
@@ -778,6 +787,8 @@ export interface SessionListItem {
   costUsd: number | null
   /** `'gateway'` when rebuilt from live gateway captures; `'import'` when uploaded from local transcripts. */
   costSource?: 'gateway' | 'import'
+  /** Its tokens, over the requests `costUsd` is of. */
+  tokens: TokenKinds
   /** Attributed spend on `artifact_id` when filtered by an artifact; null when link-only. */
   artifactCostUsd?: number | null
   repo?: string | null
@@ -1599,6 +1610,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   dropped: Record<string, number>
   estimate: StudyEstimate
   meanSessionUsd: number | null
+  /** The tokens of the sessions that mean is over. */
+  sessionMix: TokenMix
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: {
@@ -1655,12 +1668,13 @@ export interface StudyOptions {
     rubrics: StudyRubrics | null
   }
   sessions: { pickable: number; meanCostUsd: number | null }
-  /** `priceRatios`: what each model charges for the range's sessions' tokens beside what they cost. */
+  /** `prices`: what each model charges for one token of each kind; `rangeMix`: the range's sessions' tokens. */
   planning: {
     gradeUsd: number | null
     replayUsd: number | null
     replayFactor: number
-    priceRatios: Record<string, number>
+    prices: Record<string, TokenKinds>
+    rangeMix: TokenMix
   }
   limits: { configs: number; runs: number }
   /** What the organization must do before any study, or null. */

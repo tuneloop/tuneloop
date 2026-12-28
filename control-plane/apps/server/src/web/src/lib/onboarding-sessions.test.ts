@@ -20,6 +20,7 @@ function sess(id: string, nToolCalls: number | null): SessionListItem {
     models: ['claude-sonnet-5'],
     nToolCalls,
     costUsd: 0.2,
+    tokens: { input: 0, output: 0, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 },
     owner: null,
     synthetic: null,
   }

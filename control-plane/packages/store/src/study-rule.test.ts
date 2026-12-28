@@ -20,7 +20,9 @@ import {
   REPLAY_FACTOR,
   estimateOf,
   configModels,
+  plannedMix,
   priceRatio,
+  priceRatios,
   replayFactor,
   studyEstimate,
   usualModel,
@@ -539,5 +541,29 @@ describe('a config a study runs already (AL-286)', () => {
     expect(runsAlready(model!, [{ model: SOL, lists: null, effort: null }])).toBe(true)
     // A draft that sends every turn to Sol is not Sol run as itself: their identities differ.
     expect(runsAlready(model!, [{ model: null, lists: { default: [SOL], rules: [] }, effort: null }])).toBe(false)
+  })
+})
+
+describe('plannedMix and priceRatios', () => {
+  const NONE = { input: 0, output: 0, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 }
+  // A range of ten sessions: $20, all output.
+  const range = { rangeMeanUsd: 2, rangeMix: { usd: 20, tokens: { ...NONE, output: 1000 } } }
+  const prices = { cheap: { ...NONE, input: 0.01, output: 0.004 } }
+
+  it('weighs chosen sessions at their own tokens and random ones at the range’s, as the mean cost does', () => {
+    const chosen = [
+      { costUsd: 6, tokens: { ...NONE, input: 300 } },
+      { costUsd: null, tokens: { ...NONE, input: 999 } },
+    ]
+    const mix = plannedMix({ chosen, atRandom: 2, ...range })
+    expect(mix).toEqual({ usd: 10, tokens: { ...NONE, input: 300, output: 200 } })
+    expect(priceRatios(mix, prices).cheap).toBeCloseTo((300 * 0.01 + 200 * 0.004) / 10)
+  })
+
+  it('leaves the range out with none at random, and has no ratio without a cost or tokens', () => {
+    const own = { costUsd: 6, tokens: { ...NONE, input: 300 } }
+    expect(plannedMix({ chosen: [own], atRandom: 0, ...range })).toEqual({ usd: 6, tokens: own.tokens })
+    expect(priceRatios(plannedMix({ chosen: [], atRandom: 0, ...range }), prices)).toEqual({})
+    expect(priceRatios({ usd: 6, tokens: NONE }, prices)).toEqual({})
   })
 })

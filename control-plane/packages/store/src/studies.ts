@@ -45,13 +45,7 @@
  * Every query is scoped by organization as well as by id.
  */
 import { createHash } from 'node:crypto'
-import {
-  ValidatorUnavailable,
-  type PricedCall,
-  type SignalMethod,
-  type ValidationError,
-  type Validator,
-} from '@tuneloop/cp-config'
+import { ValidatorUnavailable, type SignalMethod, type ValidationError, type Validator } from '@tuneloop/cp-config'
 import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
@@ -86,6 +80,10 @@ import {
   configModels,
   REPLAY_FACTOR,
   priceRatio,
+  priceRatios,
+  plannedMix,
+  type TokenKinds,
+  type TokenMix,
   replayFactor,
   unservedModels,
   type Baseline,
@@ -472,6 +470,8 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   estimate: StudyEstimate
   /** What one of its sessions cost, on average: the kept ones', or before any, the chosen's and the range's. */
   meanSessionUsd: number | null
+  /** The tokens of the sessions that mean is over. */
+  sessionMix: TokenMix
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: StudyResults
@@ -495,14 +495,15 @@ export interface StudyOptions {
   sessions: { pickable: number; meanCostUsd: number | null }
   /**
    * The estimate's other parts: the support agents' and grading's means per study run so far, what a replay costs
-   * of its original (`replayFactor`), and what each model charges for the range's sessions' tokens beside what
-   * they cost. A model without a price is left out.
+   * of its original (`replayFactor`), what each model charges for one token of each kind (one without a price is
+   * left out), and the tokens of the range's sessions.
    */
   planning: {
     gradeUsd: number | null
     replayUsd: number | null
     replayFactor: number
-    priceRatios: Record<string, number>
+    prices: Record<string, TokenKinds>
+    rangeMix: TokenMix
   }
   limits: { configs: number; runs: number }
   /** What the organization must do before any study, or null. */
@@ -653,29 +654,26 @@ async function readiness(db: DB, orgId: string) {
 
 type Pricer = Pick<Validator, 'price'>
 
-/** The tokens of some sessions whose cost is known, and that cost. */
-interface Mix {
-  usd: number
-  usage: PricedCall['usage']
-}
 type MixRow = Record<'usd' | 'input' | 'output' | 'cacheRead' | 'cacheCreate5m' | 'cacheCreate1h', string | null>
 
-/** A `Mix` over the `sessions` rows `s`. */
-const MIX = `sum(s.cost_usd) AS usd, ${Object.entries({
+const TOKEN_COLUMNS: Record<keyof TokenKinds, string> = {
   input: 'tok_input',
   output: 'tok_output',
   cacheRead: 'tok_cache_read',
   cacheCreate5m: 'tok_cache_create_5m',
   cacheCreate1h: 'tok_cache_create_1h',
-})
+}
+
+/** A `TokenMix` over the `sessions` rows `s`. */
+const MIX = `sum(s.cost_usd) AS usd, ${Object.entries(TOKEN_COLUMNS)
   .map(([as, column]) => `sum(s.${column}) FILTER (WHERE s.cost_usd IS NOT NULL) AS "${as}"`)
   .join(', ')}`
 
-function mixOf(row: MixRow | undefined): Mix {
+function mixOf(row: MixRow | undefined): TokenMix {
   const n = (x: string | null | undefined) => Number(x ?? 0)
   return {
     usd: n(row?.usd),
-    usage: {
+    tokens: {
       input: n(row?.input),
       output: n(row?.output),
       cacheRead: n(row?.cacheRead),
@@ -685,38 +683,35 @@ function mixOf(row: MixRow | undefined): Mix {
   }
 }
 
+/** How many tokens of a kind are priced to learn its rate: what prices are quoted per. */
+const PRICED_TOKENS = 1_000_000
+
 /**
- * What each mix's tokens cost at its model's prices, over what they did cost; null where that isn't known. The
- * gateway holds the price table, and an estimate is worth giving without it.
+ * What each model charges for one token of each kind; one without a price is left out. The gateway holds the price
+ * table, and an estimate is worth giving without it.
  */
-async function ratiosOf(
-  pricer: Pricer | null,
-  asked: Array<{ model: string; mix: Mix }>,
-): Promise<Array<number | null>> {
-  const known = asked.map(({ mix }) => mix.usd > 0 && Object.values(mix.usage).some((n) => n > 0))
-  const calls = asked.filter((_, i) => known[i]).map(({ model, mix }) => ({ model, usage: mix.usage }))
-  if (!pricer || !calls.length) return asked.map(() => null)
+async function pricesOf(pricer: Pricer | null, models: string[]): Promise<Record<string, TokenKinds>> {
+  if (!pricer || !models.length) return {}
+  const kinds = Object.keys(TOKEN_COLUMNS) as Array<keyof TokenKinds>
+  const none: TokenKinds = { input: 0, output: 0, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 }
   let priced: Array<number | null>
   try {
-    priced = await pricer.price(calls)
+    priced = await pricer.price(
+      models.flatMap((model) => kinds.map((kind) => ({ model, usage: { ...none, [kind]: PRICED_TOKENS } }))),
+    )
   } catch (error) {
-    if (error instanceof ValidatorUnavailable) return asked.map(() => null)
+    if (error instanceof ValidatorUnavailable) return {}
     throw error
   }
-  let at = 0
-  return asked.map(({ mix }, i) => {
-    const usd = known[i] ? priced[at++] : null
-    return usd == null ? null : usd / mix.usd
-  })
-}
-
-/** `ratiosOf` one mix, by model. */
-async function priceRatiosOf(pricer: Pricer | null, mix: Mix, models: string[]): Promise<Record<string, number>> {
-  const ratios = await ratiosOf(
-    pricer,
-    models.map((model) => ({ model, mix })),
+  return Object.fromEntries(
+    models.flatMap((model, i) => {
+      const of = priced.slice(i * kinds.length, (i + 1) * kinds.length)
+      if (of.some((usd) => usd === null)) return []
+      return [
+        [model, Object.fromEntries(kinds.map((kind, k) => [kind, of[k]! / PRICED_TOKENS])) as unknown as TokenKinds],
+      ]
+    }),
   )
-  return Object.fromEntries(models.flatMap((model, i) => (ratios[i] == null ? [] : [[model, ratios[i]]])))
 }
 
 /**
@@ -736,14 +731,17 @@ async function factorOf(db: DB, pricer: Pricer | null, orgId: string, except: st
       GROUP BY c.model`,
     [orgId, except],
   )
-  const ratios = await ratiosOf(
+  const prices = await pricesOf(
     pricer,
-    rows.map((row) => ({ model: row.model, mix: mixOf(row) })),
+    rows.map((row) => row.model),
   )
   const learned = replayFactor({
     runs: rows.reduce((n, row) => n + row.runs, 0),
     spentUsd: rows.reduce((n, row) => n + Number(row.spent), 0),
-    originalUsd: rows.reduce((n, row, i) => n + Number(row.usd) * (ratios[i] ?? 1), 0),
+    originalUsd: rows.reduce(
+      (n, row) => n + Number(row.usd) * priceRatio([row.model], priceRatios(mixOf(row), prices)),
+      0,
+    ),
   })
   return Math.max(learned, REPLAY_FACTOR)
 }
@@ -886,7 +884,7 @@ export async function studyOptions(
       rubrics,
     },
     sessions,
-    planning: { ...support, replayFactor: factor, priceRatios: await priceRatiosOf(pricer, mix, models) },
+    planning: { ...support, replayFactor: factor, prices: await pricesOf(pricer, models), rangeMix: mix },
     limits: { configs: MAX_STUDY_CONFIGS, runs: visible ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS },
     unready: why,
     unreadySignals: signalsWhy,
@@ -1678,14 +1676,14 @@ async function estimateStudy(input: {
   sessions: Array<{ sessionId: string; costUsd: string | number | null; prep: StudySession['prep'] }>
   runs: Array<RunSummaryRow & { sessionId: string; configId: string }>
   mean: number | null
-  mix: Mix
+  mix: TokenMix
   support: { gradeUsd: number | null; replayUsd: number | null }
   orgFactor: number
 }): Promise<StudyEstimate> {
   const { row, configs, sessions, mean, support } = input
   // A current-routing baseline runs what the sessions ran: their own cost.
   const modelsOf = (c: (typeof configs)[number]) => configModels(c.model, c.role === 'candidate' ? c.lists : null)
-  const ratios = await priceRatiosOf(input.pricer, input.mix, [...new Set(configs.flatMap(modelsOf))])
+  const ratios = priceRatios(input.mix, await pricesOf(input.pricer, [...new Set(configs.flatMap(modelsOf))]))
   const ratio = new Map(configs.map((c) => [c.id, priceRatio(modelsOf(c), ratios)]))
   const cost = new Map(sessions.map((s) => [s.sessionId, num(s.costUsd)]))
 
@@ -1849,8 +1847,10 @@ export async function readStudy(
           WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
         [orgId, id],
       ),
-      db.all<{ cost: string | number | null }>(
-        `SELECT s.cost_usd AS cost FROM study_sessions x
+      db.all<MixRow>(
+        `SELECT s.cost_usd AS usd, ${Object.entries(TOKEN_COLUMNS)
+          .map(([as, column]) => `s.${column} AS "${as}"`)
+          .join(', ')} FROM study_sessions x
            LEFT JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
           WHERE x.org_id = $1 AND x.study_id = $2 AND x.chosen`,
         [orgId, id],
@@ -1886,13 +1886,22 @@ export async function readStudy(
   const dropped: Record<string, number> = {}
   for (const c of counts)
     if (c.kept === false) dropped[c.dropped ?? 'dropped'] = (dropped[c.dropped ?? 'dropped'] ?? 0) + c.n
+  const chosen = chosenRows.map((c) => ({ costUsd: num(c.usd), tokens: mixOf(c).tokens }))
   const mean =
     num(keptRow?.mean) ??
     meanSessionCost({
-      chosenUsd: chosenRows.map((c) => num(c.cost)),
+      chosenUsd: chosen.map((c) => c.costUsd),
       atRandom: row.sessionsWanted,
       rangeMeanUsd: ranged?.sessions.meanCostUsd ?? null,
     })
+  const mix = ranged
+    ? plannedMix({
+        chosen,
+        atRandom: row.sessionsWanted,
+        rangeMeanUsd: ranged.sessions.meanCostUsd,
+        rangeMix: ranged.mix,
+      })
+    : mixOf(keptRow)
   const estimate = await estimateStudy({
     pricer,
     row,
@@ -1900,7 +1909,7 @@ export async function readStudy(
     sessions,
     runs,
     mean,
-    mix: ranged?.mix ?? mixOf(keptRow),
+    mix,
     support,
     orgFactor,
   })
@@ -1948,6 +1957,7 @@ export async function readStudy(
     dropped,
     estimate,
     meanSessionUsd: mean,
+    sessionMix: mix,
     judging: {
       comparisons: row.comparisons,
       judged: row.judged,
