@@ -46,11 +46,11 @@ _SANDBOXES = f"""(
   + (select count(*) from session_references r where r.org_id = d.org_id and r.status = 'running'
        and r.claimed_at > now() - make_interval(secs => {LEASE_REFERENCE_S}))
   + (select count(*) from harness_images i where i.org_id = d.org_id and i.status = 'running'
-       and i.claimed_at > now() - interval '1 hour')
+       and i.claimed_at > now() - interval '3 hours')
   + (select count(*) from study_runs y where y.org_id = d.org_id and y.status = 'running'
        and y.claimed_at > now() - interval '4 hours')
   + (select count(*) from study_comparisons k where k.org_id = d.org_id and k.status = 'running'
-       and k.claimed_at > now() - interval '1 hour'))"""
+       and k.claimed_at > now() - interval '3 hours'))"""
 
 
 @contextmanager

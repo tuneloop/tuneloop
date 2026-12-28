@@ -1356,3 +1356,130 @@ def test_a_comparison_whose_worker_died_on_its_last_attempt_ends_and_lets_the_st
         "error",
         "its worker stopped answering, 2 times",
     )
+
+
+def test_at_a_cap_of_one_runs_and_preps_always_go_before_a_running_studys_comparisons(conn):  # noqa: F811
+    """AL-368: on local Docker (max_sandboxes=1), a comparison queued for s-1 never claims the one sandbox while
+    s-2's prep or runs wait for it or run in it, and a running comparison holds the cap for its full 3h lease."""
+    org(conn, cap=1)
+    for s in ("s-1", "s-2"):
+        session(conn, "o1", s)
+    keeping(conn, "std_1", ["s-1", "s-2"], settings={**SETTINGS, "parallel": 4})
+    prep_done(conn, "o1", "s-1")
+    for score in (0.8, 0.5):
+        r = db.claim_run(conn, VERSION, GRADE)
+        db.finish_run(conn, r, status="ok", seconds=30.0, score=score, verdict="partial")
+    st = db.judging_study(conn, "o1", "std_1")
+    queue_all(conn, st)
+
+    # s-2's prep is still queued: it goes before s-1's comparison.
+    assert db.claim_comparison(conn, VERSION) is None, "s-2's prep is waiting for the one sandbox"
+    prep_job = db.claim_prep(conn, VERSION)
+    assert prep_job is not None and prep_job.session_id == "s-2"
+    assert db.claim_comparison(conn, VERSION) is None, "s-2's prep holds the one sandbox"
+    assert db.finish_prep(conn, prep_job, status="ok", snapshot_key="sk", sandbox={}, host={}, error=None)
+
+    # Now s-2's two runs are queued: both go before s-1's comparison.
+    assert db.claim_comparison(conn, VERSION) is None, "s-2's runs are waiting for the one sandbox"
+    first_run = db.claim_run(conn, VERSION, GRADE)
+    assert first_run is not None and first_run.session_id == "s-2"
+    assert db.claim_comparison(conn, VERSION) is None
+    db.finish_run(conn, first_run, status="ok", seconds=30.0, score=0.7, verdict="partial")
+
+    assert db.claim_comparison(conn, VERSION) is None, "s-2's second run is still waiting"
+    second_run = db.claim_run(conn, VERSION, GRADE)
+    assert second_run is not None and second_run.session_id == "s-2"
+    db.finish_run(conn, second_run, status="ok", seconds=30.0, score=0.6, verdict="partial")
+
+    # A running Docker repo build 70m into its 130m lease still holds off comparisons on the one machine.
+    save_recipe(conn, "acme/app")
+    conn.execute(
+        "update sandbox_recipes set status = 'running', claimed_at = now() - interval '70 minutes', attempts = 1"
+    )
+    assert db.claim_comparison(conn, VERSION) is None, "a Docker recipe build within its 130m lease is still busy"
+    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:app-1', claimed_at = null")
+
+    # With no prep, run or Docker build waiting, s-1's comparison claims the one sandbox while std_1 is still running.
+    cmp = db.claim_comparison(conn, VERSION)
+    assert cmp is not None and cmp.session_id == "s-1"
+
+    # Two hours into the judge's 3-hour lease, a newly added session's prep still sees the one sandbox occupied.
+    conn.execute("update study_comparisons set claimed_at = now() - interval '2 hours' where id = %s", (cmp.id,))
+    session(conn, "o1", "s-3")
+    conn.execute(
+        "insert into study_sessions (org_id, study_id, session_id, kept, labelled_at) "
+        "values ('o1', 'std_1', 's-3', true, now())"
+    )
+    conn.execute(
+        "insert into session_prep (org_id, session_id, version, status) values ('o1', 's-3', %s, 'queued')",
+        (VERSION,),
+    )
+    assert db.claim_prep(conn, VERSION) is None, "the running comparison still holds its 3h lease"
+
+
+def test_with_spare_sandboxes_comparisons_wait_for_due_runs_and_preps_then_share_the_studys_parallel_cap(conn):  # noqa: F811
+    """AL-368: even with 4 sandboxes, comparisons wait while any prep or run is due to be claimed; once every due
+    prep and run has been claimed into a sandbox, comparisons fill the study's remaining `parallel` slots."""
+    org(conn, cap=4)
+    for s in ("s-1", "s-2", "s-3"):
+        session(conn, "o1", s)
+    keeping(conn, "std_1", ["s-1", "s-2", "s-3"], settings={**SETTINGS, "parallel": 2})
+    for s in ("s-1", "s-2"):
+        prep_done(conn, "o1", s)
+        for _ in range(2):
+            r = db.claim_run(conn, VERSION, GRADE)
+            db.finish_run(conn, r, status="ok", seconds=30.0, score=0.8, verdict="partial")
+    st = db.judging_study(conn, "o1", "std_1")
+    runs_by_session = {}
+    for r in db.graded_runs(conn, "o1", "std_1"):
+        runs_by_session.setdefault(r["task"], []).append(r)
+    for s, sides in runs_by_session.items():
+        db.queue_comparison(
+            conn,
+            st,
+            session_id=s,
+            run_a=sides[0]["id"],
+            run_b=sides[1]["id"],
+            side_a=sides[0]["model"],
+            side_b=sides[1]["model"],
+            judge_model="j",
+            judge_version="v1",
+            rubric="session",
+        )
+
+    assert db.claim_comparison(conn, VERSION) is None, "s-3's prep is waiting to be claimed"
+    prep_job = db.claim_prep(conn, VERSION)
+    assert prep_job is not None and prep_job.session_id == "s-3"
+    assert db.finish_prep(conn, prep_job, status="ok", snapshot_key="sk", sandbox={}, host={}, error=None)
+
+    assert db.claim_comparison(conn, VERSION) is None, "s-3's two runs are waiting to be claimed"
+    r1 = db.claim_run(conn, VERSION, GRADE)
+    assert r1 is not None
+    assert db.claim_comparison(conn, VERSION) is None, "s-3's second run is still due under parallel=2"
+    db.finish_run(conn, r1, status="ok", seconds=30.0, score=0.7, verdict="partial")
+
+    r2 = db.claim_run(conn, VERSION, GRADE)
+    assert r2 is not None
+    # r2 is running (1 of parallel=2), and no prep or run is waiting: one comparison fills the second slot.
+    c1 = db.claim_comparison(conn, VERSION)
+    assert c1 is not None
+    assert db.claim_comparison(conn, VERSION) is None, "1 running run + 1 running comparison = parallel 2"
+
+
+def test_a_reusing_study_waits_for_a_comparison_a_running_study_already_queued(conn):  # noqa: F811
+    """AL-368 + AL-245: std_1 queued s-1's comparison while still running s-2. std_2 reuses both runs of s-1 and
+    moves to judging: it sees std_1's comparison on its way and waits for it instead of finishing unjudged."""
+    org(conn, cap=4)
+    session(conn, "o1", "s-1")
+    session(conn, "o1", "s-2")
+    keeping(conn, "std_1", ["s-1", "s-2"], baseline_model="opus", candidate="sonnet")
+    prep_done(conn, "o1", "s-1")
+    for _ in range(2):
+        r = db.claim_run(conn, VERSION, GRADE)
+        db.finish_run(conn, r, status="ok", seconds=30.0, score=0.8, verdict="partial")
+    queue_all(conn, db.judging_study(conn, "o1", "std_1"))
+
+    keeping(conn, "std_2", ["s-1"], baseline_model="opus", candidate="sonnet")
+    assert db.close_studies(conn, VERSION) == [("o1", "std_2", "judging")]
+    assert len(db.judged(conn, "o1", "std_2")) == 1, "std_1's queued comparison is on its way while std_1 runs"
+    assert db.finish_judging(conn) == [], "std_2 waits for std_1's comparison"

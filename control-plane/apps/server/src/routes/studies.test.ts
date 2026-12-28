@@ -1976,6 +1976,41 @@ describe("a study's steps, in order, with when each ran (AL-295)", () => {
       await h.db.run(`DELETE FROM studies WHERE org_id = $1 AND id = $2`, [owner.orgId, earlier.id])
     }
   })
+
+  it('shows pairwise judging running while earlier sessions are judged beside tail runs (AL-368)', async () => {
+    const [a, b] = configs
+    await graded('srun_s-step-1_a', id, 's-step-1', a!.id)
+    await graded('srun_s-step-1_b', id, 's-step-1', b!.id)
+    await status(id, 'running')
+    await comparison('scmp_early_1', id, ['srun_s-step-1_a', 'srun_s-step-1_b'], 'queued', null)
+    expect(await step('judging'), 'queued behind runs, not yet claimed').toMatchObject({
+      state: 'waiting',
+      comparisons: 1,
+      done: 0,
+      since: null,
+    })
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'running', started_at = ${later(1)} WHERE id = $1`, [
+      'scmp_early_1',
+    ])
+    expect(await step('judging'), 'claimed while the study still runs').toMatchObject({
+      state: 'running',
+      comparisons: 1,
+      done: 0,
+      since: expect.any(String),
+      until: null,
+    })
+
+    await h.db.run(`UPDATE study_comparisons SET status = 'ok', finished_at = ${later(40)} WHERE id = $1`, [
+      'scmp_early_1',
+    ])
+    expect(await step('judging'), 'not done while s-step-2 still has runs to finish').toMatchObject({
+      state: 'running',
+      comparisons: 1,
+      done: 1,
+      until: null,
+    })
+  })
 })
 
 describe('a kept session waiting for its prep', () => {

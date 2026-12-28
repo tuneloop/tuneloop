@@ -18,7 +18,9 @@ built under AL-212. Built since, each in its section below:
 - Antigravity as a fifth harness (#292 to #295, migration 076, 12-09);
 - the tab opened to every role, each study held to the sessions its maker
   may open (#297, 12-09);
-- skipping long sessions when sampling at random (migration 078, 12-28).
+- skipping long sessions when sampling at random (#364, migration 078, 12-28);
+- sessions judged as their own runs end, behind due preps and runs
+  (AL-368, 12-28).
 
 Task mining and the old Benchmarks tab were removed in #213 (2026-11-17), so
 studies are the only replay. The tab's pages were reworked in #290 and #299;
@@ -1104,12 +1106,14 @@ the times the mining service didn't keep):
   aside), from the first's `started_at` (migration 068: its first claim, kept
   across claims; `claimed_at` is renewed while the judge runs and cleared at
   its end) to the last `finished_at`. Plus each pair between two graded runs
-  the study reads that another study judged or is judging, which the mining
-  service never queues again (`study/db.py` `judged`): counted as
-  already judged. To come while the study picks or runs, which includes after
-  sessions or configs are added to it. Skipped as "already judged" when every
-  pair was judged before, or as "nothing to compare" when a done study had no
-  two graded runs of any session.
+  the study reads that another live study judged or is judging, which the
+  mining service never queues again (`study/db.py` `judged`): counted as
+  already judged. Sessions are queued as their own runs end while the study
+  still runs (AL-368), so the step is `running` once a comparison of its own
+  has begun and does not end until the study has moved past `running`
+  (including after sessions or configs are added to it). Skipped as "already
+  judged" when every pair was judged before, or as "nothing to compare" when a
+  done study had no two graded runs of any session.
 
 A request claimed again (a lapsed lease) starts its `steps` over. None of the
 image steps show for an organization that can't run the agent, or a study
