@@ -1594,6 +1594,8 @@ export interface StudyListItem {
 export interface Study extends Omit<StudyListItem, 'configs'> {
   /** Null with a one-model baseline, which runs no base routing. */
   baseDraftId: string | null
+  /** Skip random picks longer than this many user messages; null when turned off or chosen-only. */
+  maxMessages: number | null
   since: string | null
   until: string | null
   settings: StudySettings
@@ -1687,6 +1689,8 @@ export interface StudyOptions {
 export interface StudyAddOptions extends StudyOptions {
   /** Sessions in its range it has not picked yet. */
   sessionsLeft: number
+  /** Message counts of sessions previously skipped only for length (`dropped = 'too_long'`). */
+  tooLongTurns: number[]
   /** Why configs can't be added to it, or null. */
   configsRefused: string | null
 }
@@ -1699,6 +1703,8 @@ export interface NewStudy {
   baseline: { routing: true } | { model: string }
   /** How many to pick at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: number
+  /** Skip random picks longer than this many user messages; null disables the cap. */
+  maxMessages?: number | null
   /** Sessions chosen by hand, anywhere in time: run whether or not the rule touches them. */
   chosen?: string[]
   since?: string
@@ -1722,7 +1728,7 @@ export const studies = {
   create: (input: NewStudy) => api.post<{ study: Study }>('/api/studies', input),
   cancel: (id: string) => api.post<{ cancelled: true }>(`/api/studies/${encodeURIComponent(id)}/cancel`),
   addOptions: (id: string) => api.get<StudyAddOptions>(`/api/studies/${encodeURIComponent(id)}/options`),
-  addSessions: (id: string, input: { chosen: string[]; sessions: number }) =>
+  addSessions: (id: string, input: { chosen: string[]; sessions: number; maxMessages?: number | null }) =>
     api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/sessions`, input),
   addConfigs: (id: string, input: { rule: StudyRule }) =>
     api.post<{ study: Study }>(`/api/studies/${encodeURIComponent(id)}/configs`, input),

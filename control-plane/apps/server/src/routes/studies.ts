@@ -44,6 +44,7 @@ import { z } from 'zod'
 import { ValidatorUnavailable, type BlobReader, type Validator } from '@tuneloop/cp-config'
 import {
   MAX_PARALLEL,
+  MAX_STUDY_MESSAGES,
   MAX_STUDY_RUNS,
   STUDY_EFFORTS,
   StudyRefused,
@@ -133,6 +134,8 @@ const createSchema = z.object({
   baseline: z.union([z.object({ routing: z.literal(true) }), z.object({ model })]),
   /** How many to pick at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: z.number().int().min(0).max(MAX_STUDY_RUNS),
+  /** Skip random picks longer than this many user messages; null disables the cap; omitted defaults to 15 when sampling at random. */
+  maxMessages: z.number().int().min(1).max(MAX_STUDY_MESSAGES).nullable().optional(),
   /** Sessions chosen by hand (AL-258), anywhere in time; refused when a study can't run one. */
   chosen: chosenSchema,
   /** Sessions started in [since, until); open at an end left out. */
@@ -162,6 +165,7 @@ const optionsSchema = z.object({ since: instant.optional(), until: instant.optio
 const addSessionsSchema = z.object({
   chosen: chosenSchema,
   sessions: z.number().int().min(0).max(MAX_STUDY_RUNS).default(0),
+  maxMessages: z.number().int().min(1).max(MAX_STUDY_MESSAGES).nullable().optional(),
 })
 /** Configs to add (AL-286): a rule, whose combinations are made as a new study's are. */
 const addConfigsSchema = z.object({ rule: ruleSchema })
@@ -198,6 +202,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         base: body.base,
         baseline: body.baseline,
         sessions: body.sessions,
+        maxMessages: body.maxMessages,
         chosen: body.chosen,
         since: dateOf(body.since),
         until: dateOf(body.until),
@@ -286,6 +291,7 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
         id: request.params.id,
         chosen: body.chosen,
         sessions: body.sessions,
+        maxMessages: body.maxMessages,
         visibleTo: sessionVisibilityOf(v) ?? undefined,
       })
       if (!study) return reply.code(404).send({ error: 'no such study' })

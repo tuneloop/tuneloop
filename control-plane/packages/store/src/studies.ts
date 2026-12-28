@@ -66,9 +66,11 @@ import {
 import { miningModels, sandboxSetup } from './sandbox'
 import { setOnboardingStatus } from './onboarding'
 import {
+  DEFAULT_MAX_MESSAGES,
   MAX_NON_ADMIN_ACTIVE_STUDIES,
   MAX_NON_ADMIN_STUDY_RUNS,
   MAX_STUDY_CONFIGS,
+  MAX_STUDY_MESSAGES,
   MAX_STUDY_RUNS,
   checkStudyRule,
   effortLabel,
@@ -450,6 +452,8 @@ export interface StudyListItem {
 export interface Study extends Omit<StudyListItem, 'configs'> {
   /** The base routing's draft, which a current-routing baseline runs; null with a one-model baseline. */
   baseDraftId: string | null
+  /** Skip random picks longer than this many user messages; null when turned off or when no random sessions were sampled. */
+  maxMessages: number | null
   since: string | null
   until: string | null
   settings: StudySettings
@@ -516,6 +520,8 @@ export interface StudyOptions {
 export interface StudyAddOptions extends StudyOptions {
   /** Sessions in its range it has not picked yet: the most it can add at random, before the rule's touch. */
   sessionsLeft: number
+  /** Message counts of sessions previously skipped only for length (`dropped = 'too_long'`). */
+  tooLongTurns: number[]
   /** Why configs can't be added to it, or null. */
   configsRefused: string | null
 }
@@ -529,6 +535,8 @@ export interface NewStudy {
   baseline: StudyBaseline
   /** How many it picks at random from the range, besides those chosen: none, when they are all its sessions. */
   sessions: number
+  /** Skip random picks longer than this many user messages; null disables the cap; omitted defaults to 15 when `sessions > 0`. */
+  maxMessages?: number | null
   /** Sessions chosen by hand (AL-258), anywhere in time: kept whether or not the rule touches them. */
   chosen?: string[]
   since: Date | null
@@ -1074,6 +1082,9 @@ export async function createStudy(
   if (chosen.length + input.sessions === 0) {
     throw new StudyRefused(400, 'a study with no sessions: choose some, or ask for some at random')
   }
+  checkMaxMessages(input.maxMessages)
+  const maxMessages =
+    input.sessions > 0 ? (input.maxMessages === undefined ? DEFAULT_MAX_MESSAGES : input.maxMessages) : null
   const runs = (chosen.length + input.sessions) * (planned.length + 1)
   const maxRuns = input.visibleTo ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS
   if (runs > maxRuns) {
@@ -1099,9 +1110,9 @@ export async function createStudy(
       if (draft) await insertRoutingDraft(tx, base!, draft, `${input.label} · ${planned[i]!.label}`, input.createdBy)
     }
     await tx.run(
-      `INSERT INTO studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, since, until,
-                            settings, force, created_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`,
+      `INSERT INTO studies (org_id, id, label, rule, base_draft_id, baseline_model, sessions_wanted, max_messages,
+                            since, until, settings, force, created_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       [
         input.orgId,
         id,
@@ -1110,6 +1121,7 @@ export async function createStudy(
         baseDraft?.id ?? null,
         routingBaseline ? null : (input.baseline as { model: string }).model,
         input.sessions,
+        maxMessages,
         input.since,
         input.until,
         JSON.stringify(settings),
@@ -1180,10 +1192,18 @@ const OLDER_VERSIONS =
   'Start a new study to try them.'
 const NO_VERSIONS = 'Reading benchmark setup. Please try again in a bit.'
 
+function checkMaxMessages(value: number | null | undefined): void {
+  if (value === undefined || value === null) return
+  if (!Number.isInteger(value) || value < 1 || value > MAX_STUDY_MESSAGES) {
+    throw new StudyRefused(400, `maxMessages must be an integer between 1 and ${MAX_STUDY_MESSAGES}`)
+  }
+}
+
 interface Addable {
   label: string
   status: StudyStatus
   baselineModel: string | null
+  maxMessages: number | null
   since: Date | null
   until: Date | null
   scope: SessionVisibility | null
@@ -1196,7 +1216,8 @@ interface Addable {
 /** A study to add to; undefined for one the organization doesn't have. Refused once cancelled or failed. */
 async function addable(db: DB, orgId: string, id: string): Promise<Addable | undefined> {
   const row = await db.get<Addable>(
-    `SELECT s.label, s.status, s.baseline_model AS "baselineModel", s.since, s.until,
+    `SELECT s.label, s.status, s.baseline_model AS "baselineModel", s.max_messages AS "maxMessages",
+            s.since, s.until,
             s.settings -> 'scope' AS scope,
             s.sessions_wanted AS "sessionsWanted",
             (SELECT count(*)::int FROM study_sessions x WHERE x.org_id = s.org_id AND x.study_id = s.id AND x.chosen)
@@ -1273,7 +1294,7 @@ export async function studyAddOptions(
   }
   const join = pickScope ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
   const vis = pickScope ? ` AND ${visibleSql(pickScope, bind)}` : ''
-  const [options, left, configsRefused] = await Promise.all([
+  const [options, left, tooLong, configsRefused] = await Promise.all([
     studyOptions(db, orgId, study.since, study.until, pickScope, pricer),
     db.get<{ n: number }>(
       `SELECT count(*)::int AS n
@@ -1285,9 +1306,21 @@ export async function studyAddOptions(
                            WHERE x.org_id = $1 AND x.study_id = $5 AND x.session_id = m.session_id)`,
       leftParams,
     ),
+    db.all<{ turns: number }>(
+      `SELECT turns::int AS turns FROM study_sessions
+        WHERE org_id = $1 AND study_id = $2 AND kept = false AND dropped = 'too_long' AND turns IS NOT NULL
+        ORDER BY turns, session_id`,
+      [orgId, id],
+    ),
     versionsRefusal(db, orgId, id),
   ])
-  return { ...options, limits: { ...options.limits, runs: maxRuns }, sessionsLeft: left?.n ?? 0, configsRefused }
+  return {
+    ...options,
+    limits: { ...options.limits, runs: maxRuns },
+    sessionsLeft: left?.n ?? 0,
+    tooLongTurns: tooLong.map((r) => r.turns),
+    configsRefused,
+  }
 }
 
 export interface StudySessionsToAdd {
@@ -1297,6 +1330,8 @@ export interface StudySessionsToAdd {
   chosen: string[]
   /** How many more to pick at random from its range. */
   sessions: number
+  /** Updated message cap when `sessions > 0`; null disables the cap. */
+  maxMessages?: number | null
   visibleTo?: SessionVisibility
 }
 
@@ -1315,6 +1350,7 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
   if (chosen.length + input.sessions === 0) {
     throw new StudyRefused(400, 'no sessions to add: choose some, or ask for some at random')
   }
+  checkMaxMessages(input.maxMessages)
   // Check caller visibility & runnability first so unopenable ids never leak their titles via `held`.
   const cannot = await unrunnable(db, input.orgId, chosen, input.visibleTo)
   if (cannot) throw new StudyRefused(400, cannot)
@@ -1334,13 +1370,36 @@ export async function addStudySessions(db: DB, input: StudySessionsToAdd): Promi
     throw new StudyRefused(400, `${runs} runs: a study runs at most ${maxRuns} (sessions × configs)`)
   }
 
+  const nextMaxMessages =
+    input.sessions > 0
+      ? input.maxMessages !== undefined
+        ? input.maxMessages
+        : study.sessionsWanted > 0
+          ? study.maxMessages
+          : DEFAULT_MAX_MESSAGES
+      : study.maxMessages
+
   await db.tx(async (tx) => {
     if (!(await reopen(tx, input.orgId, input.id))) throw new StudyRefused(409, ENDED_MEANWHILE)
-    await tx.run(`UPDATE studies SET sessions_wanted = sessions_wanted + $3 WHERE org_id = $1 AND id = $2`, [
-      input.orgId,
-      input.id,
-      input.sessions,
-    ])
+    if (input.sessions > 0) {
+      await tx.run(
+        `UPDATE studies SET sessions_wanted = sessions_wanted + $3, max_messages = $4 WHERE org_id = $1 AND id = $2`,
+        [input.orgId, input.id, input.sessions, nextMaxMessages],
+      )
+      if (nextMaxMessages === null) {
+        await tx.run(
+          `DELETE FROM study_sessions
+            WHERE org_id = $1 AND study_id = $2 AND kept = false AND dropped = 'too_long'`,
+          [input.orgId, input.id],
+        )
+      } else {
+        await tx.run(
+          `DELETE FROM study_sessions
+            WHERE org_id = $1 AND study_id = $2 AND kept = false AND dropped = 'too_long' AND turns <= $3`,
+          [input.orgId, input.id, nextMaxMessages],
+        )
+      }
+    }
     if (chosen.length) {
       // A dropped one is labelled again, as chosen: then it is kept touched or not.
       await tx.run(
@@ -1492,6 +1551,7 @@ interface StudyRow {
   baseDraftId: string | null
   baselineModel: string | null
   sessionsWanted: number
+  maxMessages: number | null
   since: Date | null
   until: Date | null
   settings: StudySettings
@@ -1519,7 +1579,8 @@ interface StudyRow {
 
 const STUDY_COLUMNS = `
   s.id, s.label, s.status, s.rule, s.base_draft_id AS "baseDraftId", s.baseline_model AS "baselineModel",
-  s.sessions_wanted AS "sessionsWanted", s.since, s.until, s.settings, s.force, s.short_reason AS "shortReason",
+  s.sessions_wanted AS "sessionsWanted", s.max_messages AS "maxMessages", s.since, s.until, s.settings, s.force,
+  s.short_reason AS "shortReason",
   s.error, s.select_cost_usd AS "selectCostUsd", s.created_by AS "createdBy", s.created_at AS "createdAt",
   s.finished_at AS "finishedAt",
   (SELECT count(*)::int FROM study_configs c WHERE c.org_id = s.org_id AND c.study_id = s.id) AS configs,
@@ -1916,6 +1977,7 @@ export async function readStudy(
   return {
     ...listItem(row),
     baseDraftId: row.baseDraftId,
+    maxMessages: row.maxMessages,
     since: iso(row.since),
     until: iso(row.until),
     settings: row.settings,

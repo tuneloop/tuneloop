@@ -56,6 +56,8 @@ class Study:
     every_turn: bool = False
     # Non-admin creator scope (`{userId, teamId}`), restricting random session picks.
     scope: dict | None = None
+    # Skip random picks with more than this many user messages on the main thread; None disables the cap.
+    max_messages: int | None = None
 
 
 _CLAIM_STUDY = """
@@ -71,7 +73,7 @@ from (
 ) due
 where s.org_id = due.org_id and s.id = due.id
 returning s.org_id, s.id, s.base_draft_id, s.baseline_model, s.sessions_wanted, s.since, s.until, s.attempts,
-          s.claimed_at, s.settings -> 'scope'
+          s.claimed_at, s.settings -> 'scope', s.max_messages
 """
 
 
@@ -89,7 +91,7 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
     row = conn.execute(_CLAIM_STUDY, {"lease": lease_s, "cap": max_attempts}).fetchone()
     if not row:
         return None
-    org_id, id, base, model, wanted, since, until, attempts, claimed_at, scope = row
+    org_id, id, base, model, wanted, since, until, attempts, claimed_at, scope, max_messages = row
     configs = conn.execute(
         "select draft_id, model from study_configs where org_id = %s and study_id = %s and role = 'candidate'",
         (org_id, id),
@@ -116,6 +118,7 @@ def claim_study(conn, lease_s: float = mining_db.LEASE_STUDY_S, max_attempts: in
         claimed_at,
         every_turn,
         scope if isinstance(scope, dict) else None,
+        max_messages,
     )
 
 
@@ -400,21 +403,37 @@ def finish_picking(conn, st: Study) -> bool:
         "select count(*) from study_sessions where org_id = %s and study_id = %s and chosen",
         (st.org_id, st.id),
     ).fetchone()[0]
+    too_long = conn.execute(
+        "select count(*) from study_sessions where org_id = %s and study_id = %s and dropped = 'too_long'",
+        (st.org_id, st.id),
+    ).fetchone()[0]
+    skipped = f" ({too_long} skipped for length)" if too_long else ""
     if n == 0:
         status, short = "failed", None
-        error = (
-            "no session in its range is touched by its rule and could be run"
-            if not given
-            else "none of the sessions it was given could be run"
-            if not st.sessions_wanted
-            else "none of the sessions it was given could be run, and no session in its range is touched by its rule"
-        )
+        if too_long:
+            error = (
+                f"no session in its range could be run{skipped}"
+                if not given
+                else "none of the sessions it was given could be run"
+                if not st.sessions_wanted
+                else f"none of the sessions it was given could be run, and no session in its range could be kept{skipped}"
+            )
+        else:
+            error = (
+                "no session in its range is touched by its rule and could be run"
+                if not given
+                else "none of the sessions it was given could be run"
+                if not st.sessions_wanted
+                else "none of the sessions it was given could be run, and no session in its range is touched by its rule"
+            )
     else:
         status, error = "running", None
         random = kept_count(conn, st, chosen=False)
+        why = (
+            "its range has no more eligible sessions" if too_long else "its range has no more sessions its rule touches"
+        )
         short = (
-            f"{random} of {st.sessions_wanted}{' at random' if given else ''}: "
-            "its range has no more sessions its rule touches"
+            f"{random} of {st.sessions_wanted}{' at random' if given else ''}: {why}{skipped}"
             if random < st.sessions_wanted
             else None
         )

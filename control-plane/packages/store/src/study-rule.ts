@@ -32,6 +32,9 @@ export const MAX_STUDY_RUNS = 1000
 /** Lower per-study run cap and active-study concurrency cap for non-admin creators. */
 export const MAX_NON_ADMIN_STUDY_RUNS = 100
 export const MAX_NON_ADMIN_ACTIVE_STUDIES = 2
+/** Default and upper bound for skipping long sessions under random sampling. */
+export const DEFAULT_MAX_MESSAGES = 15
+export const MAX_STUDY_MESSAGES = 10_000
 
 export interface StudyEntry {
   /** As a routing rule's `match`: signal name to values. */

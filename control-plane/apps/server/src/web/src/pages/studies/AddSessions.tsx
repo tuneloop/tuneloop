@@ -17,15 +17,23 @@ import { Alert, Label } from '@/components/ui/misc'
 import { money, rangeText } from '../benchmarks/parts'
 import { isSignalStudy } from './results'
 import { SessionChooser } from './SessionChooser'
-import { StudyEstimateBar } from './study-form'
-import { defaultRandomSampleCount } from './study-modal'
+import { SkipLongSessionsRow, StudyEstimateBar } from './study-form'
+import {
+  defaultRandomSampleCount,
+  initialMaxMessagesState,
+  remainingRandomSessions,
+  resolveMaxMessages,
+} from './study-modal'
 
 export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose: () => void; onAdded: () => void }) {
   const bySignals = isSignalStudy(study)
+  const initialMax = useMemo(() => initialMaxMessagesState(study), [study])
   const [chosen, setChosen] = useState<SessionListItem[]>([])
   const [chooserOpen, setChooserOpen] = useState(true)
   const [randomOpen, setRandomOpen] = useState(false)
   const [sessions, setSessions] = useState('0')
+  const [skipLong, setSkipLong] = useState(initialMax.skipLong)
+  const [maxMessages, setMaxMessages] = useState(initialMax.maxMessages)
   const [options, setOptions] = useState<StudyAddOptions | null>(null)
   const [loadError, setLoadError] = useState<Error | null>(null)
   const [error, setError] = useState<Error | null>(null)
@@ -44,10 +52,19 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
 
   const existingSessionIds = useMemo(() => new Set(study.sessions.map((s) => s.sessionId)), [study.sessions])
   const windowClause = useMemo(() => rangeText(study.since, study.until).replace(/^Sessions /, ''), [study])
-  const noRandomLeft = options !== null && options.sessionsLeft <= 0
+  const totalPossibleRandom = options ? options.sessionsLeft + (options.tooLongTurns?.length ?? 0) : 0
+  const noRandomLeft = options !== null && totalPossibleRandom <= 0
 
   const wanted = Math.round(Number(sessions))
   const random = wanted > 0 ? wanted : 0
+  const maxMessagesCheck = resolveMaxMessages({ randomCount: random, skipLong, rawMaxMessages: maxMessages })
+  const eligibleLeft = options
+    ? remainingRandomSessions({
+        sessionsLeft: options.sessionsLeft,
+        tooLongTurns: options.tooLongTurns,
+        maxMessages: !skipLong ? null : 'invalid' in maxMessagesCheck ? 0 : maxMessagesCheck.value,
+      })
+    : null
   const showRandom = randomOpen || random > 0
   const total = chosen.length + random
   const configs = study.configs.length
@@ -87,20 +104,28 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
         ? options.unready
         : !(wanted >= 0)
           ? 'Random session count must be 0 or greater.'
-          : random > 0 && noRandomLeft
-            ? 'No unstudied sessions remain in this study’s range.'
-            : total < 1
-              ? 'Choose at least one session.'
-              : runs > options.limits.runs
-                ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
-                : null
+          : 'invalid' in maxMessagesCheck
+            ? 'Message limit must be an integer of 1 or greater.'
+            : random > 0 && (eligibleLeft ?? 0) <= 0
+              ? (options.tooLongTurns?.length ?? 0) > 0 && skipLong
+                ? 'No unstudied sessions within this message limit remain — raise or uncheck the limit to include skipped sessions.'
+                : 'No unstudied sessions remain in this study’s range.'
+              : total < 1
+                ? 'Choose at least one session.'
+                : runs > options.limits.runs
+                  ? `${runs} runs exceeds the limit of ${options.limits.runs} per study.`
+                  : null
 
   async function submit() {
-    if (why) return
+    if (why || 'invalid' in maxMessagesCheck) return
     setBusy(true)
     setError(null)
     try {
-      await studiesApi.addSessions(study.id, { chosen: chosen.map((s) => s.id), sessions: random })
+      await studiesApi.addSessions(study.id, {
+        chosen: chosen.map((s) => s.id),
+        sessions: random,
+        ...(random > 0 ? { maxMessages: maxMessagesCheck.value } : {}),
+      })
       onAdded()
     } catch (e) {
       setError(e as Error)
@@ -112,7 +137,7 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
     if (noRandomLeft) return
     setRandomOpen(true)
     if (!(Math.round(Number(sessions)) > 0)) {
-      setSessions(String(defaultRandomSampleCount(options?.sessionsLeft)))
+      setSessions(String(defaultRandomSampleCount(eligibleLeft || totalPossibleRandom)))
     }
     if (chosen.length === 0) setChooserOpen(false)
   }
@@ -212,14 +237,14 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
           />
 
           {showRandom ? (
-            <div className="flex flex-col gap-1.5 rounded-control border border-border bg-muted/25 px-3 py-2.5">
+            <div className="flex flex-col gap-2 rounded-control border border-border bg-muted/25 px-3 py-2.5">
               <div className="flex flex-wrap items-center gap-2 text-[13px]">
                 <span className="text-muted-fg">Sample</span>
                 <Input
                   aria-label="Random session count"
                   type="number"
                   min={1}
-                  max={options?.sessionsLeft || undefined}
+                  max={(eligibleLeft ?? options?.sessionsLeft) || undefined}
                   className="h-8 w-[76px] font-mono text-[13px]"
                   value={sessions}
                   onChange={(e) => setSessions(e.target.value)}
@@ -233,11 +258,17 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
                   Remove
                 </button>
               </div>
+              <SkipLongSessionsRow
+                skipLong={skipLong}
+                onSkipLongChange={setSkipLong}
+                maxMessages={maxMessages}
+                onMaxMessagesChange={setMaxMessages}
+              />
               <div className="text-[12px] text-muted-fg">
-                {options ? (
+                {options && eligibleLeft !== null ? (
                   <>
-                    <b className="font-mono text-fg">{options.sessionsLeft}</b> unstudied{' '}
-                    {options.sessionsLeft === 1 ? 'session' : 'sessions'} remaining in range
+                    <b className="font-mono text-fg">{eligibleLeft}</b> unstudied{' '}
+                    {eligibleLeft === 1 ? 'session' : 'sessions'} remaining in range
                     {options.sessions.meanCostUsd !== null ? (
                       <> · {money(options.sessions.meanCostUsd)} avg spend</>
                     ) : null}

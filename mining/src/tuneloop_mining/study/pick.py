@@ -109,9 +109,19 @@ def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Coun
     sides: list[Side] = [*st.candidates, *([m] for m in st.models)]
     kept = db.kept_count(conn, st, chosen=False)  # those picked at random
     while picked := db.pick_sessions(conn, st, BATCH, more=kept < st.sessions_wanted):
+        lengths = (
+            {p.session_id: count(st.org_id, p.session_id) for p in picked if not p.chosen}
+            if st.max_messages is not None
+            else {}
+        )
+        to_label = [
+            p.session_id
+            for p in picked
+            if p.chosen or st.max_messages is None or lengths[p.session_id] <= st.max_messages
+        ]
         routes: dict[str, dict[str, dict[str, list[str]]]] = {}
-        if drafts:
-            answer = label(st.org_id, [p.session_id for p in picked], drafts)
+        if drafts and to_label:
+            answer = label(st.org_id, to_label, drafts)
             db.add_select_cost(conn, st, answer.spent_usd)
             routes = answer.routes
         if not db.renew_study(conn, st):
@@ -119,19 +129,23 @@ def _pick(conn, st: db.Study, label: labels.Label, resolve: Resolve, count: Coun
         for p in picked:
             if not p.chosen and kept >= st.sessions_wanted:
                 continue  # handed back below, never looked at
-            if drafts:
-                t = touch(routes.get(p.session_id) or {}, sides, baseline, st.every_turn)
-            else:  # every turn goes to each side's one model, at the candidates' effort
-                turns = count(st.org_id, p.session_id)
-                t = Touch(turns, turns if st.every_turn or any(side != baseline for side in sides) else 0)
-            dropped = detail = repo = None
-            if t.touched == 0 and not p.chosen:
-                dropped = "untouched"
+            if not p.chosen and st.max_messages is not None and lengths[p.session_id] > st.max_messages:
+                t = Touch(lengths[p.session_id], 0)
+                dropped, detail, repo = "too_long", None, None
             else:
-                try:
-                    repo = resolve(st.org_id, p.session_id)
-                except StartError as e:
-                    dropped, detail = "no_start", str(e)[:500]
+                if drafts:
+                    t = touch(routes.get(p.session_id) or {}, sides, baseline, st.every_turn)
+                else:  # every turn goes to each side's one model, at the candidates' effort
+                    turns = lengths[p.session_id] if p.session_id in lengths else count(st.org_id, p.session_id)
+                    t = Touch(turns, turns if st.every_turn or any(side != baseline for side in sides) else 0)
+                dropped = detail = repo = None
+                if t.touched == 0 and not p.chosen:
+                    dropped = "untouched"
+                else:
+                    try:
+                        repo = resolve(st.org_id, p.session_id)
+                    except StartError as e:
+                        dropped, detail = "no_start", str(e)[:500]
             if not db.record_session(
                 conn,
                 st,

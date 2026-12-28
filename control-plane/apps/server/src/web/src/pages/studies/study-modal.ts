@@ -5,7 +5,7 @@
  * Kept free of runtime `@/` path aliases so Vitest can import this module
  * directly in Node.
  */
-import { unservedModels, type StudyBase } from '../../lib/study-rule'
+import { DEFAULT_MAX_MESSAGES, MAX_STUDY_MESSAGES, unservedModels, type StudyBase } from '../../lib/study-rule'
 
 export interface FormattedModelOption {
   /** Full `<provider>/<model>` reference sent to the API. */
@@ -148,4 +148,56 @@ export function baseHasUnservedModels(base: StudyBase | null, servableModels: re
 export function defaultRandomSampleCount(pickable: number | null | undefined): number {
   if (pickable != null && pickable > 0) return Math.min(5, pickable)
   return 5
+}
+
+/**
+ * Initial checkbox and number input state for `"Skip sessions longer than [15] messages"`:
+ * checked at 15 by default for new studies and existing studies that only had hand-chosen
+ * sessions so far; otherwise mirrors the study's active random-sampling setting.
+ */
+export function initialMaxMessagesState(study?: {
+  sessionsWanted: number
+  sessionsChosen: number
+  maxMessages: number | null
+}): { skipLong: boolean; maxMessages: string } {
+  if (!study || study.sessionsWanted <= study.sessionsChosen) {
+    return { skipLong: true, maxMessages: String(DEFAULT_MAX_MESSAGES) }
+  }
+  return {
+    skipLong: study.maxMessages !== null,
+    maxMessages: String(study.maxMessages ?? DEFAULT_MAX_MESSAGES),
+  }
+}
+
+/**
+ * Parses the message cap to send on study creation or add-sessions:
+ * `null` when random sampling or `skipLong` is off, `{ value: n }` for an integer
+ * in `[1, MAX_STUDY_MESSAGES]`, or `{ invalid: true }` otherwise.
+ */
+export function resolveMaxMessages(params: {
+  randomCount: number
+  skipLong: boolean
+  rawMaxMessages: string
+}): { value: number | null } | { invalid: true } {
+  if (params.randomCount <= 0 || !params.skipLong) return { value: null }
+  const trimmed = params.rawMaxMessages.trim()
+  if (!/^\d+$/.test(trimmed)) return { invalid: true }
+  const n = Number(trimmed)
+  if (!Number.isInteger(n) || n < 1 || n > MAX_STUDY_MESSAGES) return { invalid: true }
+  return { value: n }
+}
+
+/**
+ * Remaining sessions available to sample at random under `maxMessages`: uninspected
+ * sessions in range (`sessionsLeft`) plus any sessions previously skipped solely for
+ * length (`tooLongTurns`) that now fit within `maxMessages` (or all of them when `null`).
+ */
+export function remainingRandomSessions(params: {
+  sessionsLeft: number
+  tooLongTurns?: readonly number[]
+  maxMessages: number | null
+}): number {
+  const turns = params.tooLongTurns ?? []
+  const reopened = params.maxMessages === null ? turns.length : turns.filter((t) => t <= params.maxMessages!).length
+  return params.sessionsLeft + reopened
 }

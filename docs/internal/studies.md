@@ -1,6 +1,6 @@
 # Studies: a rule, the sessions it touches, and a run of each under each config
 
-Status (2026-12-11): built in PR #143, merged 2026-11-10, and running in prod
+Status (2026-12-28): built in PR #143, merged 2026-11-10, and running in prod
 since then. See [Implementation notes](#implementation-notes) for the calls
 the design left open. It covers pieces 2 to 4 of
 [session-config-replay.md](session-config-replay.md). Grading, judging and
@@ -17,7 +17,8 @@ built under AL-212. Built since, each in its section below:
 - Kubernetes sandboxes (#239, 11-27);
 - Antigravity as a fifth harness (#292 to #295, migration 076, 12-09);
 - the tab opened to every role, each study held to the sessions its maker
-  may open (#297, 12-09).
+  may open (#297, 12-09);
+- skipping long sessions when sampling at random (migration 078, 12-28).
 
 Task mining and the old Benchmarks tab were removed in #213 (2026-11-17), so
 studies are the only replay. The tab's pages were reworked in #290 and #299;
@@ -269,7 +270,13 @@ dataset, and works through it a few sessions at a time:
    from the sessions its maker may open, their own and, for a team lead,
    their team's at the session's start (`studies.settings.scope`,
    `study/db.py` `_pick_sql`; #297).
-2. **Label** their turns with
+2. **Skip long random picks, then label** the rest. When `studies.max_messages`
+   is set (15 by default under random sampling; null turns the cap off), a
+   random pick whose main thread has more developer messages
+   (`Document.turns` over `Document.asks`) than `max_messages` is dropped at
+   once as `too_long`, before `router labels` is asked, and replaced by another
+   random pick while the range has any left. Sessions chosen by hand ignore
+   `max_messages`. The remaining sessions' turns are labelled with
    `router labels --org … --sessions … --drafts <config>,…`, the base's
    draft first with a current-routing baseline. The labels come back as
    without drafts, and for each turn, so does the list each draft's routing
@@ -451,9 +458,11 @@ two loops the way task mining and replay split:
     less of the session than the run beside them.
   - generous time limits, since a whole session is longer than a task: 2
     hours per agent run (a task cell's was 30 minutes) and a 24-hour sandbox
-    (a task cell's was 3 hours), in `cell.SESSION_LIMITS`. No session is
-    dropped for its length. The lease is 4 hours (`STUDY_RUN_LEASE_S`): it
-    is renewed after every agent run, so it outlasts any one run.
+    (a task cell's was 3 hours), in `cell.SESSION_LIMITS`. A kept session
+    runs to completion whatever its length (random picks above the study's
+    message cap are skipped at pick time). The lease is 4 hours
+    (`STUDY_RUN_LEASE_S`): it is renewed after every agent run, so it
+    outlasts any one run.
 
   - the verifier phase runs: the candidate's patches, and the tests on the
     final tree, which piece 5 hands the grader. For now it takes the patches
@@ -819,9 +828,13 @@ made, unless it was cancelled or failed. The user's calls (2026-11-18):
   pages read it only to tell a study of models alone from one routed by
   signals (`isSignalStudy`, #290).
 - **Add sessions** takes sessions chosen by hand (from any time, kept touched
-  or not, as a new study's are) and how many more to pick at random from the
-  study's own range. A session it dropped before is taken back as chosen; one
-  it holds is refused, named by its title.
+  or not and whatever their length, as a new study's are) and how many more to
+  pick at random from the study's own range, with the same `maxMessages` option
+  (defaulting to the study's cap, or 15 when random sampling wasn't used yet).
+  Raising or clearing `maxMessages` returns sessions previously dropped only as
+  `too_long` that fit within the new cap back to the random pool. A session it
+  dropped before is also taken back when chosen by hand; one it holds is
+  refused, named by its title.
 - **Add configs** takes a rule, as New study does, and adds the combinations
   it makes, less those the study runs already (the same identity) and any that
   is its baseline. The dialog previews which, by `runsAlready` and
@@ -1123,8 +1136,8 @@ the rows and the mining service works them. The migration is
   (the one-model baseline) a model, with what each entry took, a label and a
   position.
 - **`study_sessions`**: every session picked, kept or not, with why it was
-  dropped (`untouched` or `no_start`, plus the detail), its turns and its
-  touched turns.
+  dropped (`untouched`, `no_start` or `too_long`, plus the detail), its turns
+  and its touched turns.
 - **`session_prep`**: a session's prep per version, shared by every study:
   the snapshot key, the two halves and (migration 050) its reference, a
   patch per branch, with its flags. The row is its own claim (status, lease, attempts), as a
@@ -1162,6 +1175,8 @@ the rows and the mining service works them. The migration is
   a study's prep reuses ("Every session's reference";
   [artifacts.md](artifacts.md) §5).
 - **076** lets `study_runs.harness` be `antigravity` (#295).
+- **078** adds `studies.max_messages`, the random-sampling message cap ("Picking
+  sessions").
 
 ## Control plane
 
@@ -1209,10 +1224,12 @@ right to read every session):
   - `defaults.rubrics`: the grading and judging a study starts from
     (`mining_defaults`), null until the mining service has started.
 - **`POST /api/studies`** takes
-  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, chosen?, since, until, settings, effort?: {baseline?, candidates?}, force?, rubrics?: {grading: {session, session_answer}, judging: {session, session_answer}}}`
+  `{label, rule, base?: {default, rules}, baseline: {routing: true} | {model}, sessions, maxMessages?, chosen?, since, until, settings, effort?: {baseline?, candidates?}, force?, rubrics?: {grading: {session, session_answer}, judging: {session, session_answer}}}`
   and answers 201 with `{study}`. `base` is the lists a current-routing
   baseline runs; without it, the published routing's. `sessions` is how many
-  to pick at random (0 or more), and `chosen` the session ids chosen by hand.
+  to pick at random (0 or more), `maxMessages` caps random picks by user
+  message count (defaulting to 15 when `sessions > 0`, null to disable, and
+  ignored when `sessions` is 0), and `chosen` is the session ids chosen by hand.
   An effort left out or null is the harness's own; one that isn't a rung is
   a 400.
   - It is a **400** when the body is malformed, when an entry's `match` fails
@@ -1256,10 +1273,11 @@ right to read every session):
   renewal), and retires its drafts.
 - **`GET /api/studies/:id/options`** is what adding to a study can take
   (AL-286): the New study options over its range, how many sessions in it the
-  study hasn't picked (`sessionsLeft`), and why configs can't be added
-  (`configsRefused`), or null.
-- **`POST /api/studies/:id/sessions`** takes `{chosen, sessions}` and
-  **`POST /api/studies/:id/configs`** takes `{rule}` ("Adding to a study"),
+  study hasn't picked (`sessionsLeft`), the message counts of sessions
+  previously skipped only for length (`tooLongTurns`), and why configs can't be
+  added (`configsRefused`), or null.
+- **`POST /api/studies/:id/sessions`** takes `{chosen, sessions, maxMessages?}`
+  and **`POST /api/studies/:id/configs`** takes `{rule}` ("Adding to a study"),
   each answering `{study}`. A 404 for no such study; a 409 for a cancelled or
   failed one, for configs on runs made at older versions, and for an
   organization that is `unready`; a 400 for what was asked (a session the
@@ -1363,7 +1381,9 @@ Test first throughout.
 - **No signal filters.** The range is on session start.
 - **Random among touched sessions.** Exposure is recorded, not picked on.
 - **Agent runs: one per user turn,** with generous time limits. No session
-  is dropped for its length yet.
+  was dropped for its length at first; since migration 078, random sampling
+  skips sessions over 15 messages by default (editable, or turned off), while
+  hand-chosen sessions always run.
 - **The old code stays.** The Benchmarks tab and task mining are untouched.
   (Both were removed on 2026-11-17, and this tab renamed Session Replay,
   then Benchmarks on 2026-12-01.)

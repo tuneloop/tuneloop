@@ -4,7 +4,10 @@ import {
   defaultRandomSampleCount,
   filterCandidateChoices,
   formatModelChoices,
+  initialMaxMessagesState,
   pruneBaselineCollision,
+  remainingRandomSessions,
+  resolveMaxMessages,
   suggestedStudyName,
 } from './study-modal'
 
@@ -181,5 +184,41 @@ describe('suggestedStudyName', () => {
         dayLabel: 'Dec 9',
       }),
     ).toBe('gpt-5.4 +2 vs claude-sonnet-4-6 · Dec 9')
+  })
+})
+
+describe('maxMessages modal state helpers', () => {
+  it('defaults to checked at 15 for new studies and chosen-only existing studies, and preserves an existing random sampling setting', () => {
+    expect(initialMaxMessagesState()).toEqual({ skipLong: true, maxMessages: '15' })
+    expect(initialMaxMessagesState({ sessionsWanted: 2, sessionsChosen: 2, maxMessages: null })).toEqual({
+      skipLong: true,
+      maxMessages: '15',
+    })
+    expect(initialMaxMessagesState({ sessionsWanted: 6, sessionsChosen: 1, maxMessages: 25 })).toEqual({
+      skipLong: true,
+      maxMessages: '25',
+    })
+    expect(initialMaxMessagesState({ sessionsWanted: 5, sessionsChosen: 0, maxMessages: null })).toEqual({
+      skipLong: false,
+      maxMessages: '15',
+    })
+  })
+
+  it('resolves maxMessages only when random sampling and skipLong are active, flagging invalid thresholds', () => {
+    expect(resolveMaxMessages({ randomCount: 0, skipLong: true, rawMaxMessages: '' })).toEqual({ value: null })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: false, rawMaxMessages: 'abc' })).toEqual({ value: null })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: '15' })).toEqual({ value: 15 })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: ' 20 ' })).toEqual({ value: 20 })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: '0' })).toEqual({ invalid: true })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: '-3' })).toEqual({ invalid: true })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: '1.5' })).toEqual({ invalid: true })
+    expect(resolveMaxMessages({ randomCount: 5, skipLong: true, rawMaxMessages: '' })).toEqual({ invalid: true })
+  })
+
+  it('counts previously skipped too_long sessions back into remaining capacity when raised or unchecked', () => {
+    const base = { sessionsLeft: 1, tooLongTurns: [18, 24, 40] }
+    expect(remainingRandomSessions({ ...base, maxMessages: 15 })).toBe(1)
+    expect(remainingRandomSessions({ ...base, maxMessages: 24 })).toBe(3)
+    expect(remainingRandomSessions({ ...base, maxMessages: null })).toBe(4)
   })
 })
