@@ -1001,13 +1001,13 @@ _SESSION_RUNS_ENDED = """x.kept
 
 
 def running_studies(conn) -> list[Judged]:
-    """Running studies that have at least one kept session whose own runs have all ended, locked in `(org_id, id)`
-    order (matching `close_studies`) so concurrent worker threads queue each study's comparisons one at a time."""
+    """Running studies that have at least one kept session whose own runs have all ended, locked with `skip locked` so
+    a worker never waits on a study another thread is already queuing or closing."""
     rows = conn.execute(
         "select s.org_id, s.id from studies s "
         f"where s.status = 'running' and exists (select 1 from study_sessions x "
         f"where x.org_id = s.org_id and x.study_id = s.id and {_SESSION_RUNS_ENDED}) "
-        "order by s.org_id, s.id for update"
+        "order by s.org_id, s.id for update skip locked"
     ).fetchall()
     return _judged(conn, rows)
 
@@ -1131,17 +1131,17 @@ class Comparison:
     judging: dict | None = None
 
 
-# A study's repo image being worked out or built on local Docker within the hour (`references._BUILDING_ON_DOCKER`,
+# A study's repo image being worked out or built on local Docker within its lease (`references._BUILDING_ON_DOCKER`,
 # AL-292): outside `_SANDBOXES`, on the same laptop engine, so no comparison starts beside it there either.
-_DOCKER_RECIPE_BUSY = """(o.provider = 'docker' and (
+_DOCKER_RECIPE_BUSY = f"""(o.provider = 'docker' and (
     exists (select 1 from sandbox_recipes b
              where b.org_id = o.org_id
-               and ((b.status = 'queued' and b.created_at > now() - interval '1 hour')
-                    or (b.status = 'running' and b.claimed_at > now() - interval '1 hour')))
+               and ((b.status = 'queued' and b.created_at > now() - make_interval(secs => {recipe.LEASE_S}))
+                    or (b.status = 'running' and b.claimed_at > now() - make_interval(secs => {recipe.LEASE_S}))))
  or exists (select 1 from recipe_requests q
              where q.org_id = o.org_id
-               and ((q.status = 'queued' and q.created_at > now() - interval '1 hour')
-                    or (q.status = 'running' and q.claimed_at > now() - interval '1 hour')))))"""
+               and ((q.status = 'queued' and q.created_at > now() - make_interval(secs => {recipe.REQUEST_LEASE_S}))
+                    or (q.status = 'running' and q.claimed_at > now() - make_interval(secs => {recipe.REQUEST_LEASE_S}))))))"""
 
 # A comparison its claim takes, once its organization has spare sandbox capacity with no run or prep waiting (`c` its
 # study_comparisons row, `s` its study): while `running` or `judging`, sharing the study's `parallel` cap with any

@@ -710,3 +710,82 @@ def test_adding_configs_to_a_study_that_already_has_comparisons_judges_only_the_
         "select ratings from replay_ratings where pool = 'study:std_1' and metric = 'combined'"
     ).fetchone()
     assert set(combined) == {"std_1-b", "std_1-c", "std_1-d"}
+
+
+def test_concurrent_closing_passes_do_not_deadlock(conn, monkeypatch):  # noqa: F811
+    """Worker 1 closes completed std_2, then std_1 (< std_2) finishes its last run so Worker 2 locks std_1 and waits
+    on std_2 in `close_studies`; Worker 1's `running_studies` skips locked std_1 instead of deadlocking."""
+    import threading
+
+    seed(conn, Blobs(), configs=("std_1-b", "std_1-c"), sessions=("s1", "s2"))
+    conn.execute(
+        "update study_runs set status = 'running', claimed_at = now(), score = null, finished_at = null "
+        "where id = 'srun_s2_c'"
+    )
+    conn.execute(
+        "insert into studies (org_id, id, label, rule, baseline_model, sessions_wanted, settings, created_by, status) "
+        "values ('o1', 'std_2', 'l2', '{}', 'bedrock/m0', 1, '{\"parallel\": 4}', 'u', 'running')"
+    )
+    conn.execute(
+        "insert into study_sessions (org_id, study_id, session_id, kept, labelled_at) "
+        "values ('o1', 'std_2', 's1', true, now())"
+    )
+    for n, c in enumerate(("std_2-b", "std_2-c")):
+        conn.execute(
+            "insert into study_configs (org_id, study_id, id, role, model, label, position) "
+            "values ('o1', 'std_2', %s, %s, %s, %s, %s)",
+            (c, "baseline" if n == 0 else "candidate", f"bedrock/m{n}", c, n),
+        )
+        conn.execute(
+            "insert into study_runs (org_id, id, study_id, session_id, config_id, harness, status, score, finished_at) "
+            "values ('o1', %s, 'std_2', 's1', %s, 'claude-code', 'ok', 0.8, now())",
+            (f"srun_2_{c[-1]}", c),
+        )
+
+    schema = conn.execute("select current_schema()").fetchone()[0]
+    opts = f"-c search_path={schema}"
+    real_running = db.running_studies
+    errors: list[BaseException] = []
+    other_thread: list[threading.Thread] = []
+
+    def interleaved_running(c):
+        if other_thread:
+            return real_running(c)
+        with psycopg.connect(URL, autocommit=True, options=opts) as finisher:
+            finisher.execute(
+                "update study_runs set status = 'ok', score = 0.7, finished_at = now() where id = 'srun_s2_c'"
+            )
+        other = psycopg.connect(URL, autocommit=True, options=opts)
+
+        def run_other():
+            try:
+                judging.close(other)
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                other.close()
+
+        t = threading.Thread(target=run_other)
+        other_thread.append(t)
+        t.start()
+        # Wait until Worker 2 holds std_1 and is blocked on Worker 1's lock on std_2.
+        with psycopg.connect(URL, autocommit=True, options=opts) as probe:
+            for _ in range(100):
+                waiting = probe.execute(
+                    "select count(*) from pg_locks where not granted and relation = 'studies'::regclass"
+                ).fetchone()[0]
+                if waiting:
+                    break
+                t.join(0.02)
+        return real_running(c)
+
+    monkeypatch.setattr(db, "running_studies", interleaved_running)
+    judging.close(conn)
+    other_thread[0].join(10)
+    assert not other_thread[0].is_alive()
+    assert errors == []
+    assert dict(conn.execute("select id, status from studies order by id").fetchall()) == {
+        "std_1": "judging",
+        "std_2": "judging",
+    }
+    assert len(comparisons(conn)) == 3

@@ -1391,7 +1391,15 @@ def test_at_a_cap_of_one_runs_and_preps_always_go_before_a_running_studys_compar
     assert second_run is not None and second_run.session_id == "s-2"
     db.finish_run(conn, second_run, status="ok", seconds=30.0, score=0.6, verdict="partial")
 
-    # With no prep or run waiting, s-1's comparison claims the one sandbox while std_1 is still running.
+    # A running Docker repo build 70m into its 130m lease still holds off comparisons on the one machine.
+    save_recipe(conn, "acme/app")
+    conn.execute(
+        "update sandbox_recipes set status = 'running', claimed_at = now() - interval '70 minutes', attempts = 1"
+    )
+    assert db.claim_comparison(conn, VERSION) is None, "a Docker recipe build within its 130m lease is still busy"
+    conn.execute("update sandbox_recipes set status = 'ready', image_ref = 'sha256:app-1', claimed_at = null")
+
+    # With no prep, run or Docker build waiting, s-1's comparison claims the one sandbox while std_1 is still running.
     cmp = db.claim_comparison(conn, VERSION)
     assert cmp is not None and cmp.session_id == "s-1"
 
