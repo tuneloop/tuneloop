@@ -3910,8 +3910,10 @@ async fn relay(
             // Whether this is a stream is the response's answer, not the
             // request's. `"stream": true` can sit past the peek window in a
             // 150KB body, and a bigger window only moves the cliff; the
-            // content-type is authoritative and costs nothing.
-            in_flight.stream = is_event_stream(&headers);
+            // content-type is authoritative when present. Without it (as on
+            // Codex subscriptions), capture checks the recorded response prefix
+            // off the request path once the bytes have arrived.
+            in_flight.stream = is_event_stream(&headers).unwrap_or(false);
 
             // The name this response reports as its model. A translated
             // response has no provider bytes to echo, so the gateway writes one
@@ -4071,12 +4073,14 @@ async fn relay(
     })
 }
 
-/// Whether the upstream is sending server-sent events.
-fn is_event_stream(headers: &HeaderMap) -> bool {
-    headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
+/// Whether the upstream declares server-sent events. A missing header leaves
+/// detection to capture, which can inspect the response without delaying it.
+fn is_event_stream(headers: &HeaderMap) -> Option<bool> {
+    headers.get(http::header::CONTENT_TYPE).map(|value| {
+        value
+            .to_str()
+            .is_ok_and(|value| value.starts_with("text/event-stream"))
+    })
 }
 
 /// Response headers as we store them: everything the upstream sent, with any
@@ -4086,9 +4090,15 @@ fn stored_headers(
     extra_sensitive: &[String],
 ) -> std::collections::BTreeMap<String, String> {
     redact_headers_with(
-        headers
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?))),
+        headers.iter().filter_map(|(name, value)| {
+            // Preserve content-type's presence even if its value is not
+            // readable: capture must only sniff when the header is absent.
+            let value = value
+                .to_str()
+                .ok()
+                .or_else(|| (name == http::header::CONTENT_TYPE).then_some(""))?;
+            Some((name.as_str(), value))
+        }),
         extra_sensitive,
     )
 }
@@ -4461,16 +4471,166 @@ mod tests {
 
     #[test]
     fn a_streamed_response_is_recognised_from_its_content_type() {
-        assert!(is_event_stream(&content_type("text/event-stream")));
-        assert!(is_event_stream(&content_type(
-            "text/event-stream; charset=utf-8"
-        )));
+        assert_eq!(
+            is_event_stream(&content_type("text/event-stream")),
+            Some(true)
+        );
+        assert_eq!(
+            is_event_stream(&content_type("text/event-stream; charset=utf-8")),
+            Some(true)
+        );
     }
 
     #[test]
     fn a_json_response_is_not_a_stream() {
-        assert!(!is_event_stream(&content_type("application/json")));
-        assert!(!is_event_stream(&HeaderMap::new()));
+        assert_eq!(
+            is_event_stream(&content_type("application/json")),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_missing_content_type_leaves_stream_detection_to_capture() {
+        assert_eq!(is_event_stream(&HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn an_unreadable_content_type_is_still_an_explicit_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_eq!(is_event_stream(&headers), Some(false));
+        assert!(stored_headers(&headers, &[]).contains_key("content-type"));
+    }
+
+    #[tokio::test]
+    async fn a_codex_subscription_without_content_type_records_tokens_and_nominal_cost() {
+        use http_body_util::StreamBody;
+        use std::time::Duration;
+        use tower::ServiceExt;
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(2);
+        let source = Arc::new(std::sync::Mutex::new(Some(rx)));
+        let stub = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let rx = source.lock().unwrap().take().unwrap();
+                async move {
+                    let frames = futures_util::stream::unfold(rx, |mut rx| async {
+                        rx.recv().await.map(|bytes| {
+                            (
+                                Ok::<_, std::convert::Infallible>(http_body::Frame::data(bytes)),
+                                rx,
+                            )
+                        })
+                    });
+                    // Body::new adds no content-type, matching the Codex endpoint.
+                    Response::new(axum::body::Body::new(StreamBody::new(frames)))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { axum::serve(listener, stub).await });
+        let config = tuneloop_core::config::Config::from_yaml(
+            &format!(
+                "providers:\n  - id: openai-subscription\n    wire: openai_responses\n    base_url: http://127.0.0.1:{port}\n    billing: subscription\n    price_list: openai\n    models: [{{id: gpt-5.3-codex, upstream_id: gpt-5.3-codex}}]\naliases: []\n"
+            ),
+            "test",
+        )
+        .unwrap();
+        let providers = config
+            .clone()
+            .resolve(&|_| Ok("test-credential".into()))
+            .unwrap();
+        let (capture, mut records) = crate::capture::for_test();
+        let app = router(AppState {
+            orgs: one_org(config.registry(providers).unwrap(), None),
+            pins: Arc::new(tuneloop_core::pin::LocalPins::default()),
+            prefixes: Arc::new(tuneloop_core::cache::LocalTable::default()),
+            client: crate::client::build(),
+            keys: KeySet::for_tests(TEST_KEY, TENANT),
+            capture: Some(capture),
+            health: Arc::new(LocalHealth::new()),
+            validator_token: TEST_VALIDATOR_TOKEN.into(),
+            blobs: None,
+        });
+        let request = http::Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header(GATEWAY_KEY_HEADER, TEST_KEY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                r#"{"model":"openai-subscription/gpt-5.3-codex","input":"hi","stream":true}"#,
+            ))
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), app.oneshot(request))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(!response.headers().contains_key(http::header::CONTENT_TYPE));
+        let mut body = response.into_body();
+
+        // The client gets even a partial SSE field before the rest arrives.
+        tx.send(Bytes::from_static(b"ev")).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), body.frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(&first[..], b"ev");
+        let rest = concat!(
+            "ent: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_codex\"}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_codex\",\"status\":\"completed\",\"usage\":{\"input_tokens\":53781,\"input_tokens_details\":{\"cached_tokens\":48209},\"output_tokens\":176}}}\n\n"
+        );
+        tx.send(Bytes::from_static(rest.as_bytes())).await.unwrap();
+        drop(tx);
+        let remaining = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(body, 64 * 1024),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&remaining[..], rest.as_bytes());
+
+        let captured = tokio::time::timeout(Duration::from_secs(2), records.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            captured.response_body,
+            [first.as_ref(), rest.as_bytes()].concat()
+        );
+        assert!(!captured.response_headers.contains_key("content-type"));
+        let record = crate::capture::build_record_for_test(&captured);
+        assert!(record.stream);
+        assert_eq!(
+            record.usage.source,
+            tuneloop_core::record::UsageSource::Reported
+        );
+        assert_eq!(record.usage.input_tokens, 5572);
+        assert_eq!(record.usage.cache_read_tokens, 48209);
+        assert_eq!(record.usage.output_tokens, 176);
+        assert_eq!(record.stop_reason.as_deref(), Some("completed"));
+        assert_eq!(record.upstream_message_id.as_deref(), Some("resp_codex"));
+        assert_eq!(record.sse_event_count, 2);
+        assert!(!record.client_aborted);
+        assert_eq!(
+            record.cost.basis,
+            Some(tuneloop_core::pricing::CostBasis::Notional)
+        );
+        assert!(
+            record.cost.usd.is_some_and(|usd| usd > 0.0),
+            "{:?}",
+            record.cost
+        );
+        server.abort();
     }
 
     /// The `optional` provider case. It stays routable so a request for its

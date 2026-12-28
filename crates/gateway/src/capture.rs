@@ -693,6 +693,19 @@ pub struct Captured {
 }
 
 impl Captured {
+    /// Some upstreams, including Codex subscriptions, omit content-type. Check
+    /// the captured prefix only in that case, after relaying the bytes, so a
+    /// field split across network frames is still recognised without buffering
+    /// the live response. Explicit headers and Bedrock frames keep their own
+    /// stream classification.
+    fn enrich_from_bytes(&mut self) {
+        self.in_flight.enrich_from_gemini_bytes();
+        if !self.in_flight.event_stream && !self.response_headers.contains_key("content-type") {
+            let prefix = self.response_body.trim_ascii_start();
+            self.in_flight.stream = prefix.starts_with(b"event:") || prefix.starts_with(b"data:");
+        }
+    }
+
     /// When the provider told us what it was holding.
     ///
     /// The fallback is unreachable rather than approximate: a response with no
@@ -799,8 +812,9 @@ async fn run(
     // costs a live request nothing. See `crate::shadow`.
     let shadow = crate::shadow::RoutingShadow::new(prefix_table, pin_table);
     while let Some(mut captured) = rx.recv().await {
-        captured.in_flight.enrich_from_gemini_bytes();
+        captured.enrich_from_bytes();
         let mut record = build_record(&captured);
+        warn_if_usage_missing(&record);
         mark_health(
             // Off the record, not off a gateway key: this runs detached, after
             // the response, and the key is long gone. One org's 429 must not
@@ -831,6 +845,31 @@ async fn run(
         ) {
             tracing::error!(id = %record.id, %error, "failed to append to the spool");
         }
+    }
+}
+
+/// Completed generations should report usage, even on a subscription. Keep
+/// cancellations, failed replies, token counts and unmatched routes quiet.
+fn warn_if_usage_missing(record: &CaptureRecord) {
+    let path = record.path.split('?').next().unwrap_or(&record.path);
+    if (200..300).contains(&record.status)
+        && record.usage.source != UsageSource::Reported
+        && !record.client_aborted
+        && record.error_kind.is_none()
+        && !record.unmatched_route
+        && !path.ends_with("/count_tokens")
+        && !path.ends_with(":countTokens")
+    {
+        tracing::warn!(
+            id = %record.id,
+            provider = %record.provider_id,
+            model = %record.model_upstream,
+            path = %record.path,
+            stream = record.stream,
+            response_bytes = record.response_bytes,
+            response_truncated = record.response_truncated,
+            "successful upstream response has no readable usage"
+        );
     }
 }
 
@@ -1080,7 +1119,7 @@ pub(crate) fn build_record_for_test(captured: &Captured) -> CaptureRecord {
         first_byte_at_ms: captured.first_byte_at_ms,
         client_aborted: captured.client_aborted,
     };
-    enriched.in_flight.enrich_from_gemini_bytes();
+    enriched.enrich_from_bytes();
     build_record(&enriched)
 }
 
@@ -2225,6 +2264,109 @@ mod tests {
         assert_eq!(record.stop_reason.as_deref(), Some("end_turn"));
         assert_eq!(record.upstream_message_id.as_deref(), Some("msg_2"));
         assert_eq!(record.sse_event_count, 0);
+    }
+
+    #[test]
+    fn response_prefix_detection_only_fills_in_a_missing_content_type() {
+        for (body, stream) in [
+            (&b"event: response.created\ndata: {}\n\n"[..], true),
+            (&b"data: {}\n\n"[..], true),
+            (&b"\r\ndata: {}\r\n\r\n"[..], true),
+            (&br#"{"message":"data: is only text"}"#[..], false),
+            (&b""[..], false),
+            (&b"eventually not SSE"[..], false),
+        ] {
+            let mut c = captured(false, body);
+            c.enrich_from_bytes();
+            assert_eq!(c.in_flight.stream, stream, "{body:?}");
+        }
+
+        for (content_type, stream) in [
+            ("application/json", false),
+            ("text/plain", false),
+            ("text/event-stream; charset=utf-8", true),
+        ] {
+            let mut c = captured(stream, b"data: {}\n\n");
+            c.response_headers
+                .insert("content-type".into(), content_type.into());
+            c.enrich_from_bytes();
+            assert_eq!(c.in_flight.stream, stream, "{content_type}");
+        }
+
+        let mut bedrock = captured(true, b"binary frames");
+        bedrock.in_flight.event_stream = true;
+        bedrock.enrich_from_bytes();
+        assert!(bedrock.in_flight.stream);
+    }
+
+    #[test]
+    fn a_headerless_json_response_still_records_usage_as_json() {
+        let c = captured(
+            false,
+            br#"{"id":"msg_json","stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":5}}"#,
+        );
+        let record = build_record_for_test(&c);
+        assert!(!record.stream);
+        assert_eq!(record.usage.source, UsageSource::Reported);
+        assert_eq!(record.usage.input_tokens, 13);
+        assert_eq!(record.usage.output_tokens, 5);
+        assert_eq!(record.stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    #[test]
+    fn missing_usage_warns_for_successful_generations() {
+        #[derive(Clone)]
+        struct Log(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log(Arc::default());
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let mut record = build_record(&captured(false, b"{}"));
+            warn_if_usage_missing(&record);
+            record.status = 500;
+            warn_if_usage_missing(&record);
+            record.status = 200;
+            record.client_aborted = true;
+            warn_if_usage_missing(&record);
+            record.client_aborted = false;
+            record.error_kind = Some("stream_error".into());
+            warn_if_usage_missing(&record);
+            record.error_kind = None;
+            record.unmatched_route = true;
+            warn_if_usage_missing(&record);
+            record.unmatched_route = false;
+            for path in [
+                "/v1/messages/count_tokens?beta=true",
+                "/v1beta/models/m:countTokens",
+            ] {
+                record.path = path.into();
+                warn_if_usage_missing(&record);
+            }
+            record.path = "/v1/messages".into();
+            record.usage.source = UsageSource::Reported;
+            warn_if_usage_missing(&record);
+        });
+        let output = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(
+            output.contains("successful upstream response has no readable usage"),
+            "{output}"
+        );
+        assert!(output.contains("provider=anthropic"), "{output}");
     }
 
     /// A body the gateway changed says so on its row, whichever builder the
