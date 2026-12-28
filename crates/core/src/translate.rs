@@ -1864,8 +1864,9 @@ impl StreamFailure {
 
     /// An error object the upstream sent, whichever wire it came on: a chat
     /// chunk's `error`, a Responses `response.failed`'s `response.error`, or a
-    /// Responses `error` event, whose fields sit at the top level.
-    fn from_error(error: &Value) -> Self {
+    /// Responses `error` event, whose fields sit at the top level. Public for
+    /// the Bedrock relay, which has no encoder to see the failure for it.
+    pub fn from_error(error: &Value) -> Self {
         let message = error
             .get("message")
             .and_then(Value::as_str)
