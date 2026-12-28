@@ -19,7 +19,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from tuneloop_mining.llm import Answer, Unavailable, Usage
+from tuneloop_mining.llm import Answer, TooLong, Unavailable, Usage
 from tuneloop_mining.messages import Declined, Reply
 from tuneloop_mining.replay import attachments, db, harness, harness_image, history, rubrics
 from tuneloop_mining.replay import cell as cell_mod
@@ -201,6 +201,9 @@ class SimModel:
             self.test.contexts.append(context)
             self.test.prompts.append(prompt)
             self.test.starts.append(kw.get("starts"))
+            sent = sum(map(len, (*context, prompt)))
+            if self.test.sim_too_long(len(self.test.contexts)):
+                raise TooLong("prompt is too long: 1019583 tokens > 1000000 maximum")
             if self.test.sim_cost:
                 self.test._capture(f"sim-{len(self.test.contexts)}", part, "sim-sess", self.test.sim_cost)
             if self.test.steps:
@@ -208,9 +211,10 @@ class SimModel:
                 if isinstance(step, Exception):  # the model declined, as `llm.Model` raises it
                     raise step
                 return Answer(step, Usage())
+            tokens = int((len(system) + len(json.dumps(tool)) + sent) * self.test.sim_tokens_per_char)
             if "none remain" in prompt:
-                return Answer({"action": "end", "message": "", "why": "done"}, Usage())
-            return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage())
+                return Answer({"action": "end", "message": "", "why": "done"}, Usage(), tokens)
+            return Answer({"action": "send", "message": "use option 2", "why": "fits"}, Usage(), tokens)
         return Answer({"decision": "no_access", "why": "-"}, Usage())
 
 
@@ -243,6 +247,8 @@ class Harness:
         self.contexts = []  # the context blocks of each decision the simulated user was asked for
         self.prompts = []  # and what each was asked, last
         self.starts = []  # and where each of its user messages after the first began
+        self.sim_too_long = lambda n: False  # whether the nth decision asked for is refused as too long
+        self.sim_tokens_per_char = 0  # what the gateway counts a decision's prompt at (0: it says nothing)
         self.sim_cost = sim_cost  # what the gateway prices each of those decisions at
         self.runs, self.asked, self.relay, self.provider = 0, [], None, Provider(self)
         # the gateway's GET /v1/models, by id
@@ -1099,6 +1105,47 @@ def test_the_asks_each_decision_resends_count_against_the_simulated_users_window
     budget = window * cell_mod.SIM_CONTEXT_AT * history.CHARS_PER_TOKEN
     assert [sum(len(c) for c in context) <= budget for context in h.contexts] == [True, True, True], "and the final"
     assert h.starts[1] == [], "the squeeze rewrote the blocks the first decision was sent: one message again"
+
+
+@pytest.mark.parametrize("tokens_per_char, squeezed", [(1 / 3, False), (5, True)])
+def test_the_simulated_users_budget_follows_the_tokens_its_prompts_were_counted_at(conn, tokens_per_char, squeezed):
+    """A long session ran to 2.35 characters a token, not the 3 its budget assumed, and passed the window
+    before the budget. Once a decision has been counted, the next is budgeted at what it came to."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    listed = {m: {"id": m} for m in (MODEL, *SUPPORT)} | {
+        "bedrock/sim": {"id": "bedrock/sim", "max_input_tokens": 5000}
+    }
+    h = Harness(conn, blobs, listed=listed)
+    h.sim_tokens_per_char = tokens_per_char
+    out = run(h, claimed)
+    assert out.status == "ok", out.error
+    assert ("simulator_context" in out.detail) is squeezed
+
+
+def test_a_simulated_users_prompt_refused_as_too_long_is_squeezed_and_sent_again(conn):
+    """The budget is an estimate, and the model has the last word: refused as too long, the oldest blocks
+    are squeezed and the decision is asked again, rather than the run ending with no grade."""
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    h = Harness(conn, blobs)
+    h.sim_too_long = lambda n: n == 2
+    out = run(h, claimed)
+    assert out.status == "ok", out.error
+    refused, again = (sum(map(len, c)) for c in h.contexts[1:3])
+    assert again < refused
+    assert h.starts[2] == [], "the squeeze starts the messages again as one"
+    assert out.detail["simulator_context"]["brief"] > 0
+
+
+def test_a_simulated_users_prompt_with_nothing_left_to_squeeze_ends_the_run(conn):
+    blobs = Blobs()
+    claimed = seed(conn, blobs, session=MID_TURN_SESSION, script=TWO_MESSAGES)
+    h = Harness(conn, blobs)
+    h.sim_too_long = lambda n: True
+    out = run(h, claimed)
+    assert out.status == "error" and "too long" in out.error
+    assert len(h.contexts) < 20
 
 
 NUDGE = "Go ahead and implement it."
