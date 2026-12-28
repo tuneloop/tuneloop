@@ -19,9 +19,13 @@ import { formatSessionSpend } from '@/lib/session-format'
 import {
   STUDY_EFFORTS,
   checkStudyRule,
+  configModels,
   entryName,
   expandStudy,
   meanSessionCost,
+  plannedMix,
+  priceRatio,
+  priceRatios,
   ruleOf,
   sameAsBaseline,
   studyEstimate,
@@ -245,6 +249,17 @@ export function NewStudy({
   const showRandom = randomOpen || randomCount > 0
   const total = chosen.length + randomCount
   const configs = runsOn.length + 1
+  const ratios = data
+    ? priceRatios(
+        plannedMix({
+          chosen,
+          atRandom: randomCount,
+          rangeMeanUsd: data.sessions.meanCostUsd,
+          rangeMix: data.planning.rangeMix,
+        }),
+        data.planning.prices,
+      )
+    : {}
   const estimate =
     data && total > 0 && runsOn.length > 0
       ? studyEstimate({
@@ -254,9 +269,11 @@ export function NewStudy({
             rangeMeanUsd: data.sessions.meanCostUsd,
           }),
           sessions: total,
-          configs,
-          gradeUsd: data.planning.gradeUsd,
-          replayUsd: data.planning.replayUsd,
+          ...data.planning,
+          priceRatios: [
+            baseline === 'routing' ? 1 : priceRatio([baselineModel], ratios),
+            ...runsOn.map((c) => priceRatio(configModels(c.model, c.routing), ratios)),
+          ],
         })
       : null
   const parallelN = Math.round(Number(parallel))

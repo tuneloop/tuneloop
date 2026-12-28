@@ -53,6 +53,8 @@ export interface SessionListItem {
   costUsd: number | null
   /** `'gateway'` when rebuilt from live gateway captures; `'import'` when uploaded from local transcripts. */
   costSource: 'gateway' | 'import'
+  /** Its tokens, over the requests `costUsd` is of. */
+  tokens: TokenUsage
   /** Attributed spend on `artifactId` when filtered by an artifact; null when link-only. */
   artifactCostUsd?: number | null
   repo: string | null
@@ -67,7 +69,6 @@ export interface SessionListItem {
 
 export interface SessionSummary extends SessionListItem {
   provider: string | null
-  tokens: TokenUsage
 }
 
 export type SessionSort = 'started' | 'cost' | 'tools'
@@ -178,7 +179,10 @@ const RUNNABLE = `s.synthetic IS NULL AND s.source = ANY('{${HARNESSES.join(',')
 const COLUMNS = `s.session_id AS id, ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
                  s.started_at AS "startedAt", s.ended_at AS "endedAt",
                  s.source, s.models, s.n_tool_calls AS "nToolCalls", s.cost_usd AS "costUsd",
-                 s.cost_source AS "costSource", s.repo, s.branch, s.cwd, (${RUNNABLE}) AS runnable,
+                 s.cost_source AS "costSource",
+                 s.tok_input AS "tokInput", s.tok_output AS "tokOutput",
+                 s.tok_cache_create_5m AS "tokCacheCreate5m", s.tok_cache_create_1h AS "tokCacheCreate1h",
+                 s.tok_cache_read AS "tokCacheRead", s.repo, s.branch, s.cwd, (${RUNNABLE}) AS runnable,
                  u.id AS "ownerId", u.name AS "ownerName", u.email AS "ownerEmail", s.synthetic`
 
 interface ListRow {
@@ -192,6 +196,11 @@ interface ListRow {
   nToolCalls: number | null
   costUsd: number | null
   costSource: string | null
+  tokInput: number | null
+  tokOutput: number | null
+  tokCacheCreate5m: number | null
+  tokCacheCreate1h: number | null
+  tokCacheRead: number | null
   repo: string | null
   branch: string | null
   cwd: string | null
@@ -215,6 +224,13 @@ function item(row: ListRow): SessionListItem {
     nToolCalls: row.nToolCalls == null ? null : Number(row.nToolCalls),
     costUsd: row.costUsd == null ? null : Number(row.costUsd),
     costSource: row.costSource === 'import' ? 'import' : 'gateway',
+    tokens: {
+      input: Number(row.tokInput ?? 0),
+      output: Number(row.tokOutput ?? 0),
+      cacheCreate5m: Number(row.tokCacheCreate5m ?? 0),
+      cacheCreate1h: Number(row.tokCacheCreate1h ?? 0),
+      cacheRead: Number(row.tokCacheRead ?? 0),
+    },
     repo: row.repo ?? null,
     branch: row.branch ?? null,
     cwd: row.cwd ?? null,
@@ -545,18 +561,10 @@ export async function loadSession(
   const row = await db.get<
     ListRow & {
       provider: string | null
-      tokInput: number | null
-      tokOutput: number | null
-      tokCacheCreate5m: number | null
-      tokCacheCreate1h: number | null
-      tokCacheRead: number | null
       gz: Buffer
     }
   >(
     `SELECT ${COLUMNS}, s.provider,
-            s.tok_input AS "tokInput", s.tok_output AS "tokOutput",
-            s.tok_cache_create_5m AS "tokCacheCreate5m", s.tok_cache_create_1h AS "tokCacheCreate1h",
-            s.tok_cache_read AS "tokCacheRead",
             b.gz
        FROM sessions s
        JOIN session_blobs b ON b.org_id = s.org_id AND b.session_id = s.session_id
@@ -565,18 +573,10 @@ export async function loadSession(
     [orgId, sessionId],
   )
   if (!row) return null
-  const tokens = (n: number | null) => (n == null ? 0 : Number(n))
   return {
     summary: {
       ...item(row),
       provider: row.provider,
-      tokens: {
-        input: tokens(row.tokInput),
-        output: tokens(row.tokOutput),
-        cacheCreate5m: tokens(row.tokCacheCreate5m),
-        cacheCreate1h: tokens(row.tokCacheCreate1h),
-        cacheRead: tokens(row.tokCacheRead),
-      },
     },
     // `gz` is bytea, which node-pg hands back as a Buffer.
     doc: JSON.parse(gunzipSync(row.gz).toString('utf8')) as SessionDoc,

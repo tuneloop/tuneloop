@@ -9,7 +9,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ApiError, studies as studiesApi, type SessionListItem, type Study, type StudyAddOptions } from '@/lib/api'
 import { formatSessionSpend } from '@/lib/session-format'
-import { meanSessionCost, studyEstimate } from '@/lib/study-rule'
+import { configModels, meanSessionCost, plannedMix, priceRatio, priceRatios, studyEstimate } from '@/lib/study-rule'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
@@ -51,6 +51,17 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
   const showRandom = randomOpen || random > 0
   const total = chosen.length + random
   const configs = study.configs.length
+  const ratios = options
+    ? priceRatios(
+        plannedMix({
+          chosen,
+          atRandom: random,
+          rangeMeanUsd: options.sessions.meanCostUsd,
+          rangeMix: options.planning.rangeMix,
+        }),
+        options.planning.prices,
+      )
+    : {}
   const estimate =
     options && total > 0
       ? studyEstimate({
@@ -60,9 +71,10 @@ export function AddSessions({ study, onClose, onAdded }: { study: Study; onClose
             rangeMeanUsd: options.sessions.meanCostUsd,
           }),
           sessions: total,
-          configs,
-          gradeUsd: options.planning.gradeUsd,
-          replayUsd: options.planning.replayUsd,
+          ...options.planning,
+          priceRatios: study.configs.map((c) =>
+            priceRatio(configModels(c.model, c.role === 'candidate' ? c.lists : null), ratios),
+          ),
         })
       : null
   const runs = (study.sessionsWanted + total) * configs

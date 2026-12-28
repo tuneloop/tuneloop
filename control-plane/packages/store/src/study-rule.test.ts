@@ -16,6 +16,14 @@ import {
   ruleOf,
   runsAlready,
   sameAsBaseline,
+  ESTIMATE_SPREAD,
+  REPLAY_FACTOR,
+  estimateOf,
+  configModels,
+  plannedMix,
+  priceRatio,
+  priceRatios,
+  replayFactor,
   studyEstimate,
   usualModel,
   type RoutingBlock,
@@ -409,29 +417,80 @@ describe('a rule as the dialog makes one', () => {
 })
 
 describe('the estimate', () => {
-  it('is the mean session’s cost for every run, and the support agents’ means per run', () => {
-    expect(studyEstimate({ meanSessionUsd: 2, sessions: 10, configs: 3, gradeUsd: 0.5, replayUsd: 0.25 })).toEqual({
+  const EACH = { meanSessionUsd: 2, sessions: 10, replayFactor: 0.25, gradeUsd: 0.5, replayUsd: 0.25 }
+
+  it('is a session’s cost at each config’s prices, scaled to a replay, and the support agents’ means per run', () => {
+    // 10 sessions at $2: $20 a config at the original's prices, $10 at half of them, a quarter of each in replay.
+    expect(studyEstimate({ ...EACH, priceRatios: [1, 0.5, 0.5] })).toEqual({
       runs: 30,
-      agentsUsd: 60,
+      agentsUsd: 10,
       supportUsd: 22.5,
-      totalUsd: 82.5,
+      totalUsd: 32.5,
+      lowUsd: 10 / ESTIMATE_SPREAD + 22.5,
+      highUsd: 10 * ESTIMATE_SPREAD + 22.5,
     })
   })
 
   it('leaves out what it has no mean for, and totals what it has', () => {
-    expect(studyEstimate({ meanSessionUsd: null, sessions: 10, configs: 3, gradeUsd: null, replayUsd: null })).toEqual({
+    const none = { ...EACH, priceRatios: [1, 1, 1], gradeUsd: null, replayUsd: null }
+    expect(studyEstimate({ ...none, meanSessionUsd: null })).toEqual({
       runs: 30,
       agentsUsd: null,
       supportUsd: null,
       totalUsd: null,
+      lowUsd: null,
+      highUsd: null,
     })
-    // No replay yet to take the support agents' means from: the sessions' own cost is the estimate.
-    expect(studyEstimate({ meanSessionUsd: 2, sessions: 10, configs: 3, gradeUsd: null, replayUsd: null })).toEqual({
-      runs: 30,
-      agentsUsd: 60,
-      supportUsd: null,
-      totalUsd: 60,
+    // No replay yet to take the support agents' means from: the agents' cost is the estimate.
+    expect(studyEstimate(none)).toMatchObject({ runs: 30, agentsUsd: 15, supportUsd: null, totalUsd: 15 })
+  })
+
+  it('takes what finished runs cost as spent, and estimates the rest', () => {
+    const got = estimateOf({
+      spent: { runs: 4, agentsUsd: 8, supportUsd: 3, otherUsd: 1 },
+      rest: { runs: 2, originalUsd: 20 },
+      replayFactor: 0.25,
+      gradeUsd: 0.5,
+      replayUsd: 0.25,
     })
+    expect(got).toMatchObject({ runs: 6, agentsUsd: 13, supportUsd: 4.5, totalUsd: 18.5 })
+    expect(got.lowUsd).toBeCloseTo(13.5 + 5 / ESTIMATE_SPREAD)
+    expect(got.highUsd).toBeCloseTo(13.5 + 5 * ESTIMATE_SPREAD)
+  })
+
+  it('is what was spent once nothing is left to run', () => {
+    const spent = { runs: 4, agentsUsd: 8, supportUsd: 3, otherUsd: 1 }
+    const rest = { runs: 0, originalUsd: null }
+    expect(estimateOf({ spent, rest, replayFactor: 0.3, gradeUsd: 1, replayUsd: 1 })).toMatchObject({
+      totalUsd: 12,
+      lowUsd: 12,
+      highUsd: 12,
+    })
+  })
+})
+
+describe('what a replay costs of its original', () => {
+  it('is the default with no runs to learn from, and nears theirs as they add up', () => {
+    expect(replayFactor({ runs: 0, spentUsd: 0, originalUsd: 0 })).toBe(REPLAY_FACTOR)
+    const of = (runs: number) => replayFactor({ runs, spentUsd: runs * 5, originalUsd: runs * 10 }, 0.3)
+    expect(of(1)).toBeCloseTo((5 + 0.3 * 100) / 110)
+    expect(of(10)).toBeCloseTo(0.4)
+    expect(of(1000)).toBeCloseTo(0.5, 2)
+  })
+})
+
+describe('a config’s prices beside the original’s', () => {
+  const RATIOS = { a: 0.5, b: 1.5 }
+  it('is its one model’s, or the mean of its lists’ first models', () => {
+    expect(priceRatio(configModels('a', null), RATIOS)).toBe(0.5)
+    const lists = { default: ['a', 'x'], rules: [{ match: {}, models: ['b', 'a'] }] }
+    expect(priceRatio(configModels(null, lists), RATIOS)).toBe(1)
+  })
+
+  it('leaves out a model with no price, and takes the original’s when none has one', () => {
+    expect(priceRatio(['a', 'unpriced'], RATIOS)).toBe(0.5)
+    expect(priceRatio(['unpriced'], RATIOS)).toBe(1)
+    expect(priceRatio([], RATIOS)).toBe(1)
   })
 })
 
@@ -482,5 +541,29 @@ describe('a config a study runs already (AL-286)', () => {
     expect(runsAlready(model!, [{ model: SOL, lists: null, effort: null }])).toBe(true)
     // A draft that sends every turn to Sol is not Sol run as itself: their identities differ.
     expect(runsAlready(model!, [{ model: null, lists: { default: [SOL], rules: [] }, effort: null }])).toBe(false)
+  })
+})
+
+describe('plannedMix and priceRatios', () => {
+  const NONE = { input: 0, output: 0, cacheRead: 0, cacheCreate5m: 0, cacheCreate1h: 0 }
+  // A range of ten sessions: $20, all output.
+  const range = { rangeMeanUsd: 2, rangeMix: { usd: 20, tokens: { ...NONE, output: 1000 } } }
+  const prices = { cheap: { ...NONE, input: 0.01, output: 0.004 } }
+
+  it('weighs chosen sessions at their own tokens and random ones at the range’s, as the mean cost does', () => {
+    const chosen = [
+      { costUsd: 6, tokens: { ...NONE, input: 300 } },
+      { costUsd: null, tokens: { ...NONE, input: 999 } },
+    ]
+    const mix = plannedMix({ chosen, atRandom: 2, ...range })
+    expect(mix).toEqual({ usd: 10, tokens: { ...NONE, input: 300, output: 200 } })
+    expect(priceRatios(mix, prices).cheap).toBeCloseTo((300 * 0.01 + 200 * 0.004) / 10)
+  })
+
+  it('leaves the range out with none at random, and has no ratio without a cost or tokens', () => {
+    const own = { costUsd: 6, tokens: { ...NONE, input: 300 } }
+    expect(plannedMix({ chosen: [own], atRandom: 0, ...range })).toEqual({ usd: 6, tokens: own.tokens })
+    expect(priceRatios(plannedMix({ chosen: [], atRandom: 0, ...range }), prices)).toEqual({})
+    expect(priceRatios({ usd: 6, tokens: NONE }, prices)).toEqual({})
   })
 })

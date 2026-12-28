@@ -13,7 +13,7 @@
  */
 import { gzipSync } from 'node:zlib'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest'
-import { publishSnapshot } from '@tuneloop/cp-store'
+import { REPLAY_FACTOR, publishSnapshot } from '@tuneloop/cp-store'
 import {
   as,
   createHarness,
@@ -1019,7 +1019,7 @@ describe('reading studies', () => {
   it("estimates a run's support from the study runs that came out ok", async () => {
     // srun_a came out ok; srun_b's error costs say little of what a run costs.
     const { planning } = (await options(owner)).json()
-    expect(planning).toEqual({ gradeUsd: 0.2, replayUsd: 0.5 })
+    expect(planning).toMatchObject({ gradeUsd: 0.2, replayUsd: 0.5 })
   })
 
   it('lists them with what they hold so far', async () => {
@@ -2398,12 +2398,17 @@ describe('sessions chosen by hand (AL-258)', () => {
     expect((await create(owner, { ...PLANNING, sessions: 333, chosen: ['s-1'] })).statusCode).toBe(400)
   })
 
+  /** What the organization's runs so far, the other tests' here, say a replay costs of its original. */
+  const learned = async () => (await options(owner)).json().planning.replayFactor as number
+
   it('marks a kept one chosen, and estimates from their own costs before any session is kept', async () => {
     const { study } = (
       await create(owner, { ...PLANNING, since: '2026-10-15T00:00:00Z', sessions: 1, chosen: ['s-0'] })
     ).json()
-    // s-0 at $9, and one at random at the range's mean (s-1 and s-2: $2): $5.50 a session, 2 sessions × 3 configs.
-    expect(study.estimate).toMatchObject({ runs: 6, agentsUsd: 33 })
+    // s-0 at $9, and one at random at the range's mean (s-1 and s-2: $2): $5.50 a session, 2 sessions × 3 configs,
+    // each a replay's share of that.
+    expect(study.estimate.runs).toBe(6)
+    expect(study.estimate.agentsUsd).toBeCloseTo(33 * (await learned()))
     await h.db.run(
       `UPDATE study_sessions SET kept = true, turns = 4, touched = 0, labelled_at = now()
         WHERE org_id = $1 AND study_id = $2`,
@@ -2411,6 +2416,85 @@ describe('sessions chosen by hand (AL-258)', () => {
     )
     const read_ = (await read(owner, study.id)).json().study
     expect(read_.sessions).toEqual([expect.objectContaining({ sessionId: 's-0', chosen: true, touched: 0 })])
+  })
+
+  it('prices a chosen session’s own tokens before it is kept as after, wherever it started', async () => {
+    const models_ = { rule: { rules: [], default: [SONNET] }, baseline: { model: OPUS } }
+    // Nothing else is in the range, so s-0 is all there is to price.
+    const range = { since: '2020-01-01T00:00:00Z', until: '2020-01-02T00:00:00Z' }
+    const { study } = (await create(owner, { ...PLANNING, ...models_, ...range, sessions: 0, chosen: ['s-0'] })).json()
+    await h.db.run(
+      `UPDATE sessions SET tok_input = 100, tok_output = 0, tok_cache_read = 0, tok_cache_create_5m = 0,
+              tok_cache_create_1h = 0 WHERE org_id = $1 AND session_id = 's-0'`,
+      [owner.orgId],
+    )
+    const shown = async () => (await read(owner, study.id)).json().study
+    try {
+      h.validator.prices = { [OPUS]: 0.1, [SONNET]: 0.01 }
+      const before = await shown()
+      expect(before.sessionMix.tokens.input).toBe(100)
+      expect(before.estimate.agentsUsd).toBeCloseTo((100 * 0.1 + 100 * 0.01) * (await learned()))
+      await h.db.run(
+        `UPDATE study_sessions SET kept = true, turns = 4, touched = 0, labelled_at = now()
+          WHERE org_id = $1 AND study_id = $2`,
+        [owner.orgId, study.id],
+      )
+      expect((await shown()).estimate.agentsUsd).toBeCloseTo(before.estimate.agentsUsd)
+    } finally {
+      h.validator.prices = {}
+    }
+  })
+
+  it('estimates at each model’s prices for the sessions’ own tokens, then by what its finished runs cost', async () => {
+    const models_ = { rule: { rules: [], default: [SONNET, HAIKU] }, baseline: { model: OPUS } }
+    const { study } = (await create(owner, { ...PLANNING, ...models_, sessions: 0, chosen: ['s-0', 's-1'] })).json()
+    const configs = study.configs as Array<{ id: string; model: string | null }>
+    await h.db.run(
+      `UPDATE study_sessions SET kept = true, turns = 4, touched = 0, labelled_at = now()
+        WHERE org_id = $1 AND study_id = $2`,
+      [owner.orgId, study.id],
+    )
+    await h.db.run(`UPDATE studies SET status = 'running' WHERE org_id = $1 AND id = $2`, [owner.orgId, study.id])
+    await h.db.run(
+      `UPDATE sessions SET tok_input = 100, tok_output = 0, tok_cache_read = 0, tok_cache_create_5m = 0,
+              tok_cache_create_1h = 0 WHERE org_id = $1 AND session_id IN ('s-0', 's-1')`,
+      [owner.orgId],
+    )
+    const costs = await h.db.all<{ usd: string }>(
+      `SELECT cost_usd AS usd FROM sessions WHERE org_id = $1 AND session_id IN ('s-0', 's-1')`,
+      [owner.orgId],
+    )
+    const original = costs.reduce((n, c) => n + Number(c.usd), 0)
+    const estimate = async () => (await read(owner, study.id)).json().study.estimate
+    try {
+      // The sessions' 200 tokens: as much as they cost on Opus, half of it on Sonnet, and Haiku has no price.
+      h.validator.prices = { [OPUS]: original / 200, [SONNET]: original / 400 }
+      const before = await estimate()
+      expect(before.runs).toBe(6)
+      expect(before.agentsUsd).toBeCloseTo(original * 2.5 * (await learned()))
+
+      // Every run done at $1: what they cost, and nothing left to estimate.
+      for (const c of configs)
+        for (const s of ['s-0', 's-1'])
+          await h.db.run(
+            `INSERT INTO study_runs (org_id, id, study_id, session_id, config_id, harness, status, agent_cost_usd,
+                                     replay_cost_usd, grade_cost_usd)
+             VALUES ($1, $2, $3, $4, $5, 'claude-code', 'ok', 1, 0.25, 0.25)`,
+            [owner.orgId, `srun_est_${c.id}_${s}`, study.id, s, c.id],
+          )
+      const runs = 2 * configs.length
+      expect(await estimate()).toMatchObject({ runs, agentsUsd: runs, totalUsd: runs * 1.5, lowUsd: runs * 1.5 })
+
+      // Cheap runs lower their own study's estimate, never the next one's.
+      await h.db.run(`UPDATE study_runs SET agent_cost_usd = 0.01 WHERE org_id = $1 AND study_id = $2`, [
+        owner.orgId,
+        study.id,
+      ])
+      expect(await learned()).toBe(REPLAY_FACTOR)
+    } finally {
+      h.validator.prices = {}
+      await h.db.run(`DELETE FROM study_runs WHERE org_id = $1 AND study_id = $2`, [owner.orgId, study.id])
+    }
   })
 
   it('offers the sessions a study can run to choose from, wherever they started', async () => {

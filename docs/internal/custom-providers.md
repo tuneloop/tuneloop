@@ -248,8 +248,8 @@ What needs a price before a request exists:
   names `rates`. A study of models alone runs each model as itself, not as a
   draft (#205), so there it needs no `rates`. The listings carry prices, so
   the form normally fills them.
-- Not a study's cost estimate, which weighs the chosen sessions' own costs
-  (studies.md, "The cost estimate"), not the candidates' prices.
+- A study's cost estimate (studies.md, "The cost estimate") takes a model
+  without a catalog price at the chosen sessions' own cost.
 - **Spend caps** read `requests.cost_usd`, so a request with no cost is
   invisible to them. Both presets' gateways report one, so this is a model on
   "Other" with no `rates`.

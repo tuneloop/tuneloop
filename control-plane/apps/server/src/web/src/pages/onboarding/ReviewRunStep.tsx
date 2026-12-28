@@ -19,8 +19,17 @@ import {
 import { countHint, countOnPick } from '@/components/sandbox-count'
 import { pickSupportAndJudgeModels } from '@/lib/onboarding-models'
 import { checkRubrics, editsOf, same, type RubricEdits } from '@/lib/study-rubrics'
-import { STUDY_EFFORTS, meanSessionCost, studyEstimate, type StudyEffort } from '@/lib/study-rule'
-import { money } from '@/pages/benchmarks/parts'
+import {
+  REPLAY_FACTOR,
+  STUDY_EFFORTS,
+  meanSessionCost,
+  plannedMix,
+  priceRatio,
+  priceRatios,
+  studyEstimate,
+  type StudyEffort,
+} from '@/lib/study-rule'
+import { moneyRange } from '@/pages/benchmarks/parts'
 import { RubricsEditor } from '@/pages/studies/Rubrics'
 import { Button } from '@/components/ui/button'
 import { Card, CardBody } from '@/components/ui/card'
@@ -125,6 +134,10 @@ export function ReviewRunStep({
 
   const estimate = useMemo(() => {
     if (!chosenSessions.length) return null
+    const ratios = priceRatios(
+      plannedMix({ chosen: chosenSessions, atRandom: 0, rangeMeanUsd: null, rangeMix: null }),
+      options?.planning.prices ?? {},
+    )
     return studyEstimate({
       meanSessionUsd: meanSessionCost({
         chosenUsd: chosenSessions.map((s) => s.costUsd),
@@ -132,11 +145,12 @@ export function ReviewRunStep({
         rangeMeanUsd: options?.sessions.meanCostUsd ?? null,
       }),
       sessions: chosenSessions.length,
-      configs: totalConfigs,
+      priceRatios: [baselineModel, ...distinctCandidates].map((m) => priceRatio([m], ratios)),
+      replayFactor: options?.planning.replayFactor ?? REPLAY_FACTOR,
       gradeUsd: options?.planning.gradeUsd ?? null,
       replayUsd: options?.planning.replayUsd ?? null,
     })
-  }, [chosenSessions, totalConfigs, options])
+  }, [chosenSessions, baselineModel, distinctCandidates, options])
 
   function pickSandboxProvider(next: SandboxProvider) {
     if (sandbox) {
@@ -247,11 +261,9 @@ export function ReviewRunStep({
                 Estimated API spend
               </span>
               <span className="font-heading text-[16px] font-semibold text-fg">
-                {estimate?.totalUsd != null
-                  ? `~${money(estimate.totalUsd)}`
-                  : estimate?.agentsUsd != null
-                    ? `~${money(estimate.agentsUsd)}+`
-                    : 'Per-token usage'}
+                {estimate?.lowUsd != null && estimate.highUsd != null
+                  ? `${moneyRange(estimate.lowUsd, estimate.highUsd)}${estimate.supportUsd == null ? '+' : ''}`
+                  : 'Per-token usage'}
               </span>
               <span className="text-[12px] text-muted-fg">Billed to your connected provider keys</span>
             </div>
