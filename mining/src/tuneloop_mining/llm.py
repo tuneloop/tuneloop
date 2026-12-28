@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
 from dataclasses import dataclass
 
@@ -42,12 +43,20 @@ RETRIED = {408, 409, 429, 500, 502, 503, 504, 529}  # worth asking again: busy, 
 # way (AL-247: "the stream ended in an error: Overloaded").
 RETRIED_STREAM = {"overloaded_error", "api_error"}
 BACKOFF_CAP_S = 60.0
+# How each provider words its refusal of a prompt past the model's window; none gives it a kind of its own on
+# every wire. In turn: Anthropic, Bedrock, OpenAI, Gemini, and the chat-completions hosts.
+_TOO_LONG = re.compile(
+    r"prompt is too long|input is too long|exceeds the context window|input token count.*exceeds the maximum"
+    r"|maximum context length|context_length_exceeded",
+    re.I,
+)
 
 
 @dataclass
 class Answer:
     data: dict
-    usage: Usage
+    usage: Usage  # every turn's, added up
+    prompt_tokens: int = 0  # what the first turn's prompt, as the caller gave it, was counted at (0: not said)
 
 
 class Unavailable(ModelError):
@@ -59,6 +68,10 @@ class Refused(ModelError):
     def __init__(self, status: int, message: str):
         super().__init__(f"the gateway answered {status}: {message}")
         self.status = status
+
+
+class TooLong(ModelError):
+    """The prompt is past the model's window: the same request is refused again, a shorter one may not be."""
 
 
 class Model:
@@ -149,10 +162,12 @@ class Model:
             "output_config": {"effort": effort},
             "stream": True,
         }
-        used, missed, grown = Usage(), 0, False
+        used, missed, grown, prompt_tokens = Usage(), 0, False, None
         while True:
             reply = self._turn(body)
             used = used.add(reply.usage)
+            if prompt_tokens is None:  # a later turn's prompt holds more than the caller gave
+                prompt_tokens = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
             call = next(
                 (
                     b
@@ -165,7 +180,7 @@ class Model:
                 data = _coerce_input(call["input"], tool.get("input_schema"))
                 err = _schema_error(data, tool.get("input_schema"))
                 if err is None:
-                    return Answer(data, used)
+                    return Answer(data, used, prompt_tokens)
                 missed += 1
                 if missed == 2:
                     raise ModelError(f"{self.model} called {tool['name']} with invalid input: {err}")
@@ -224,10 +239,14 @@ class Model:
                     return _read(line.decode("utf-8") for line in r.iter_lines())
             except Refused as e:
                 if e.status not in RETRIED:
+                    if _TOO_LONG.search(str(e)):
+                        raise TooLong(str(e)) from e
                     raise
                 last = str(e)
             except StreamError as e:
                 if e.kind not in RETRIED_STREAM:
+                    if _TOO_LONG.search(str(e)):
+                        raise TooLong(str(e)) from e
                     raise
                 last = str(e)
             except (requests.ConnectionError, requests.Timeout) as e:

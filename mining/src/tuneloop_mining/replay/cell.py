@@ -30,12 +30,13 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 import requests
 
 from .. import db as mining_db
-from ..llm import Model, Unavailable
+from ..llm import Model, TooLong, Unavailable
 from ..messages import Declined, ModelError
 from ..sandbox import Limits, Provider, SandboxError, SandboxUnavailable
 from ..session import unix
@@ -337,16 +338,25 @@ class _Held(Exception):
 
 class _Patient:
     """The simulated user's model, asked again while it is unavailable, `SIM_PAUSE_S` apart and for up to
-    `SIM_WAIT_S` in all, the lease renewed at each pause; then its error stands. Any other failure stands at once."""
+    `SIM_WAIT_S` in all, the lease renewed at each pause; then its error stands. Any other failure stands at once.
+
+    `chars_per_token`: what its latest prompt came to, as the gateway counted it, for the next one's budget: code
+    and JSON can run well under the assumed `history.CHARS_PER_TOKEN` (2.35 on one long session), which it starts
+    at and never goes above."""
 
     def __init__(self, model, ctx: Context, renew: Callable[[], str]):
         self.model, self.ctx, self.renew = model, ctx, renew
+        self.chars_per_token: float = history.CHARS_PER_TOKEN
 
-    def structured(self, *args, **kw):
+    def structured(self, system: str, context: list[str], prompt: str, tool: dict, **kw):
         deadline = None
         while True:
             try:
-                return self.model.structured(*args, **kw)
+                answer = self.model.structured(system, context, prompt, tool, **kw)
+                if answer.prompt_tokens:
+                    sent = len(system) + sum(map(len, context)) + len(prompt) + len(json.dumps(tool))
+                    self.chars_per_token = min(history.CHARS_PER_TOKEN, sent / answer.prompt_tokens)
+                return answer
             except Unavailable:
                 now = self.ctx.clock()
                 deadline = now + SIM_WAIT_S if deadline is None else deadline
@@ -655,8 +665,11 @@ def _runs(
     parts, brief_parts = (simulator.task_parts(session, first, asked, brief=b) for b in (False, True))
     sim_blocks = simulator.Shown()  # what the simulated user has been sent, in the order it was sent
     sim_asked = simulator.Asked()  # and in which messages, with what each decision was asked
-    # the most characters its blocks may take, beside the session before the task
-    sim_budget = int(sim_window * SIM_CONTEXT_AT * history.CHARS_PER_TOKEN) - len(simulator.before_block(before_task))
+
+    def sim_budget() -> int:
+        """The most characters its blocks may take, beside the session before the task."""
+        return int(sim_window * SIM_CONTEXT_AT * sim.chars_per_token) - len(simulator.before_block(before_task))
+
     times = _times(session)
 
     # The first message: the task's own, naming the files it carried (`attachments.py`), with the session before
@@ -756,31 +769,34 @@ def _runs(
         step, about = None, None
         try:
             for _ in range(len(script) + 1):  # a skip moves to the next message without running the agent
+                step = None
                 current = script[k] if k < len(script) else None
                 so_far = parts[: k + 1] if current else parts
-                blocks = sim_blocks.blocks(
-                    so_far,
-                    rendered,
-                    brief_parts=brief_parts,
-                    brief_runs=rendered_brief,
-                    budget=sim_budget - sim_asked.ask_chars(),
-                )
+                show = partial(sim_blocks.blocks, so_far, rendered, brief_parts=brief_parts, brief_runs=rendered_brief)
+                blocks = show(budget=sim_budget() - sim_asked.ask_chars())
                 remaining = len(script) - k - 1 if current else 0
                 # Once no message is left, the final decision reads both sessions as the others do (AL-264): a cheap
                 # look at the last reply took a candidate that agreed a plan and stopped for one that had finished.
                 # It may send a message it skipped, and nudge a candidate that changed nothing where the session did.
                 held = {} if current else {simulator.number(i): i for i in skipped}
                 nudge = bool(not current and not nudged and session_changed and changed and changed() is False)
-                step = simulator.next_step(
-                    sim,
-                    before_task,
-                    blocks,
-                    current,
-                    remaining,
-                    sim_asked,
-                    held={n: script[i] for n, i in held.items()},
-                    nudge=nudge,
-                )
+                while step is None:
+                    try:
+                        step = simulator.next_step(
+                            sim,
+                            before_task,
+                            blocks,
+                            current,
+                            remaining,
+                            sim_asked,
+                            held={n: script[i] for n, i in held.items()},
+                            nudge=nudge,
+                        )
+                    except TooLong:  # the budget is an estimate: squeeze what was refused, until nothing is left to
+                        size = sum(map(len, blocks))
+                        blocks = show(budget=size - 1)
+                        if sum(map(len, blocks)) >= size:
+                            raise
                 about = held[step["held"]] if step.get("held") is not None else (k if current else None)
                 decisions.append({**step, "script_index": about})
                 sim_blocks.decided(step, about)
@@ -836,7 +852,7 @@ def _runs(
             "brief": sim_blocks.brief,
             "left_out": sim_blocks.left_out,
             "blocks": len(sim_blocks.order),
-            "budget_chars": sim_budget,
+            "budget_chars": sim_budget(),
         }
     out.detail["session_id"] = session_id
 

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from tuneloop_mining import llm
-from tuneloop_mining.llm import Model, ModelError, Refused, Unavailable
+from tuneloop_mining.llm import Model, ModelError, Refused, TooLong, Unavailable
 from tuneloop_mining.messages import Declined
 from tuneloop_mining.replay import env_agent
 
@@ -255,6 +255,34 @@ def test_a_gateway_out_of_reach_is_unavailable_and_a_bad_request_is_refused(gate
     with pytest.raises(Refused) as e:
         model(url).structured("sys", [], "p", TOOL)
     assert not isinstance(e.value, Unavailable)
+
+
+@pytest.mark.parametrize(
+    "message, too_long",
+    [
+        ('{"message":"prompt is too long: 1019583 tokens > 1000000 maximum"}', True),
+        ("Input is too long for requested model.", True),
+        ("Your input exceeds the context window of this model.", True),
+        ("The input token count (1048580) exceeds the maximum number of tokens allowed (1048576).", True),
+        ("This model's maximum context length is 131072 tokens.", True),
+        ("max_tokens: 200000 > 128000, which is the maximum allowed number of output tokens", False),
+        ("tools.0.name: String should have at most 128 characters", False),
+    ],
+)
+def test_a_prompt_past_the_models_window_is_told_from_other_refusals(gateway, message, too_long):
+    url, replies, _ = gateway
+    for reply in (refused(message), stream_error("invalid_request_error", message)):
+        replies.append(reply)
+        with pytest.raises(ModelError) as e:
+            model(url).structured("sys", [], "p", TOOL)
+        assert isinstance(e.value, TooLong) is too_long
+
+
+def test_an_answer_says_what_its_prompt_was_counted_at_not_the_sum_of_its_retries(gateway):
+    url, replies, _ = gateway
+    replies += [stream(("text", "no call")), stream(("tool", "answer", {"x": 3}))]
+    got = model(url).structured("sys", ["session"], "the task", TOOL)
+    assert (got.prompt_tokens, got.usage.input) == (170, 200)
 
 
 def test_the_environment_agent_rides_out_an_overload_rather_than_refusing_the_call(gateway):
