@@ -698,9 +698,28 @@ fn found_tool_names(tools: Option<&Value>) -> Vec<&str> {
 }
 
 /// The single field a freeform tool's text is carried in once it has been
-/// projected onto a function schema. Named once so the wrap and the unwrap
-/// cannot drift apart.
+/// projected onto a chat-completions function schema. Named once so the wrap
+/// and the unwrap ([`freeform_text`]) cannot drift apart.
 pub(crate) const CUSTOM_TOOL_FIELD: &str = "input";
+
+/// The same, in the Anthropic tool schema.
+const CUSTOM_TOOL_FIELD_ANTHROPIC: &str = "code";
+
+/// A freeform tool's text, out of the one-field object its schema declared:
+/// either wire's field, since the encoder that reads the answer serves both.
+///
+/// A model that ignored the schema still gets its output through, as the raw
+/// JSON, rather than an empty call.
+fn freeform_text(arguments: String) -> String {
+    serde_json::from_str::<Value>(&arguments)
+        .ok()
+        .and_then(|v| {
+            [CUSTOM_TOOL_FIELD, CUSTOM_TOOL_FIELD_ANTHROPIC]
+                .iter()
+                .find_map(|field| v.get(field)?.as_str().map(str::to_string))
+        })
+        .unwrap_or(arguments)
+}
 
 pub(crate) fn note_once(field: &str, dropped: &mut Vec<String>) {
     if !dropped.iter().any(|seen| seen == field) {
@@ -1317,7 +1336,7 @@ fn tool_use_block(item: &Value, kind: &str) -> Value {
         // an empty object rather than failing the whole turn.
         serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
     } else {
-        json!({ "code": raw })
+        json!({ CUSTOM_TOOL_FIELD_ANTHROPIC: raw })
     };
 
     json!({"type": "tool_use", "id": id, "name": name, "input": input})
@@ -1525,9 +1544,9 @@ fn convert_tool(
             }
             json!({
                 "type": "object",
-                "properties": {"code": {"type": "string", "description":
+                "properties": {CUSTOM_TOOL_FIELD_ANTHROPIC: {"type": "string", "description":
                     "The tool input, exactly as this tool's description specifies."}},
-                "required": ["code"],
+                "required": [CUSTOM_TOOL_FIELD_ANTHROPIC],
             })
         }
         _ => tool
@@ -3008,13 +3027,7 @@ impl ResponsesEncoder {
                     return out;
                 }
 
-                // Unwrap the one-field object the request-side conversion
-                // declared. A model that ignored the schema still gets its
-                // output through, as the raw JSON, rather than an empty call.
-                let input = serde_json::from_str::<Value>(&buffer)
-                    .ok()
-                    .and_then(|v| v.get("code").and_then(Value::as_str).map(str::to_string))
-                    .unwrap_or(buffer);
+                let input = freeform_text(buffer);
 
                 let mut out = self.frame(
                     "response.custom_tool_call_input.delta",
@@ -5534,6 +5547,52 @@ mod tests {
         assert!(sse.contains("custom_tool_call"), "{sse}");
         assert!(sse.contains("await tools.x()"), "{sse}");
         assert!(!sse.contains(r#""type":"function_call""#), "{sse}");
+    }
+
+    /// The same tool over chat completions, whose field is not named as the
+    /// Messages one is. Answered in the field the request declared, the call
+    /// must reach the client as the bare text: Codex refuses a patch that is
+    /// still in its wrapper, and the model then copies the wrapper from its
+    /// history, one layer deeper each time.
+    #[test]
+    fn a_custom_tool_comes_back_bare_over_chat_completions() {
+        let request = |input: Value| {
+            let body = json!({
+                "model": "m",
+                "input": input,
+                "tools": [{"type": "custom", "name": "apply_patch", "description": "d"}],
+            });
+            responses_to_chat_completions(body.to_string().as_bytes(), "m").unwrap()
+        };
+        let asked = request(json!("hi"));
+        let body: Value = serde_json::from_slice(&asked.body).unwrap();
+        let field = body
+            .pointer("/tools/0/function/parameters/required/0")
+            .and_then(Value::as_str)
+            .unwrap()
+            .to_string();
+
+        let patch = "*** Begin Patch\n*** End Patch";
+        let arguments = json!({ field: patch }).to_string();
+        let mut enc = ResponsesEncoder::new("m", "resp_x".into(), 0, &asked.client_tools);
+        let mut out = enc.push_chat(&json!({"choices": [{"index": 0, "delta": {"tool_calls": [
+            {"index": 0, "id": "c", "function": {"name": "apply_patch", "arguments": arguments}}
+        ]}}]}));
+        out.extend(enc.push_chat(
+            &json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}),
+        ));
+        out.extend(enc.finish());
+        let call = done_items(&String::from_utf8(out).unwrap()).remove(0);
+        assert_eq!(call["type"], "custom_tool_call");
+        assert_eq!(call["input"], patch);
+
+        // Sent back as history, it is in one wrapper again, not two.
+        let again = request(json!([call]));
+        let body: Value = serde_json::from_slice(&again.body).unwrap();
+        assert_eq!(
+            body.pointer("/messages/0/tool_calls/0/function/arguments"),
+            Some(&json!(arguments))
+        );
     }
 
     /// The request side is what knows which tools were custom, so it has to say.
