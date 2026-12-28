@@ -21,7 +21,9 @@ then:
 - a decision list the model can't give is empty, not a failed prep (AL-326,
   #284; "The decision list (step 2)" below);
 - the study page's results were reworked in #290
-  ([benchmarks-ux.md](benchmarks-ux.md)).
+  ([benchmarks-ux.md](benchmarks-ux.md));
+- a session's pairs are queued and judged once its own runs have ended,
+  behind due preps and runs (AL-368, 12-28).
 
 Each study run is graded in its own sandbox at its end, then judged pairwise
 against the other configs' runs of the same session. The two combine into one
@@ -196,12 +198,16 @@ As task replay's was, with configs as the sides: `study/judging.py` queues,
 judges and rates, `study/judge.py` is the judge, and `pairwise.py` keeps the
 budget and the ratings.
 
-- **Queued** when a study's runs have all ended: every pair of configs' runs
-  on each session, the baseline's included. A and B and the judge are drawn
-  per pair, as task replay drew them.
+- **Queued** as each kept session's own runs have all ended, while the study
+  still runs (AL-368), and again when the study moves to `judging`: every pair
+  of configs' graded runs on the session, the baseline's included. A and B and
+  the judge are drawn per pair, as task replay drew them.
 - **Run** in a fresh sandbox from the session's snapshot with the harness
-  image mounted, as its runs had, with no network. The session snapshot is tagged `start`, so a
-  worktree at `start` with a side's patches applied works as it does for a
+  image mounted, as its runs had, with no network, claimed only when no prep
+  or run of the organization is waiting for a sandbox, within the
+  organization's `max_sandboxes` and the study's `parallel` cap (shared with
+  any still-running session runs). The session snapshot is tagged `start`, so
+  a worktree at `start` with a side's patches applied works as it does for a
   task. The judge is Claude Code on the judge's model, through the relay as
   the comparison's `judge` part.
 - **Budget:** $8 per 500,000 characters of the supplied evidence files,

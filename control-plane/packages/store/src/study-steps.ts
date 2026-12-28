@@ -207,9 +207,10 @@ export async function studySteps(
 
 /**
  * The pairwise judging of its runs: its own comparisons, cancelled ones aside, and each pair it reads that another
- * study judged or is judging, which it waits on rather than queue again, as the mining service's `judged` reads them:
- * two graded runs (`ok`, scored) it reads, its own or those it reuses. Judging begins once every run has ended, so it
- * is to come while the study picks or runs, again after sessions or configs are added (AL-286).
+ * live study judged or is judging, which it waits on rather than queue again, as the mining service's `judged` reads
+ * them: two graded runs (`ok`, scored) it reads, its own or those it reuses. Sessions are queued as their own runs end
+ * while the study still runs (AL-368), so judging is `running` once a comparison of its own has begun and does not end
+ * until the study has moved past `running` (including after sessions or configs are added, AL-286).
  */
 async function judging(db: DB, orgId: string, studyId: string, status: string): Promise<StudyStep> {
   const rows = await db.all<{
@@ -228,7 +229,8 @@ async function judging(db: DB, orgId: string, studyId: string, status: string): 
        FROM study_comparisons j JOIN studies js ON js.org_id = j.org_id AND js.id = j.study_id
       WHERE j.org_id = $1
         AND (j.study_id = $2 AND j.status <> 'cancelled'
-             OR j.study_id <> $2 AND (j.status = 'ok' OR j.status IN ('queued', 'running') AND js.status = 'judging')
+             OR j.study_id <> $2 AND (j.status = 'ok'
+                  OR j.status IN ('queued', 'running') AND js.status IN ('selecting', 'running', 'judging'))
                 AND j.run_a IN (SELECT id FROM mine) AND j.run_b IN (SELECT id FROM mine))
       ORDER BY j.created_at, j.id`,
     [orgId, studyId],
@@ -251,7 +253,9 @@ async function judging(db: DB, orgId: string, studyId: string, status: string): 
   const starts = own.map((j) => ms(j.startedAt)).filter((t): t is number => t !== null)
   const state: StudyStepState =
     status === 'selecting' || status === 'running'
-      ? 'waiting'
+      ? starts.length || ownEnded.length
+        ? 'running'
+        : 'waiting'
       : !comparisons
         ? status === 'done'
           ? 'skipped'

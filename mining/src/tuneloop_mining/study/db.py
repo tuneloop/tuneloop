@@ -906,9 +906,14 @@ def close_studies(
         (replay_db.STUDY_RUN_LEASE_S, run_attempts),
     )
     rows = conn.execute(
+        "with due as ("
+        "    select s.org_id, s.id from studies s "
+        "     where s.status = 'running' and not exists (select 1 from study_runs r where r.org_id = s.org_id "
+        "       and r.study_id = s.id and r.status in ('queued', 'running')) "
+        "     order by s.org_id, s.id for update"
+        ") "
         "update studies s set status = 'judging' "
-        "where s.status = 'running' and not exists (select 1 from study_runs r where r.org_id = s.org_id "
-        "and r.study_id = s.id and r.status in ('queued', 'running')) "
+        "  from due where s.org_id = due.org_id and s.id = due.id "
         "returning s.org_id, s.id, s.status"
     ).fetchall()
     return sorted(tuple(r) for r in rows)
@@ -944,14 +949,15 @@ def note_defaults(conn, rubrics: dict) -> None:
 
 # ---- judging ----
 #
-# A study whose runs have all ended judges every two configs' runs of each session (`judging.py`): the update that
-# moves it to `judging` is the claim, so one worker queues its comparisons. Each comparison is claimed as a replay
-# run's is; a study with none left is rated and `done`.
+# Each kept session whose own runs have all ended has every two configs' graded runs queued (`judging.py`) while the
+# study is still `running`, and any remaining pairs when it moves to `judging`. Comparisons share the organization's
+# `max_sandboxes` and the study's `parallel` cap with runs and preps, and only claim a sandbox when no run or prep is
+# waiting for one (AL-368). Once a `judging` study has no comparison left, it is rated and `done`.
 
 
 @dataclass
 class Judged:
-    """A study being judged, or done judging, as its queue and its ratings read it."""
+    """A study having its sessions' comparisons queued, or done judging, as its queue and its ratings read it."""
 
     org_id: str
     id: str
@@ -978,6 +984,56 @@ def _judged(conn, rows) -> list[Judged]:
 
 def judging_study(conn, org_id: str, id: str) -> Judged:
     return _judged(conn, [(org_id, id)])[0]
+
+
+# A kept session `x` (`study_sessions`) whose own runs in the study have all ended, one per config: ready to have its
+# comparisons queued even while other sessions of the study still run (AL-368). Requiring every config to have a run
+# row keeps a study whose new config was just added (`addStudyConfigs`, before `queue_missing` runs) from queuing early.
+_SESSION_RUNS_ENDED = """x.kept
+   and not exists (select 1 from study_configs c
+                    where c.org_id = x.org_id and c.study_id = x.study_id
+                      and not exists (select 1 from study_runs r
+                                       where r.org_id = c.org_id and r.study_id = c.study_id
+                                         and r.session_id = x.session_id and r.config_id = c.id))
+   and not exists (select 1 from study_runs r
+                    where r.org_id = x.org_id and r.study_id = x.study_id
+                      and r.session_id = x.session_id and r.status in ('queued', 'running'))"""
+
+
+def running_studies(conn) -> list[Judged]:
+    """Running studies that have at least one kept session whose own runs have all ended, locked in `(org_id, id)`
+    order (matching `close_studies`) so concurrent worker threads queue each study's comparisons one at a time."""
+    rows = conn.execute(
+        "select s.org_id, s.id from studies s "
+        f"where s.status = 'running' and exists (select 1 from study_sessions x "
+        f"where x.org_id = s.org_id and x.study_id = s.id and {_SESSION_RUNS_ENDED}) "
+        "order by s.org_id, s.id for update"
+    ).fetchall()
+    return _judged(conn, rows)
+
+
+def ended_sessions(conn, org_id: str, study_id: str) -> set[str]:
+    """The kept sessions of the study whose own runs have all ended, one per config."""
+    rows = conn.execute(
+        f"select x.session_id from study_sessions x where x.org_id = %s and x.study_id = %s and {_SESSION_RUNS_ENDED}",
+        (org_id, study_id),
+    ).fetchall()
+    return {s for (s,) in rows}
+
+
+def prep_rubrics(conn, org_id: str, session_ids: list[str], version: int) -> dict[str, str]:
+    """Each session's rubric (`grade.rubric_of`), from its prep's reference at this version without reading the
+    halves; sessions with no `ok` prep at this version are left out."""
+    from . import grade
+
+    if not session_ids:
+        return {}
+    rows = conn.execute(
+        "select session_id, reference -> 'patches' from session_prep "
+        "where org_id = %s and session_id = any(%s) and version = %s and status = 'ok'",
+        (org_id, session_ids, version),
+    ).fetchall()
+    return {sid: grade.rubric_of({"patches": patches}) for sid, patches in rows}
 
 
 # The graded run each of a study's (session, config) reads, its own or the one it reuses (AL-245): `x` the study's
@@ -1011,20 +1067,22 @@ def graded_runs(conn, org_id: str, study_id: str) -> list[dict]:
     ]
 
 
-# A comparison `j` still to be judged: queued or running, of a study judging, which is all a claim takes.
+# A comparison `j` still to be judged: queued or running, of a live study (selecting after a reopen, running, or
+# judging), which is all a claim takes; a cancelled or failed study's will never be claimed again.
 _ON_ITS_WAY = (
     "(j.status in ('queued', 'running') and exists (select 1 from studies js where js.org_id = j.org_id "
-    "and js.id = j.study_id and js.status = 'judging'))"
+    "and js.id = j.study_id and js.status in ('selecting', 'running', 'judging')))"
 )
 
 
 def judged(conn, org_id: str, study_id: str) -> set[tuple[frozenset, str]]:
-    """(the two runs, judge version) of every comparison between two runs the study reads that is done or on its
-    way, whichever study queued it: a pair is judged once, and counts for every study that reads both. On its way
-    means its study is judging: no claim takes another study's again."""
+    """(the two runs, judge version) of every comparison between two runs the study reads that is done, on its way
+    in any live study, or already failed for this study itself: a pair is judged once across studies, and a failure of
+    this study's own is not queued again on later passes while the study runs."""
     rows = conn.execute(
         f"with mine as ({_GRADED_READS}) select j.run_a, j.run_b, j.judge_version from study_comparisons j "
-        f"where j.org_id = %(org)s and (j.status = 'ok' or {_ON_ITS_WAY}) "
+        f"where j.org_id = %(org)s and (j.status = 'ok' or (j.study_id = %(id)s and j.status = 'error') "
+        f"or {_ON_ITS_WAY}) "
         "and j.run_a in (select id from mine) and j.run_b in (select id from mine)",
         {"org": org_id, "id": study_id},
     ).fetchall()
@@ -1049,7 +1107,9 @@ def queue_comparison(
         "insert into study_comparisons (org_id, id, study_id, session_id, run_a, run_b, side_a, side_b, judge_model, "
         "judge_version, rubric) values (%s, 'scmp_' || substr(md5(random()::text || clock_timestamp()::text), 1, 16), "
         "%s, %s, %s, %s, %s, %s, %s, %s, %s) on conflict (org_id, run_a, run_b, judge_model, judge_version) do update "
-        "set status = 'queued', attempts = 0, error = null, claimed_at = null "
+        "set study_id = excluded.study_id, session_id = excluded.session_id, side_a = excluded.side_a, "
+        "side_b = excluded.side_b, rubric = excluded.rubric, status = 'queued', attempts = 0, error = null, "
+        "claimed_at = null, started_at = null, finished_at = null "
         "where study_comparisons.status in ('error', 'cancelled')",
         (st.org_id, st.id, session_id, run_a, run_b, side_a, side_b, judge_model, judge_version, rubric),
     )
@@ -1071,28 +1131,61 @@ class Comparison:
     judging: dict | None = None
 
 
-# A comparison its claim takes, but for the sandbox cap (`c` its study_comparisons row, `s` its study): as `_RUN_DUE`.
-_COMPARISON_DUE = """s.status = 'judging'
+# A study's repo image being worked out or built on local Docker within the hour (`references._BUILDING_ON_DOCKER`,
+# AL-292): outside `_SANDBOXES`, on the same laptop engine, so no comparison starts beside it there either.
+_DOCKER_RECIPE_BUSY = """(o.provider = 'docker' and (
+    exists (select 1 from sandbox_recipes b
+             where b.org_id = o.org_id
+               and ((b.status = 'queued' and b.created_at > now() - interval '1 hour')
+                    or (b.status = 'running' and b.claimed_at > now() - interval '1 hour')))
+ or exists (select 1 from recipe_requests q
+             where q.org_id = o.org_id
+               and ((q.status = 'queued' and q.created_at > now() - interval '1 hour')
+                    or (q.status = 'running' and q.claimed_at > now() - interval '1 hour')))))"""
+
+# A comparison its claim takes, once its organization has spare sandbox capacity with no run or prep waiting (`c` its
+# study_comparisons row, `s` its study): while `running` or `judging`, sharing the study's `parallel` cap with any
+# still-running session runs of the study.
+_COMPARISON_DUE = """s.status in ('running', 'judging')
        and (c.status = 'queued'
             or (c.status = 'running' and c.claimed_at <= now() - make_interval(secs => %(judge_lease)s)))
        and c.attempts < %(run_cap)s
-       and (select count(*) from study_comparisons x where x.org_id = c.org_id and x.study_id = c.study_id
+       and (
+           (select count(*) from study_runs y where y.org_id = c.org_id and y.study_id = c.study_id
+              and y.status = 'running' and y.claimed_at > now() - make_interval(secs => %(study_lease)s))
+         + (select count(*) from study_comparisons x where x.org_id = c.org_id and x.study_id = c.study_id
               and x.status = 'running' and x.claimed_at > now() - make_interval(secs => %(judge_lease)s))
-           < coalesce((s.settings ->> 'parallel')::int, 1)"""
+       ) < coalesce((s.settings ->> 'parallel')::int, 1)"""
 
 _CLAIM_COMPARISON = (
     """
-with next as (
+with ready_orgs as (
+    select o.org_id
+      from org_sandbox o
+      cross join lateral (select o.org_id) as c(org_id)
+     where """
+    + replay_db._SANDBOXES
+    + """ < o.max_sandboxes
+       and not exists (select 1 from study_sessions x join studies s on s.org_id = x.org_id and s.id = x.study_id
+                        where x.org_id = o.org_id and """
+    + _PREP_DUE
+    + """)
+       and not exists (select 1 from study_runs c join studies s on s.org_id = c.org_id and s.id = c.study_id
+                        where c.org_id = o.org_id and """
+    + _RUN_DUE
+    + """)
+       and not """
+    + _DOCKER_RECIPE_BUSY
+    + """
+),
+next as (
     select c.org_id, c.id
       from study_comparisons c
       join studies s on s.org_id = c.org_id and s.id = c.study_id
-      join org_sandbox o on o.org_id = c.org_id
+      join ready_orgs o on o.org_id = c.org_id
      where """
     + _COMPARISON_DUE
     + """
-       and """
-    + replay_db._SANDBOXES
-    + """ < o.max_sandboxes
      order by s.created_at, c.created_at, c.id
      limit 1
      for update of c skip locked
@@ -1108,11 +1201,16 @@ returning c.org_id, c.id, c.study_id, c.session_id, c.run_a, c.run_b, c.side_a, 
 )
 
 
-def claim_comparison(conn, cap: int = RUN_ATTEMPTS) -> Comparison | None:
-    """The next comparison to judge, of a judging study, claimed while the organization runs fewer sandboxes than
-    its cap and the study fewer comparisons than its parallel setting; None when there is none."""
+def claim_comparison(conn, version: int | None = None, cap: int = RUN_ATTEMPTS) -> Comparison | None:
+    """The next comparison to judge, of a running or judging study, claimed only when no prep or run of its
+    organization is waiting for a sandbox, while the organization runs fewer sandboxes than its cap and the study
+    fewer runs and comparisons together than its parallel setting; None when there is none."""
+    if version is None:
+        from . import prep
+
+        version = prep.VERSION
     with mining_db.claiming(conn):
-        row = conn.execute(_CLAIM_COMPARISON, {**replay_db._LEASES, "run_cap": cap}).fetchone()
+        row = conn.execute(_CLAIM_COMPARISON, {**replay_db._LEASES, **_prep_due(version), "run_cap": cap}).fetchone()
     return Comparison(*row) if row else None
 
 
