@@ -45,7 +45,13 @@
  * Every query is scoped by organization as well as by id.
  */
 import { createHash } from 'node:crypto'
-import { ValidatorUnavailable, type SignalMethod, type ValidationError, type Validator } from '@tuneloop/cp-config'
+import {
+  ValidatorUnavailable,
+  type PricedCall,
+  type SignalMethod,
+  type ValidationError,
+  type Validator,
+} from '@tuneloop/cp-config'
 import { readSignals } from './config-signals'
 import type { DB } from './db'
 import { githubConnection } from './github'
@@ -76,7 +82,11 @@ import {
   meanSessionCost,
   routesBySignals,
   sameAsBaseline,
-  studyEstimate,
+  estimateOf,
+  configModels,
+  REPLAY_FACTOR,
+  priceRatio,
+  replayFactor,
   unservedModels,
   type Baseline,
   type Choice,
@@ -458,8 +468,10 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   sessionsLabelled: number
   /** Sessions labelled and not kept, by why. */
   dropped: Record<string, number>
-  /** From the kept sessions' own costs once there are any; else the chosen sessions' own and the range's mean. */
+  /** What it has spent and what its runs still to make will cost (`estimateStudy`). */
   estimate: StudyEstimate
+  /** What one of its sessions cost, on average: the kept ones', or before any, the chosen's and the range's. */
+  meanSessionUsd: number | null
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: StudyResults
@@ -481,8 +493,17 @@ export interface StudyOptions {
   }
   /** Sessions in the range a study could pick, and their mean cost. */
   sessions: { pickable: number; meanCostUsd: number | null }
-  /** The support agents' and grading's means per study run so far, for that part of the estimate. */
-  planning: { gradeUsd: number | null; replayUsd: number | null }
+  /**
+   * The estimate's other parts: the support agents' and grading's means per study run so far, what a replay costs
+   * of its original (`replayFactor`), and what each model charges for the range's sessions' tokens beside what
+   * they cost. A model without a price is left out.
+   */
+  planning: {
+    gradeUsd: number | null
+    replayUsd: number | null
+    replayFactor: number
+    priceRatios: Record<string, number>
+  }
   limits: { configs: number; runs: number }
   /** What the organization must do before any study, or null. */
   unready: string | null
@@ -630,6 +651,103 @@ async function readiness(db: DB, orgId: string) {
   return { why, signalsWhy, setup, routing }
 }
 
+type Pricer = Pick<Validator, 'price'>
+
+/** The tokens of some sessions whose cost is known, and that cost. */
+interface Mix {
+  usd: number
+  usage: PricedCall['usage']
+}
+type MixRow = Record<'usd' | 'input' | 'output' | 'cacheRead' | 'cacheCreate5m' | 'cacheCreate1h', string | null>
+
+/** A `Mix` over the `sessions` rows `s`. */
+const MIX = `sum(s.cost_usd) AS usd, ${Object.entries({
+  input: 'tok_input',
+  output: 'tok_output',
+  cacheRead: 'tok_cache_read',
+  cacheCreate5m: 'tok_cache_create_5m',
+  cacheCreate1h: 'tok_cache_create_1h',
+})
+  .map(([as, column]) => `sum(s.${column}) FILTER (WHERE s.cost_usd IS NOT NULL) AS "${as}"`)
+  .join(', ')}`
+
+function mixOf(row: MixRow | undefined): Mix {
+  const n = (x: string | null | undefined) => Number(x ?? 0)
+  return {
+    usd: n(row?.usd),
+    usage: {
+      input: n(row?.input),
+      output: n(row?.output),
+      cacheRead: n(row?.cacheRead),
+      cacheCreate5m: n(row?.cacheCreate5m),
+      cacheCreate1h: n(row?.cacheCreate1h),
+    },
+  }
+}
+
+/**
+ * What each mix's tokens cost at its model's prices, over what they did cost; null where that isn't known. The
+ * gateway holds the price table, and an estimate is worth giving without it.
+ */
+async function ratiosOf(
+  pricer: Pricer | null,
+  asked: Array<{ model: string; mix: Mix }>,
+): Promise<Array<number | null>> {
+  const known = asked.map(({ mix }) => mix.usd > 0 && Object.values(mix.usage).some((n) => n > 0))
+  const calls = asked.filter((_, i) => known[i]).map(({ model, mix }) => ({ model, usage: mix.usage }))
+  if (!pricer || !calls.length) return asked.map(() => null)
+  let priced: Array<number | null>
+  try {
+    priced = await pricer.price(calls)
+  } catch (error) {
+    if (error instanceof ValidatorUnavailable) return asked.map(() => null)
+    throw error
+  }
+  let at = 0
+  return asked.map(({ mix }, i) => {
+    const usd = known[i] ? priced[at++] : null
+    return usd == null ? null : usd / mix.usd
+  })
+}
+
+/** `ratiosOf` one mix, by model. */
+async function priceRatiosOf(pricer: Pricer | null, mix: Mix, models: string[]): Promise<Record<string, number>> {
+  const ratios = await ratiosOf(
+    pricer,
+    models.map((model) => ({ model, mix })),
+  )
+  return Object.fromEntries(models.flatMap((model, i) => (ratios[i] == null ? [] : [[model, ratios[i]]])))
+}
+
+/**
+ * What a replay costs of its original, over the organization's study runs that came out ok (`replayFactor`), but
+ * for `except`'s, which that study weighs itself. Never under `REPLAY_FACTOR`: studies differ enough that cheap
+ * ones would have the next estimated under what it costs, so only its own runs lower a study's. A run of a config
+ * of lists is left out: what it routed to isn't known here.
+ */
+async function factorOf(db: DB, pricer: Pricer | null, orgId: string, except: string | null = null): Promise<number> {
+  const rows = await db.all<{ model: string; runs: number; spent: string } & MixRow>(
+    `SELECT c.model, count(*)::int AS runs, sum(r.agent_cost_usd) AS spent, ${MIX}
+       FROM study_runs r
+       JOIN study_configs c ON c.org_id = r.org_id AND c.study_id = r.study_id AND c.id = r.config_id
+       JOIN sessions s ON s.org_id = r.org_id AND s.session_id = r.session_id
+      WHERE r.org_id = $1 AND r.study_id IS DISTINCT FROM $2 AND r.status = 'ok' AND c.model IS NOT NULL
+        AND r.agent_cost_usd IS NOT NULL AND s.cost_usd > 0
+      GROUP BY c.model`,
+    [orgId, except],
+  )
+  const ratios = await ratiosOf(
+    pricer,
+    rows.map((row) => ({ model: row.model, mix: mixOf(row) })),
+  )
+  const learned = replayFactor({
+    runs: rows.reduce((n, row) => n + row.runs, 0),
+    spentUsd: rows.reduce((n, row) => n + Number(row.spent), 0),
+    originalUsd: rows.reduce((n, row, i) => n + Number(row.usd) * (ratios[i] ?? 1), 0),
+  })
+  return Math.max(learned, REPLAY_FACTOR)
+}
+
 /** Sessions a study could pick in the range: mineable (`tr_mineable_sessions`), in a harness replay runs. */
 async function pickable(db: DB, orgId: string, since: Date | null, until: Date | null, visible?: SessionVisibility) {
   const params: unknown[] = [orgId, since, until, [...HARNESSES]]
@@ -639,15 +757,18 @@ async function pickable(db: DB, orgId: string, since: Date | null, until: Date |
   }
   const join = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
   const vis = visible ? ` AND ${visibleSql(visible, bind)}` : ''
-  const row = await db.get<{ n: number; mean: string | number | null }>(
-    `SELECT count(*)::int AS n, avg(s.cost_usd) AS mean
+  const row = await db.get<{ n: number; mean: string | number | null } & MixRow>(
+    `SELECT count(*)::int AS n, avg(s.cost_usd) AS mean, ${MIX}
        FROM tr_mineable_sessions($1, $2, $3) m
        JOIN sessions s ON s.org_id = $1 AND s.session_id = m.session_id
        ${join}
       WHERE s.source = ANY($4)${vis}`,
     params,
   )
-  return { pickable: row?.n ?? 0, meanCostUsd: row?.mean == null ? null : Number(row.mean) }
+  return {
+    sessions: { pickable: row?.n ?? 0, meanCostUsd: row?.mean == null ? null : Number(row.mean) },
+    mix: mixOf(row),
+  }
 }
 
 /**
@@ -743,13 +864,15 @@ export async function studyOptions(
   since: Date | null,
   until: Date | null,
   visible?: SessionVisibility,
+  pricer: Pricer | null = null,
 ): Promise<StudyOptions> {
   const { why, signalsWhy, setup, routing } = await readiness(db, orgId)
-  const [signals, models, sessions, planning, rubrics] = await Promise.all([
+  const [signals, models, { sessions, mix }, support, factor, rubrics] = await Promise.all([
     publishedSignals(db, orgId),
     miningModels(db, orgId),
     pickable(db, orgId, since, until, visible),
     supportMeans(db, orgId),
+    factorOf(db, pricer, orgId),
     rubricDefaults(db),
   ])
   const m = setup?.miningModel ?? null
@@ -763,7 +886,7 @@ export async function studyOptions(
       rubrics,
     },
     sessions,
-    planning,
+    planning: { ...support, replayFactor: factor, priceRatios: await priceRatiosOf(pricer, mix, models) },
     limits: { configs: MAX_STUDY_CONFIGS, runs: visible ? MAX_NON_ADMIN_STUDY_RUNS : MAX_STUDY_RUNS },
     unready: why,
     unreadySignals: signalsWhy,
@@ -843,7 +966,7 @@ function insertStudyConfig(
  */
 export async function createStudy(
   db: DB,
-  validator: Pick<Validator, 'validate'> | null,
+  validator: Pick<Validator, 'validate' | 'price'> | null,
   input: NewStudy,
 ): Promise<Study> {
   const { why, signalsWhy, setup, routing: publishedRouting } = await readiness(db, input.orgId)
@@ -1029,7 +1152,7 @@ export async function createStudy(
       await setOnboardingStatus(tx, input.orgId, 'completed')
     }
   })
-  return (await readStudy(db, input.orgId, id, input.visibleTo))!
+  return (await readStudy(db, input.orgId, id, input.visibleTo, validator))!
 }
 
 /** Lightweight creator & scope check for authorization before study mutations. */
@@ -1139,6 +1262,7 @@ export async function studyAddOptions(
   orgId: string,
   id: string,
   visible?: SessionVisibility,
+  pricer: Pricer | null = null,
 ): Promise<StudyAddOptions | undefined> {
   const study = await addable(db, orgId, id)
   if (!study) return undefined
@@ -1152,7 +1276,7 @@ export async function studyAddOptions(
   const join = pickScope ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
   const vis = pickScope ? ` AND ${visibleSql(pickScope, bind)}` : ''
   const [options, left, configsRefused] = await Promise.all([
-    studyOptions(db, orgId, study.since, study.until, pickScope),
+    studyOptions(db, orgId, study.since, study.until, pickScope, pricer),
     db.get<{ n: number }>(
       `SELECT count(*)::int AS n
          FROM tr_mineable_sessions($1, $2, $3) m
@@ -1543,6 +1667,67 @@ export async function listStudies(db: DB, orgId: string): Promise<StudyListItem[
 }
 
 /**
+ * A study's estimate: its done runs at what they cost, and each still to make at its session's own cost, at its
+ * config's prices and scaled to a replay, by this study's own runs as they add up. A kept session whose prep
+ * failed makes no runs, and sessions not picked yet count at the mean.
+ */
+async function estimateStudy(input: {
+  pricer: Pricer | null
+  row: StudyRow
+  configs: Array<{ id: string; role: string; model: string | null; lists: StudyBase | null }>
+  sessions: Array<{ sessionId: string; costUsd: string | number | null; prep: StudySession['prep'] }>
+  runs: Array<RunSummaryRow & { sessionId: string; configId: string }>
+  mean: number | null
+  mix: Mix
+  support: { gradeUsd: number | null; replayUsd: number | null }
+  orgFactor: number
+}): Promise<StudyEstimate> {
+  const { row, configs, sessions, mean, support } = input
+  // A current-routing baseline runs what the sessions ran: their own cost.
+  const modelsOf = (c: (typeof configs)[number]) => configModels(c.model, c.role === 'candidate' ? c.lists : null)
+  const ratios = await priceRatiosOf(input.pricer, input.mix, [...new Set(configs.flatMap(modelsOf))])
+  const ratio = new Map(configs.map((c) => [c.id, priceRatio(modelsOf(c), ratios)]))
+  const cost = new Map(sessions.map((s) => [s.sessionId, num(s.costUsd)]))
+
+  const spent = { runs: 0, agentsUsd: 0, supportUsd: 0, otherUsd: 0 }
+  spent.otherUsd = Number(row.judgeCostUsd ?? 0) + Number(row.selectCostUsd)
+  const seen = { runs: 0, spentUsd: 0, originalUsd: 0 }
+  const ended = new Set<string>()
+  for (const r of input.runs) {
+    if (r.status === 'queued' || r.status === 'running') continue
+    ended.add(`${r.sessionId} ${r.configId}`)
+    if (r.reusedFrom) continue // another study's, which paid for it
+    spent.runs += 1
+    spent.agentsUsd += Number(r.agent ?? 0)
+    spent.supportUsd += Number(r.support ?? 0) + Number(r.grade ?? 0)
+    const original = cost.get(r.sessionId)
+    if (r.status !== 'ok' || r.agent == null || !original) continue
+    seen.runs += 1
+    seen.spentUsd += Number(r.agent)
+    seen.originalUsd += original * ratio.get(r.configId)!
+  }
+
+  const rest = { runs: 0, originalUsd: mean === null ? null : 0 }
+  const more = (runs: number, usd: number) => {
+    rest.runs += runs
+    if (rest.originalUsd !== null) rest.originalUsd += usd
+  }
+  if (row.status === 'selecting' || row.status === 'running') {
+    for (const s of sessions) {
+      if (s.prep === 'failed') continue
+      for (const c of configs) {
+        if (!ended.has(`${s.sessionId} ${c.id}`)) more(1, (cost.get(s.sessionId) ?? mean ?? 0) * ratio.get(c.id)!)
+      }
+    }
+  }
+  if (row.status === 'selecting') {
+    const unpicked = Math.max(row.sessionsWanted + row.sessionsChosen - row.sessionsKept, 0)
+    for (const c of configs) more(unpicked, unpicked * (mean ?? 0) * ratio.get(c.id)!)
+  }
+  return estimateOf({ spent, rest, replayFactor: replayFactor(seen, input.orgFactor), ...support })
+}
+
+/**
  * The latest prep of the kept session `x` (`study_sessions`), as `p`: shared
  * by every study that runs the session, and made again under a newer prep
  * version, which only the mining service knows. It writes the new version's
@@ -1561,6 +1746,7 @@ export async function readStudy(
   orgId: string,
   id: string,
   visible?: SessionVisibility,
+  pricer: Pricer | null = null,
 ): Promise<Study | undefined> {
   const row = await db.get<StudyRow>(`SELECT ${STUDY_COLUMNS} ${STUDY_FROM} WHERE s.org_id = $1 AND s.id = $2`, [
     orgId,
@@ -1575,7 +1761,7 @@ export async function readStudy(
   const openableJoin = visible ? `LEFT JOIN api_keys k ON k.id = s.key_id AND k.org_id = s.org_id` : ''
   const openableExpr = visible ? visibleSql(visible, bindSess) : 'true'
   const pickScope = row.settings.scope ?? undefined
-  const [configs, sessions, runs, counts, keptCost, chosenCosts, ratings, stats, rangePickable, support, steps] =
+  const [configs, sessions, runs, counts, keptRow, chosenRows, ratings, stats, ranged, support, orgFactor, steps] =
     await Promise.all([
       db.all<{
         id: string
@@ -1606,6 +1792,7 @@ export async function readStudy(
       ),
       db.all<{
         sessionId: string
+        costUsd: string | number | null
         openable: boolean
         title: string | null
         firstPrompt: string | null
@@ -1623,7 +1810,7 @@ export async function readStudy(
       }>(
         // Its flags without their detail, which the session's own page reads. Its prep's progress only while the
         // prep runs: what an ended one last wrote is left in its row.
-        `SELECT x.session_id AS "sessionId", (${openableExpr}) AS openable,
+        `SELECT x.session_id AS "sessionId", s.cost_usd AS "costUsd", (${openableExpr}) AS openable,
                 ${sessionTitle('s')} AS title, s.first_prompt AS "firstPrompt",
                 s.source AS harness, s.repo,
                 s.started_at AS "startedAt", x.chosen, x.turns, x.touched,
@@ -1656,8 +1843,8 @@ export async function readStudy(
           GROUP BY dropped, kept`,
         [orgId, id],
       ),
-      db.get<{ mean: string | number | null }>(
-        `SELECT avg(s.cost_usd) AS mean FROM study_sessions x
+      db.get<{ mean: string | number | null } & MixRow>(
+        `SELECT avg(s.cost_usd) AS mean, ${MIX} FROM study_sessions x
            JOIN sessions s ON s.org_id = x.org_id AND s.session_id = x.session_id
           WHERE x.org_id = $1 AND x.study_id = $2 AND x.kept`,
         [orgId, id],
@@ -1683,10 +1870,9 @@ export async function readStudy(
           GROUP BY x.config_id ORDER BY avg(r.score) DESC, x.config_id`,
         [orgId, id],
       ),
-      row.sessionsWanted && !row.sessionsKept
-        ? pickable(db, orgId, row.since, row.until, pickScope)
-        : Promise.resolve(null),
+      row.sessionsKept ? null : pickable(db, orgId, row.since, row.until, pickScope),
       supportMeans(db, orgId),
+      factorOf(db, pricer, orgId, id),
       studySteps(db, orgId, id, {
         createdAt: iso(row.createdAt)!,
         configs: row.configs,
@@ -1701,15 +1887,23 @@ export async function readStudy(
   for (const c of counts)
     if (c.kept === false) dropped[c.dropped ?? 'dropped'] = (dropped[c.dropped ?? 'dropped'] ?? 0) + c.n
   const mean =
-    keptCost?.mean != null
-      ? Number(keptCost.mean)
-      : meanSessionCost({
-          chosenUsd: chosenCosts.map((c) => num(c.cost)),
-          atRandom: row.sessionsWanted,
-          rangeMeanUsd:
-            rangePickable?.meanCostUsd ??
-            (row.sessionsWanted ? (await pickable(db, orgId, row.since, row.until, pickScope)).meanCostUsd : null),
-        })
+    num(keptRow?.mean) ??
+    meanSessionCost({
+      chosenUsd: chosenRows.map((c) => num(c.cost)),
+      atRandom: row.sessionsWanted,
+      rangeMeanUsd: ranged?.sessions.meanCostUsd ?? null,
+    })
+  const estimate = await estimateStudy({
+    pricer,
+    row,
+    configs,
+    sessions,
+    runs,
+    mean,
+    mix: ranged?.mix ?? mixOf(keptRow),
+    support,
+    orgFactor,
+  })
   return {
     ...listItem(row),
     baseDraftId: row.baseDraftId,
@@ -1723,7 +1917,7 @@ export async function readStudy(
     finishedAt: iso(row.finishedAt),
     createdBy: row.createdBy,
     configs: configs.map((c) => ({ ...c, servedAs: c.model ?? c.servedAs ?? '' })),
-    sessions: sessions.map(({ prepProgressAt, openable, ...s }) => {
+    sessions: sessions.map(({ prepProgressAt, openable, costUsd: _, ...s }) => {
       const canOpen = Boolean(openable)
       const rawRuns = byRun.get(s.sessionId) ?? {}
       const runsMap: Record<string, StudyRunSummary> = canOpen
@@ -1752,14 +1946,8 @@ export async function readStudy(
     }),
     sessionsLabelled: counts.reduce((n, c) => n + c.n, 0),
     dropped,
-    estimate: studyEstimate({
-      meanSessionUsd: mean,
-      sessions: row.sessionsWanted + row.sessionsChosen,
-      configs: configs.length,
-      reused: row.runsReused,
-      gradeUsd: support.gradeUsd,
-      replayUsd: support.replayUsd,
-    }),
+    estimate,
+    meanSessionUsd: mean,
     judging: {
       comparisons: row.comparisons,
       judged: row.judged,

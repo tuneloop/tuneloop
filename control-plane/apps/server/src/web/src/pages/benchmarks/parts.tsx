@@ -72,6 +72,11 @@ export function rangeText(since: string | null, until: string | null): string {
 }
 
 export const money = (x: number) => (x > 0 && x < 0.01 ? '<$0.01' : usd(x))
+/** An estimate's ends, "$1,780–$3,200": to the dollar from $10 up, since it is no closer than that. */
+export const moneyRange = (low: number, high: number) => {
+  const end = (x: number) => (low >= 10 ? usd(x).replace(/\.\d+$/, '') : money(x))
+  return end(low) === end(high) ? end(low) : `${end(low)}–${end(high)}`
+}
 
 export { duration, plural } from './fmt'
 

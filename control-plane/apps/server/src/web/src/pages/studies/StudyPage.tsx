@@ -35,6 +35,7 @@ import {
   day,
   duration,
   money,
+  moneyRange,
   plural,
   rangeText,
   scoreTone,
@@ -413,7 +414,11 @@ export function StudyPage({
               value={money(study.spentUsd)}
               sub={
                 [
-                  study.estimate.totalUsd !== null ? `of ~${money(study.estimate.totalUsd)} est.` : null,
+                  study.estimate.lowUsd !== null &&
+                  study.estimate.highUsd !== null &&
+                  study.estimate.lowUsd < study.estimate.highUsd
+                    ? `of ${moneyRange(study.estimate.lowUsd, study.estimate.highUsd)} est.`
+                    : null,
                   bySignals && study.selectCostUsd > 0 ? `${money(study.selectCostUsd)} signal check` : null,
                 ]
                   .filter(Boolean)

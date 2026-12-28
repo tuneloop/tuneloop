@@ -11,7 +11,9 @@ import { gatewayPath } from '@/lib/gateway-route'
 import { isAdmin } from '@/lib/roles'
 import {
   checkStudyRule,
+  configModels,
   expandStudy,
+  priceRatio,
   ruleOf,
   runsAlready,
   sameAsBaseline,
@@ -125,18 +127,13 @@ export function AddConfigs({ study, onClose, onAdded }: { study: Study; onClose:
       : null
 
   const sessions = Math.max(study.sessionsKept, study.sessionsWanted)
-  const meanSessionUsd =
-    study.estimate.runs > 0 && study.estimate.agentsUsd !== null
-      ? study.estimate.agentsUsd / study.estimate.runs
-      : (options?.sessions.meanCostUsd ?? null)
   const estimate =
     options && adding.length
       ? studyEstimate({
-          meanSessionUsd,
+          ...options.planning,
+          meanSessionUsd: study.meanSessionUsd ?? options.sessions.meanCostUsd,
           sessions,
-          configs: adding.length,
-          gradeUsd: options.planning.gradeUsd,
-          replayUsd: options.planning.replayUsd,
+          priceRatios: adding.map((c) => priceRatio(configModels(c.model, c.routing), options.planning.priceRatios)),
         })
       : null
   const total = candidates.length + adding.length

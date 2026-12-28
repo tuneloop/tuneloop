@@ -355,42 +355,113 @@ export function usualModel(sessions: ReadonlyArray<{ models: string[] }>, offere
   return best
 }
 
-export interface StudyEstimate {
-  runs: number
-  /** The candidates' own calls: a mean session's cost for every run. */
-  agentsUsd: number | null
-  /** The simulated user, the environment agent and grading: their means per study run so far, for every run. */
-  supportUsd: number | null
-  totalUsd: number | null
+/**
+ * What a replay's agent costs beside the session it replays, at the same prices, before an organization has runs
+ * to learn it from (`replayFactor`). Under 1: the simulated user leaves out messages that no longer apply, a run's
+ * context stays smaller, and it has none of the breaks that let a session's cache lapse. Set on the high side: a
+ * study that costs more than it said is worse than one that costs less.
+ */
+export const REPLAY_FACTOR = 0.5
+/** How far the runs still to make may cost from their estimate, either way: one session's replay varies widely. */
+export const ESTIMATE_SPREAD = 1.5
+/** How many runs' worth of say the factor it starts from has against the runs seen. */
+const FACTOR_PRIOR_RUNS = 10
+
+/**
+ * The replay factor, from runs seen: what they cost over what their sessions did, at the runs' models' prices.
+ * `prior` holds against a few runs and gives way to many.
+ */
+export function replayFactor(
+  seen: { runs: number; spentUsd: number; originalUsd: number },
+  prior: number = REPLAY_FACTOR,
+): number {
+  if (!(seen.runs > 0 && seen.originalUsd > 0)) return prior
+  const held = (seen.originalUsd / seen.runs) * FACTOR_PRIOR_RUNS
+  return (seen.spentUsd + prior * held) / (seen.originalUsd + held)
+}
+
+/** What a config is priced at (`priceRatio`): its one model, or the model each of its lists tries first. */
+export function configModels(model: string | null, lists: { default?: string[]; rules?: RoutingRule[] } | null) {
+  if (model) return [model]
+  if (!lists) return []
+  return [lists.default?.[0], ...(lists.rules ?? []).map((r) => r.models[0])].filter((m) => m !== undefined)
 }
 
 /**
- * What a study will cost, before it runs: every run (sessions × configs, the
- * baseline included) costs a mean session's own, plus replay's support agents
- * and grading per run. A part with no mean is left out of the total, which
- * is null only with neither: before any replay, the sessions' own cost is the
- * estimate.
+ * What a config's models charge for a session's tokens beside what it cost: the mean of theirs in `ratios` (which
+ * list a turn takes isn't known before it runs), or 1, the original's own cost, when none has a price.
  */
-export function studyEstimate(input: {
-  meanSessionUsd: number | null
-  sessions: number
-  /** The baseline included. */
-  configs: number
-  /**
-   * Runs it reads from another study's of the same session instead of making (AL-245): known only once sessions
-   * are kept, so a new study's estimate is of every run it could make.
-   */
-  reused?: number
+export function priceRatio(models: string[], ratios: Record<string, number>): number {
+  const known = models.map((m) => ratios[m]).filter((r) => r !== undefined)
+  return known.length ? known.reduce((a, b) => a + b, 0) / known.length : 1
+}
+
+export interface StudyEstimate {
+  /** Every run it makes, those done included. */
+  runs: number
+  /** The configs' own calls. */
+  agentsUsd: number | null
+  /** The simulated user, the environment agent and grading. */
+  supportUsd: number | null
+  /** With what else was spent. */
+  totalUsd: number | null
+  /** The total with the agents' runs still to make costing `ESTIMATE_SPREAD` times less, and more. */
+  lowUsd: number | null
+  highUsd: number | null
+}
+
+/**
+ * What a study will cost: what it has spent, and for the runs still to make, their sessions' own costs at their
+ * configs' prices (`originalUsd`), scaled to a replay's, plus replay's support agents and grading at their means
+ * per run. A part with no mean is left out of the total, which is null only with neither. Judging counts once
+ * spent; it is not estimated.
+ */
+export function estimateOf(input: {
+  spent: { runs: number; agentsUsd: number; supportUsd: number; otherUsd: number }
+  rest: { runs: number; originalUsd: number | null }
+  replayFactor: number
   gradeUsd: number | null
   replayUsd: number | null
 }): StudyEstimate {
-  const runs = Math.max(input.sessions * input.configs - (input.reused ?? 0), 0)
-  const agentsUsd = input.meanSessionUsd === null ? null : input.meanSessionUsd * runs
-  const perRun =
-    input.gradeUsd === null && input.replayUsd === null ? null : (input.gradeUsd ?? 0) + (input.replayUsd ?? 0)
-  const supportUsd = perRun === null ? null : perRun * runs
-  const totalUsd = agentsUsd === null && supportUsd === null ? null : (agentsUsd ?? 0) + (supportUsd ?? 0)
-  return { runs, agentsUsd, supportUsd, totalUsd }
+  const { spent, rest } = input
+  const unknown = input.gradeUsd === null && input.replayUsd === null
+  const agents = rest.runs === 0 ? 0 : rest.originalUsd === null ? null : rest.originalUsd * input.replayFactor
+  const support = rest.runs === 0 ? 0 : unknown ? null : ((input.gradeUsd ?? 0) + (input.replayUsd ?? 0)) * rest.runs
+  const sure = spent.agentsUsd + spent.supportUsd + spent.otherUsd + (support ?? 0)
+  const total = (more: number) => (agents === null && support === null ? null : sure + more)
+  return {
+    runs: spent.runs + rest.runs,
+    agentsUsd: agents === null ? null : spent.agentsUsd + agents,
+    supportUsd: support === null ? null : spent.supportUsd + support,
+    totalUsd: total(agents ?? 0),
+    lowUsd: total((agents ?? 0) / ESTIMATE_SPREAD),
+    highUsd: total((agents ?? 0) * ESTIMATE_SPREAD),
+  }
+}
+
+/** What a study's runs will cost before any is made: every one of `sessions` on each config, one `priceRatios` each. */
+export function studyEstimate(input: {
+  meanSessionUsd: number | null
+  /**
+   * How many sessions. Which of their runs another study's stand in for (AL-245) is known only once they are kept,
+   * so this is of every run it could make.
+   */
+  sessions: number
+  /** Each config's `priceRatio`, the baseline's included. */
+  priceRatios: number[]
+  replayFactor: number
+  gradeUsd: number | null
+  replayUsd: number | null
+}): StudyEstimate {
+  const each = input.priceRatios.reduce((a, b) => a + b, 0)
+  return estimateOf({
+    ...input,
+    spent: { runs: 0, agentsUsd: 0, supportUsd: 0, otherUsd: 0 },
+    rest: {
+      runs: input.sessions * input.priceRatios.length,
+      originalUsd: input.meanSessionUsd === null ? null : input.meanSessionUsd * input.sessions * each,
+    },
+  })
 }
 
 /**

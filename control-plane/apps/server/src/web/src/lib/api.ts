@@ -1598,6 +1598,7 @@ export interface Study extends Omit<StudyListItem, 'configs'> {
   sessionsLabelled: number
   dropped: Record<string, number>
   estimate: StudyEstimate
+  meanSessionUsd: number | null
   /** Its comparisons so far: queued or done, judged, failed, and what the judge spent. */
   judging: { comparisons: number; judged: number; failed: number; costUsd: number }
   results: {
@@ -1654,7 +1655,13 @@ export interface StudyOptions {
     rubrics: StudyRubrics | null
   }
   sessions: { pickable: number; meanCostUsd: number | null }
-  planning: { gradeUsd: number | null; replayUsd: number | null }
+  /** `priceRatios`: what each model charges for the range's sessions' tokens beside what they cost. */
+  planning: {
+    gradeUsd: number | null
+    replayUsd: number | null
+    replayFactor: number
+    priceRatios: Record<string, number>
+  }
   limits: { configs: number; runs: number }
   /** What the organization must do before any study, or null. */
   unready: string | null

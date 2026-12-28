@@ -898,23 +898,35 @@ naming the study when it isn't the run's own.
 
 ## The cost estimate
 
-The dialog shows it before anything is made:
+The dialog shows it before anything is made, as a range:
 
-- **Agents:** a mean session cost × sessions × configs (the baseline
-  included). The mean weighs the chosen sessions at their own `cost_usd` and
-  the random ones at the mean of those that could be picked (in the range, in
-  a replayable harness, and below admin, among the sessions the maker may
-  open): `meanSessionCost` in `study-rule.ts`, which the study page uses too
-  until a session is kept.
+- **Agents:** a mean session cost × sessions, for each config (the baseline
+  included) at its models' prices, × the replay factor.
+  - The mean weighs the chosen sessions at their own `cost_usd` and the random
+    ones at the mean of those that could be picked (in the range, in a
+    replayable harness, and below admin, among the sessions the maker may
+    open): `meanSessionCost` in `study-rule.ts`, which the study page uses too
+    until a session is kept.
+  - A model's prices count as what the gateway (`/internal/price`) charges for
+    the sessions' own tokens over what they cost, so the token mix weighs in. A
+    config of lists is the mean of its lists' first models. A current-routing
+    baseline, or a model without a price, counts at the sessions' own cost.
+  - A replay costs less than its original at the same prices: the simulated
+    user leaves out messages that no longer apply, contexts stay smaller, and
+    no break lets the cache lapse. The factor (`REPLAY_FACTOR`) starts at 0.5,
+    above what studies have come to, so that an estimate errs high. The
+    organization's past runs can raise it, never lower it.
 - **Support agents and grading:** the organization's mean grader cost and
   mean support cost per study run, over its study runs that came out ok
-  (`supportMeans`, `studies.ts:693`; `planningOf` over replay cells before
-  #213), × runs. When it has none yet, the estimate says the agents' cost is
-  all it covers.
+  (`supportMeans`; `planningOf` over replay cells before #213), × runs. When it
+  has none yet, the estimate says the agents' cost is all it covers.
+- **The range** is the agents' part 1.5 times lower and higher
+  (`ESTIMATE_SPREAD`).
 
-Touched sessions may run longer than the range's mean, so the study page
-re-estimates from the kept sessions' own costs as they are picked, and shows
-what has been spent.
+The study page re-estimates as the study runs (`estimateStudy`): what it has
+spent, plus the same for the runs still to make, from their own sessions'
+costs. The factor moves to what the study's own finished runs show, and the
+range narrows to what was spent. Judging counts once spent; it isn't estimated.
 
 Sessions are picked after the study is made, so the dialog can't know which
 runs will be reused (AL-245). It shows the most a study makes ("up to N

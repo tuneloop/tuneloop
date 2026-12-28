@@ -11,7 +11,7 @@ import { MAX_STUDY_CONFIGS, type StudyEntry, type StudyEstimate } from '@/lib/st
 import { Chip } from '@/components/ui/chip'
 import { Input } from '@/components/ui/input'
 import { MultiSelect } from '@/components/ui/multi-select'
-import { money, plural } from '../benchmarks/parts'
+import { moneyRange, plural } from '../benchmarks/parts'
 import { SignalPicker } from '../benchmarks/signal-picker'
 import { studyUnitPlural } from './parts'
 import { filterCandidateChoices, formatModelChoices } from './study-modal'
@@ -258,14 +258,11 @@ export function StudyEstimateBar({
         {plural(sessions, 'session')} × {studyUnitPlural(bySignals, configs)}
         {!force ? <span className="text-subtle"> (reuses matching runs)</span> : null}
       </div>
-      {estimate.totalUsd != null ? (
+      {estimate.lowUsd != null && estimate.highUsd != null ? (
         <div className="text-muted-fg">
-          Est. <span className="font-mono font-semibold text-primary">~{money(estimate.totalUsd)}</span>
-          {estimate.agentsUsd != null && estimate.supportUsd != null ? (
-            <span className="ml-1 text-[12px] text-subtle">
-              ({money(estimate.agentsUsd)} agent + {money(estimate.supportUsd)} eval)
-            </span>
-          ) : estimate.agentsUsd != null ? (
+          Est.{' '}
+          <span className="font-mono font-semibold text-primary">{moneyRange(estimate.lowUsd, estimate.highUsd)}</span>
+          {estimate.agentsUsd != null && estimate.supportUsd == null ? (
             <span className="ml-1 text-[12px] text-subtle">(agent calls; eval est. after 1st study)</span>
           ) : null}
         </div>

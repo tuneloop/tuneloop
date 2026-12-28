@@ -177,7 +177,9 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     const query = parseOr400(optionsSchema, request.query, reply)
     if (!query) return
     const visible = sessionVisibilityOf(v) ?? undefined
-    return reply.send(await studyOptions(deps.db, v.orgId, dateOf(query.since), dateOf(query.until), visible))
+    return reply.send(
+      await studyOptions(deps.db, v.orgId, dateOf(query.since), dateOf(query.until), visible, deps.validator),
+    )
   })
 
   app.post('/api/studies', async (request, reply) => {
@@ -224,7 +226,13 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
   app.get<{ Params: { id: string } }>('/api/studies/:id', async (request, reply) => {
     const v = viewer(request)
     if (!canReadStudies(v)) return reply.code(403).send({ error: 'not permitted' })
-    const study = await readStudy(deps.db, v.orgId, request.params.id, sessionVisibilityOf(v) ?? undefined)
+    const study = await readStudy(
+      deps.db,
+      v.orgId,
+      request.params.id,
+      sessionVisibilityOf(v) ?? undefined,
+      deps.validator,
+    )
     if (!study) return reply.code(404).send({ error: 'no such study' })
     return reply.send({ study })
   })
@@ -254,7 +262,13 @@ export function registerStudyRoutes(app: FastifyInstance, deps: StudyDeps): void
     const meta = await studyMeta(deps.db, v.orgId, request.params.id)
     if (!meta) return reply.code(404).send({ error: 'no such study' })
     if (!canManageStudy(v, meta)) return reply.code(403).send({ error: 'not permitted' })
-    const options = await studyAddOptions(deps.db, v.orgId, request.params.id, sessionVisibilityOf(v) ?? undefined)
+    const options = await studyAddOptions(
+      deps.db,
+      v.orgId,
+      request.params.id,
+      sessionVisibilityOf(v) ?? undefined,
+      deps.validator,
+    )
     if (!options) return reply.code(404).send({ error: 'no such study' })
     return reply.send(options)
   })
